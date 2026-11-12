@@ -109,6 +109,11 @@ hc exec --on vps git status             # short command, exact output
 hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
 ```
 
+On a trusted Unix destination, `ssh_agent_forwarding = true` lets new terminals
+and `hc exec` use an agent already forwarded by SSH across reconnects. Off by
+default: every program under that account can use the attached client's
+identities. Ask before enabling it or changing SSH settings. See `docs/machines.md`.
+
 ## Clean up and stay safe
 
 - Kill and remove only terminals you started, once you have their results.

@@ -119,6 +119,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
 #[derive(Default)]
 pub struct Conn {
     pub(crate) network: bool,
+    /// End-to-end client progress, not a bridge process's local heartbeat.
+    pub(crate) heard: Heard,
     outbox: std::sync::Mutex<Outbox>,
     pub wake: tokio::sync::Notify,
     /// It fell too far behind (`MAX_CONTROL`): the connection must end.

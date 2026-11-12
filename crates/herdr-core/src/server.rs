@@ -87,6 +87,7 @@ pub fn serve() -> io::Result<()> {
 
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut listener = AsyncListener::serve(bound)?;
+        core.ssh_agent.start()?;
         platform::start_logout_linger();
         crate::restart::discard(&core.paths);
         let kept = core.clone();
@@ -130,6 +131,7 @@ pub fn serve() -> io::Result<()> {
                 }
             }
         }
+        core.ssh_agent.stop();
         platform::remove_endpoint(&socket);
         finish(&core).await
     })
@@ -348,6 +350,12 @@ async fn framed_connection(
     if !network.map_or_else(register, |peer| peer.while_trusted(register).unwrap_or(false)) {
         return Ok(());
     }
+    if network.is_none()
+        && let Some(path) = hello["ssh_agent_socket"].as_str()
+        && let Err(error) = core.ssh_agent.register(&conn, path)
+    {
+        let _ = writeln!(io::stderr(), "core: cannot register forwarded SSH agent: {error}");
+    }
     let mut writer = tokio::spawn(write_frames(core.clone(), conn.clone(), write));
     // It ends when it closes, can't be written to, or stopped reading so long
     // that its replies passed `MAX_CONTROL`.
@@ -361,6 +369,7 @@ async fn framed_connection(
             Ok(())
         }
     };
+    core.ssh_agent.unregister(&conn);
     core.detach(&conn, None);
     crate::remote::conn_gone(&core, &conn);
     crate::remote::peer_left(&core, &conn);
@@ -481,7 +490,8 @@ async fn read_frames(
 ) -> io::Result<()> {
     let u16_at = |p: &[u8], i: usize| u16::from_le_bytes([p[i], p[i + 1]]);
     let mut inflight = Inflight::default();
-    while let Some((channel, kind, payload)) = wire::read_frame(read).await? {
+    let mut read = conn.heard.watch(read);
+    while let Some((channel, kind, payload)) = wire::read_frame(&mut read).await? {
         if network.is_some_and(|peer| !peer.trusted()) {
             break;
         }
