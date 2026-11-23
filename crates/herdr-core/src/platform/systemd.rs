@@ -125,6 +125,7 @@ pub fn spawn(cmd: &Command, log: &Path, clean: bool) -> Option<io::Result<()>> {
         .envs(&env)
         .args(unit_args(&name, &dir.join("environment"), &unset, log, &here, version))
         .args(guarded.then(|| shutdown_order(cmd, log)).into_iter().flat_map(|order| [OsString::from("-p"), order]))
+        .args(delegation(cmd).into_iter().flat_map(|delegate| [OsString::from("-p"), delegate]))
         .args(command_arguments.iter().map(|argument| literal(argument)))
         .stdin(Stdio::null())
         .output();
@@ -296,6 +297,11 @@ fn service_command_args(command: &Command, log_path: &Path, systemd_version: u32
     command_arguments.push(command.get_program().to_owned());
     command_arguments.extend(command.get_args().map(OsStr::to_owned));
     command_arguments
+}
+
+/// A holder gets its cgroup to divide, one group per terminal (see `cgroup.rs`); a core needs none.
+fn delegation(cmd: &Command) -> Option<OsString> {
+    cmd.get_args().next().is_some_and(|arg| arg == "hold").then(|| "Delegate=yes".into())
 }
 
 fn shutdown_order(cmd: &Command, log: &Path) -> OsString {
@@ -781,6 +787,13 @@ mod tests {
         assert!(process_output.status.success(), "{process_output:?}");
         assert!(process_output.stderr.is_empty(), "stderr must go to the log: {process_output:?}");
         assert_eq!(log_contents, format!("previous log\n{terminal_pid}\n{literal_argument}\n"));
+    }
+
+    #[test]
+    fn only_holders_get_their_cgroup_delegated() {
+        let delegation = |command: &str| super::delegation(Command::new("/bin/hc").arg(command));
+        assert_eq!(delegation("hold"), Some("Delegate=yes".into()));
+        assert_eq!(delegation("serve"), None);
     }
 
     #[test]

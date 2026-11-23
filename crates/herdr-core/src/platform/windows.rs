@@ -963,6 +963,7 @@ fn env_block(env: &BTreeMap<String, String>) -> Vec<u16> {
 }
 
 pub fn spawn_pty(
+    _name: &str,
     argv: &[String],
     env: &BTreeMap<String, String>,
     cwd: &str,

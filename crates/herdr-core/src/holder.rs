@@ -346,7 +346,8 @@ impl Holder {
             );
             return self.to_core(&mut st, &frame);
         }
-        let started = platform::spawn_pty(&spec.argv, &spec.env, &spec.cwd, spec.cols, spec.rows)
+        let name = crate::terminals::address(id);
+        let started = platform::spawn_pty(&name, &spec.argv, &spec.env, &spec.cwd, spec.cols, spec.rows)
             .and_then(|(pty, child)| Ok((pty.reader()?, pty.writer()?, pty, child)));
         let frame = match started {
             Err(e) => {
@@ -433,6 +434,7 @@ impl Holder {
                 return;
             }
         };
+        platform::terminal_ended(&crate::terminals::address(id));
         let exit = Exit { code, signal };
         let exited = Instant::now();
         let mut st = self.lock();

@@ -54,6 +54,8 @@ pub(crate) fn resume_executable() -> std::io::Result<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
+mod cgroup;
+#[cfg(target_os = "linux")]
 pub mod systemd;
 #[cfg(unix)]
 mod unix_login;
@@ -233,6 +235,15 @@ pub fn prepare_holder() {
     if let Err(error) = macos_appkit::check_in() {
         eprintln!("holder: background app registration unavailable: {error}");
     }
+    #[cfg(target_os = "linux")]
+    cgroup::setup();
+}
+
+/// A terminal's program ended: release what was set up for it when it started.
+#[allow(unused_variables)]
+pub fn terminal_ended(name: &str) {
+    #[cfg(target_os = "linux")]
+    cgroup::remove(name);
 }
 
 pub fn login_session() -> Option<LoginSession> {
