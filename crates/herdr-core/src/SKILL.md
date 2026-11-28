@@ -140,6 +140,11 @@ still resize the terminal normally. `display: {fg, bg, cursor, cell}` (as in
 `terminal.attach`) likewise answers the program's color and cell-size queries
 from its start, before any viewer attaches.
 
+On macOS and Linux, running `hc run` from an interactive shell passes the
+terminal's foreground and background colors to the program at startup, including
+with `--bg`. Pipes, `--json`, and terminals that don't answer color queries
+use the usual headless defaults.
+
 ```sh
 hc run cargo test                  # wait, stream output, return its exit code
 hc run "cd app && bun test"        # one quoted string is a shell command

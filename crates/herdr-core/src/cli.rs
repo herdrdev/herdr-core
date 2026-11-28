@@ -413,6 +413,9 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             }
             p.wait = !p.bg;
             p.die_with_parent = !p.outlive_parent; // what an older core reads
+            if !json && std::io::stdin().is_terminal() {
+                p.display = crate::platform::run_display();
+            }
             let r = call("terminal.run", to(&p))?;
             if p.wait && !asked {
                 return ran(&r);

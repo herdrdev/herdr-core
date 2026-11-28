@@ -156,7 +156,7 @@ fn take_replies(input: &[u8], facts: &mut Display) -> (Vec<u8>, bool) {
 }
 
 /// `rgb:RRRR/GGGG/BBBB` (any hex width) → `#rrggbb`.
-fn parse_rgb(body: &[u8]) -> Option<String> {
+pub(crate) fn parse_rgb(body: &[u8]) -> Option<String> {
     let s = std::str::from_utf8(body).ok()?.strip_prefix("rgb:")?;
     let parts: Vec<&str> = s.split('/').collect();
     let [r, g, b] = parts[..] else { return None };
