@@ -156,8 +156,12 @@ pub(super) async fn start(
         let id = st.reg.create(new, now_ms())?;
         let mut screen = ghostty_vt::Terminal::new(cols, rows, settings.history_bytes());
         screen.set_xtversion(&identity);
-        if let Some(display) = &p.display {
-            display.apply(&mut screen);
+        // Started from a terminal here without its own facts: answer as that terminal does.
+        let calling = p.caller.as_deref().and_then(crate::terminals::parse_id).and_then(|id| st.screens.get(&id));
+        match (&p.display, calling.map(|s| s.display())) {
+            (Some(display), _) => display.apply(&mut screen),
+            (None, Some(([fg, bg, cursor], cell))) => screen.set_display(fg, bg, cursor, Some(cell)),
+            (None, None) => {}
         }
         st.screens.insert(id, screen);
         let resume = crate::resume::Resume::new(&core.paths.state);
