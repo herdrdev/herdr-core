@@ -324,8 +324,18 @@ impl Core {
         }
     }
 
+    /// A viewer back after a dropped line and not active since only follows its own box: its size counts while it leads,
+    /// but resizing claims nothing from a viewer active meanwhile.
     pub fn viewer_resize(&self, conn: &Arc<Conn>, channel: u32, cols: u16, rows: u16) {
         let mut st = self.lock();
+        if let Some((id, v)) = Self::viewer(&mut st, conn, channel)
+            && !v.observe
+            && v.active_at.is_none()
+        {
+            v.size = (cols, rows);
+            self.apply_size(&mut st, id);
+            return;
+        }
         self.touch(&mut st, conn, channel, |v| v.size = (cols, rows));
     }
 
