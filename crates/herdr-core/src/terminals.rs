@@ -73,6 +73,10 @@ pub struct Terminal {
     /// Whether the program ever sent a 7501 report.
     #[serde(default)]
     pub reported: bool,
+    /// How many times a root status began after none (a new agent, or the same
+    /// one back): mail typed into one agent is not read by the next (private).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub agent_starts: u64,
     #[serde(default)]
     pub title: String,
     /// The terminal that started it (`t3`), set once at start.
@@ -292,6 +296,7 @@ impl Registry {
                 turn: 0,
                 first_task_turn: None,
                 reported: false,
+                agent_starts: 0,
                 title: String::new(),
                 parent: new.parent,
                 notify: new.notify,
@@ -420,6 +425,7 @@ impl Registry {
 
 /// The core's own bookkeeping in the record: saved with it, never shown.
 const PRIVATE: &[&str] = &[
+    "agent_starts",
     "first_task_turn",
     "news",
     "seen",

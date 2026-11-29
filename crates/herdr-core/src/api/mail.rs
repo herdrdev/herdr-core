@@ -2,16 +2,29 @@ use super::*;
 use crate::mail::types::*;
 use crate::mail::{Filter, Message, OWNER, Send, Thread};
 
-/// Whose mail a caller handles: an agent's (a terminal that reports status),
-/// else the owner's: a person in a shell, a script, the app.
+/// Whose mail a caller handles. In a terminal, that terminal's agent, and only
+/// while one reports status there; outside every terminal (a person's shell,
+/// a script, the app), the owner. A terminal is never the owner.
 fn mailbox_of(core: &Core, caller: Option<&str>) -> Result<String, RpcError> {
-    let Some(caller) = caller else { return Ok(OWNER.into()) };
+    let Some(caller) = caller.filter(|c| !c.starts_with("ppid:")) else { return Ok(OWNER.into()) };
     if caller.contains('/') {
         return Err(RpcError::invalid_params("mail stays on one machine: send from a terminal here"));
     }
     let st = core.lock();
-    let agent = crate::terminals::parse_id(caller).and_then(|id| st.reg.terminals.get(&id)).filter(|t| t.reported);
-    Ok(agent.map_or(OWNER.into(), |t| t.address.clone()))
+    match crate::terminals::parse_id(caller).and_then(|id| st.reg.terminals.get(&id)) {
+        Some(t) if t.status.is_some() && !crate::mail::shell_in_front(t) => Ok(t.address.clone()),
+        Some(t) => Err(RpcError::new(
+            "not_an_agent",
+            format!("{} has no agent reporting status now, so it has no mailbox", t.address),
+            format!(
+                "mail is for agents and the owner; to act as the owner, run it outside {} terminals \
+                 (env -u HC_TERMINAL_ID {} mail ...)",
+                crate::mail::CLI,
+                crate::mail::CLI
+            ),
+        )),
+        None => Err(RpcError::new("not_found", format!("no terminal {caller:?} here"), "")),
+    }
 }
 
 /// A live terminal here, or the owner: an address fixed now, never looked up again.

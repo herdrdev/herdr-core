@@ -5,6 +5,7 @@ use super::store::Journal;
 use super::{Book, Change, Message, NOTICE, Program, Seen, envelope};
 use crate::rpc::RpcError;
 use crate::runtime::{Core, now_ms};
+use crate::terminals::Terminal;
 use serde_json::json;
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -30,31 +31,33 @@ impl Mail {
         Ok(Mail { book: Mutex::new((book, journal)), typing: Mutex::default() })
     }
 
-    /// Decide against the book, write what changed, then apply it; tell subscribers.
+    /// Decide against the book, write what changed, then apply it and tell
+    /// subscribers, all under the book's lock so events keep the journal's order.
+    /// (The core's lock is taken inside the book's, never the other way round.)
     pub fn change<T>(
         &self,
         core: &Core,
         decide: impl FnOnce(&Book) -> Result<(T, Change), RpcError>,
     ) -> Result<T, RpcError> {
-        let (out, change) = {
-            let mut guard = lock(&self.book);
-            let (book, journal) = &mut *guard;
-            let (out, change) = decide(book)?;
-            if !change.is_empty() {
-                journal.append(&change).map_err(|e| RpcError::internal(format!("cannot save mail: {e}")))?;
-                book.apply(change.clone());
-            }
-            (out, change)
-        };
-        if !change.is_empty() {
-            let mut st = core.lock();
-            for m in &change.messages {
-                let data = json!({"id": m.id, "thread": m.thread, "from": m.from, "to": m.to, "state": m.state});
-                core.mail_event(&mut st, data);
-            }
-            drop(st);
-            core.changed.notify_waiters();
+        let mut guard = lock(&self.book);
+        let (book, journal) = &mut *guard;
+        let (out, change) = decide(book)?;
+        if change.is_empty() {
+            return Ok(out);
         }
+        if let Err(e) = journal.append(&change) {
+            book.burn(&change);
+            return Err(RpcError::internal(format!("cannot save mail: {e}")));
+        }
+        let mut st = core.lock();
+        for m in &change.messages {
+            let data = json!({"id": m.id, "thread": m.thread, "from": m.from, "to": m.to, "state": m.state});
+            core.mail_event(&mut st, data);
+        }
+        drop(st);
+        book.apply(change);
+        drop(guard);
+        core.changed.notify_waiters();
         Ok(out)
     }
 
@@ -105,7 +108,11 @@ async fn type_one(core: Arc<Core>, id: u32, message: Message, program: Program) 
         t.map(|t| (crate::notes::who(t), t.address.clone()))
     };
     let from = sender.as_ref().map_or(message.from.clone(), |(who, _)| who.clone());
-    let sent = core.send(id, &envelope(&message, &from), false, None).await;
+    let sent = match shell_now(&core, id, program).await {
+        true => Err(RpcError::new("unavailable", "a shell is in front: its agent left", "")),
+        // Asked again under the lock right before typing: still the agent it was planned for.
+        false => core.send_checked(id, &envelope(&message, &from), &|t| same_agent(t, program)).await,
+    };
     if sent.is_ok() {
         crash_point();
     }
@@ -129,8 +136,28 @@ async fn type_one(core: Arc<Core>, id: u32, message: Message, program: Program) 
     core.changed.notify_waiters();
 }
 
-/// Tests only: the core dies right after typing, before it records the delivery.
+/// The terminal's shell is in front now, asked of the terminal itself rather
+/// than the last poll: the agent planned for may have just ended.
+async fn shell_now(core: &Core, id: u32, program: Program) -> bool {
+    if !crate::platform::foreground_tracks_jobs() {
+        return false;
+    }
+    let pgid = core.foreground(id).await;
+    let front = (pgid > 0).then(|| crate::foreground::about(pgid)).flatten();
+    front.is_some_and(|f| f.pid as u32 == program.pid && crate::foreground::shell_root(&f))
+}
+
+fn same_agent(t: &Terminal, planned: Program) -> Result<(), RpcError> {
+    let now = Seen::of(t);
+    match (now.not_ready, now.program) {
+        (None, Some(p)) if p == planned => Ok(()),
+        (why, _) => Err(RpcError::new("unavailable", why.unwrap_or("its agent changed before typing"), "")),
+    }
+}
+
+/// Debug builds (tests) only: the core dies right after typing, before it records the delivery.
 fn crash_point() {
+    #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("HC_MAIL_CRASH_AFTER_TYPING")
         && std::fs::remove_file(&path).is_ok()
     {

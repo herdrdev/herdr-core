@@ -35,6 +35,19 @@ fn as_err(s: &Session, t: &str, args: &[&str]) -> Value {
     serde_json::from_slice(&out.stderr).unwrap()
 }
 
+/// `hc --json <args>` in terminal `t`, with `input` piped in.
+fn as_piped(s: &Session, t: &str, args: &[&str], input: &str) -> Value {
+    use std::io::Write;
+    let mut cmd = s.cmd();
+    cmd.env("HC_TERMINAL_ID", t).args([&["--json"], args].concat());
+    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{t}: hc {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
 fn message(s: &Session, id: &str) -> Value {
     s.json(&["mail", "ls", "--id", id])["messages"][0].clone()
 }
@@ -49,7 +62,7 @@ fn wait_state(s: &Session, id: &str, want: &str) {
 
 /// How many times message `id` was typed into what `t` shows now.
 fn typed(s: &Session, t: &str, id: &str) -> usize {
-    text(s, t).matches(&format!("got:<qc mail=\"{id}\"")).count()
+    text(s, t).matches(&format!("got:<hc mail=\"{id}\"")).count()
 }
 
 fn pause() {
@@ -80,7 +93,7 @@ fn a_message_is_queued_delivered_read_and_answered() {
     wait_state(&s, "m1", "delivered");
     let shown = text(&s, &t);
     assert!(
-        shown.contains("got:<qc mail=\"m1\" from=\"owner\" thread=\"th1\" reply=\"qc mail reply m1\">hello there</qc>"),
+        shown.contains("got:<hc mail=\"m1\" from=\"owner\" thread=\"th1\" reply=\"hc mail reply m1\">hello there</hc>"),
         "{shown}"
     );
     assert_eq!(message(&s, "m1")["attempts"], 1);
@@ -88,7 +101,9 @@ fn a_message_is_queued_delivered_read_and_answered() {
     assert_eq!(state(&s, "m1"), "read");
     s.json(&["mail", "send", &t, "a question", "--in", "m1"]);
     wait_state(&s, "m2", "delivered");
-    let answer = as_(&s, &t, &["mail", "reply", "m2", "the answer"]);
+    // An id alone takes its answer from what is piped in (`reply m2 <<EOF`).
+    let answer = as_piped(&s, &t, &["mail", "reply", "m2"], "the answer\n");
+    assert_eq!(answer["message"]["text"], "the answer\n");
     assert_eq!(answer["duplicate"], false);
     assert_eq!(
         (answer["message"]["to"].as_str(), answer["message"]["thread"].as_str(), answer["message"]["state"].as_str()),
@@ -200,7 +215,7 @@ fn mail_for_a_removed_terminal_bounces_and_goes_nowhere_else() {
     wait_state(&s, "m2", "delivered");
     let notice = message(&s, "m2");
     assert_eq!((notice["from"].as_str(), notice["to"].as_str()), (Some("mail"), Some(sender.as_str())));
-    assert!(text(&s, &sender).contains("got:<qc mail=\"m2\" from=\"mail\""));
+    assert!(text(&s, &sender).contains("got:<hc mail=\"m2\" from=\"mail\""));
     let all = s.json(&["mail", "ls", "--all"])["messages"].as_array().unwrap().len();
     assert_eq!(all, 2, "nothing else was sent anywhere");
     assert_eq!(s.err(&["mail", "send", &gone, "again"]).1["error"]["kind"], "not_found");
@@ -221,7 +236,7 @@ fn answers_come_back_to_their_own_thread_among_parallel_ones() {
     // Owing the owner answers, a new conversation needs --new.
     let refused = as_err(&s, &lead, &["mail", "send", "owner", "unrelated"]);
     assert_eq!(refused["error"]["kind"], "unanswered");
-    assert!(refused["error"]["hint"].as_str().unwrap().contains("qc mail reply m1"));
+    assert!(refused["error"]["hint"].as_str().unwrap().contains("hc mail reply m1"));
     as_(&s, &lead, &["mail", "send", "owner", "unrelated", "--new"]);
     // The second question goes to a worker inside its conversation.
     let help = as_(&s, &lead, &["mail", "send", "worker", "help with the second", "--in", "m2"]);
@@ -251,4 +266,73 @@ fn answers_come_back_to_their_own_thread_among_parallel_ones() {
     assert_eq!(labelled["threads"][0]["labels"]["card"], "7");
     assert_eq!(s.json(&["mail", "label", "th1", "card=9"])["labels"]["card"], "9");
     assert_eq!(s.json(&["mail", "ls", "--all", "--label", "card=9"])["threads"][0]["id"], "th1");
+}
+
+#[test]
+fn an_agent_under_a_shell_restarted_before_its_ack_gets_it_once_more() {
+    let mut s = session();
+    s.env.push(("HC_FOREGROUND_MS".into(), "50".into()));
+    let program = executable(&s, &format!("#!/bin/sh\n{}", script(&s, AGENT)));
+    // An interactive shell is the terminal's program; the agent is its child.
+    let t = run(&s, &["sh"]);
+    let root = get(&s, &t)["pid"].as_i64().unwrap();
+    s.json(&["send", &t, &program]);
+    wait_until("agent reports", || get(&s, &t)["status"]["state"] == "idle");
+    s.json(&["mail", "send", &t, "do the thing"]);
+    wait_state(&s, "m1", "delivered");
+    assert_eq!(typed(&s, &t, "m1"), 1);
+    let agent = get(&s, &t)["foreground"]["pid"].as_i64().unwrap();
+    assert_ne!(agent, root);
+    unsafe { libc::kill(agent as i32, libc::SIGKILL) };
+    wait_until("the shell is back in front", || get(&s, &t)["status"].is_null());
+    // No agent there now: its terminal has no mailbox, and nothing is typed into the shell.
+    assert_eq!(as_err(&s, &t, &["mail", "ack", "m1"])["error"]["kind"], "not_an_agent");
+    pause();
+    assert_eq!((state(&s, "m1"), typed(&s, &t, "m1")), ("delivered".into(), 1));
+    s.json(&["send", &t, &program]);
+    wait_until("typed into the next agent", || typed(&s, &t, "m1") == 2);
+    assert_eq!(get(&s, &t)["pid"].as_i64(), Some(root), "the same shell all along");
+    assert_eq!(text(&s, &t).matches("again=\"2\"").count(), 1);
+    let m = message(&s, "m1");
+    assert_eq!((m["state"].as_str(), m["attempts"].as_u64()), (Some("delivered"), Some(2)));
+    pause();
+    assert_eq!(typed(&s, &t, "m1"), 2, "once into the next agent");
+    as_(&s, &t, &["mail", "ack", "m1"]);
+    pause();
+    assert_eq!(typed(&s, &t, "m1"), 2, "read: never again");
+}
+
+#[test]
+fn a_terminal_without_an_agent_is_never_the_owner() {
+    let s = session();
+    let bot = agent(&s, &[]);
+    as_(&s, &bot, &["mail", "send", "owner", "a note"]);
+    let shell = run(&s, &["cat"]);
+    for args in [&["mail", "send", "owner", "hi"][..], &["mail", "ls"], &["mail", "reply", "m1", "x"], &["mail", "ack", "m1"]] {
+        let err = as_err(&s, &shell, args);
+        assert_eq!(err["error"]["kind"], "not_an_agent", "{args:?}");
+        assert!(err["error"]["hint"].as_str().unwrap().contains("outside"), "{err}");
+    }
+    // Reading the owner's mailbox by name works from anywhere.
+    assert_eq!(as_(&s, &shell, &["mail", "ls", "--mailbox", "owner"])["messages"][0]["id"], "m1");
+    // Outside every terminal: the owner.
+    assert_eq!(s.json(&["mail", "ack", "m1"])["messages"][0]["state"], "read");
+}
+
+#[test]
+fn mail_survives_a_planned_restart_and_is_not_typed_twice() {
+    let s = session();
+    let waiting = run(&s, &["sh", "-c", &script(&s, &format!("w go; {AGENT}"))]);
+    let ready = agent(&s, &[]);
+    s.json(&["mail", "send", &waiting, "later"]);
+    s.json(&["mail", "send", &ready, "now"]);
+    wait_state(&s, "m2", "delivered");
+    let core = s.json(&["server", "status"])["pid"].clone();
+    assert_ne!(s.json(&["server", "restart"])["pid"], core);
+    assert_eq!((state(&s, "m1"), state(&s, "m2")), ("queued".into(), "delivered".into()));
+    pause();
+    assert_eq!(typed(&s, &ready, "m2"), 1);
+    touch(&s, "go");
+    wait_state(&s, "m1", "delivered");
+    assert_eq!(typed(&s, &waiting, "m1"), 1);
 }

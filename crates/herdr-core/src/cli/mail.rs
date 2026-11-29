@@ -33,9 +33,23 @@ pub(super) fn mail(action: MailCmd, call: impl Fn(&str, Value) -> Result<Value, 
         }
         MailCmd::Reply(mut p) => {
             p.caller = Some(caller());
-            let mut words = std::mem::take(&mut p.words);
-            p.text = words.pop().unwrap_or_default();
-            p.id = words.pop();
+            (p.id, p.text) = match std::mem::take(&mut p.words).as_slice() {
+                [id, text] => (Some(id.clone()), text.clone()),
+                // `reply m42 < answer.txt`: an id alone takes its answer from what is piped in.
+                [id] if crate::mail::message_id(id) => {
+                    let piped = super::file::piped(crate::mail::MAX_TEXT).map_err(|e| match e.kind.as_str() {
+                        "usage" => RpcError::new(
+                            "usage",
+                            format!("no answer to {id}"),
+                            format!("{} mail reply {id} \"<answer>\", or pipe the answer in", crate::mail::CLI),
+                        ),
+                        _ => e,
+                    })?;
+                    (Some(id.clone()), String::from_utf8_lossy(&piped).into_owned())
+                }
+                [text] => (None, text.clone()),
+                _ => (None, String::new()),
+            };
             let r = call("mail.reply", to(&p))?;
             let how = if r["duplicate"] == true { "already answered, nothing new sent:" } else { "sent" };
             Out { human: format!("{how} {}", line(&r["message"])), json: r }

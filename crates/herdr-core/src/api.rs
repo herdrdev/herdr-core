@@ -159,17 +159,17 @@ methods! { Ctx<'_>;
         "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc; mail for subscribers that select nothing) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
         errors ["not_found", "machine_unknown"];
     "mail.send" => mail_send, crate::mail::types::MailSendParams => crate::mail::Message,
-        "Send a message to an agent (a live terminal here) or `owner`, in a new thread or `in` one. Kept on disk before this returns; typed into the agent as soon as it reports status and is not blocked, again into its next program if it restarts before reading. A message to a terminal that goes away bounces, and its sender is told.",
-        errors ["invalid_params", "not_found", "finished", "machine_unknown", "unanswered", "internal"];
+        "Send a message to an agent (a live terminal here) or `owner`, in a new thread or `in` one. Kept on disk before this returns; typed into the agent once it reports status, is not blocked and no shell is in front; again into the next agent if it restarts, or another starts in its terminal, before reading. The caller is its terminal's agent; outside every terminal, the owner. A message to a terminal that goes away bounces, and its sender is told.",
+        errors ["invalid_params", "not_found", "finished", "machine_unknown", "unanswered", "not_an_agent", "internal"];
     "mail.reply" => mail_reply, crate::mail::types::MailReplyParams => crate::mail::types::MailReplyResult,
         "Answer a message (or the one waiting for your answer): to its sender, in its thread. A second answer returns the first (duplicate) unless `again`.",
-        errors ["invalid_params", "not_found", "ambiguous", "not_yours", "internal"];
+        errors ["invalid_params", "not_found", "ambiguous", "not_yours", "not_an_agent", "internal"];
     "mail.ack" => mail_ack, crate::mail::types::MailAckParams => crate::mail::types::MailMessagesResult,
         "Mark messages sent to you read when they need no answer.",
-        errors ["not_found", "not_yours", "internal"];
+        errors ["not_found", "not_yours", "not_an_agent", "internal"];
     "mail.list" => mail_list, crate::mail::types::MailListParams => crate::mail::types::MailListResult,
         "Messages with their state (queued, delivering, delivered, read, answered, bounced), oldest first, and their threads: the caller's by default, or a mailbox, thread, message, label or all.",
-        errors ["invalid_params", "not_found", "machine_unknown"];
+        errors ["invalid_params", "not_found", "machine_unknown", "not_an_agent"];
     "mail.label" => mail_label, crate::mail::types::MailLabelParams => crate::mail::Thread,
         "Set or remove a thread's labels (free-form `key=value`, such as `card=12`, never interpreted).",
         errors ["not_found", "internal"];

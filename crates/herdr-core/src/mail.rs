@@ -18,8 +18,9 @@ mod store;
 mod tests;
 pub mod types;
 
-/// The command agents type to answer: the one name to change if the CLI is renamed.
-pub const CLI: &str = "qc";
+/// The command agents type to answer, as the binary is called today: the one
+/// place to change when the CLI is renamed.
+pub const CLI: &str = "hc";
 /// The person's mailbox: read with `mail ls --mailbox owner`, answered with `mail reply`.
 pub const OWNER: &str = "owner";
 /// Notices from the core itself (a bounce): they take no answer.
@@ -62,12 +63,15 @@ impl Stage {
     }
 }
 
-/// The program a message was typed into: another one in the same terminal
-/// (a restart) means it may never have read it.
+/// The agent a message was typed into: the terminal's program (its root) and
+/// which agent start in it. Either changing means it may never have read it:
+/// the root restarted, or an agent under a shell ended and another began.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Program {
     pub pid: u32,
     pub started_ms: u64,
+    /// The terminal's count of agent starts (a root status after none).
+    pub agent: u64,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -141,18 +145,26 @@ pub struct Seen {
 impl Seen {
     pub fn of(t: &Terminal) -> Seen {
         let program = match (t.pid, t.program_started_ms) {
-            (Some(pid), Some(started_ms)) => Some(Program { pid, started_ms }),
+            (Some(pid), Some(started_ms)) => Some(Program { pid, started_ms, agent: t.agent_starts }),
             _ => None,
         };
         // Only an agent reporting status gets typed into: a recovered shell would run the text.
         let not_ready = match &t.status {
             _ if program.is_none() => Some("its program is not running"),
+            _ if shell_in_front(t) => Some("a shell is in front: its agent left"),
             None => Some("waiting for an agent that reports status"),
             Some(s) if s.state == "blocked" => Some("it is blocked (a person must answer it first)"),
             Some(_) => None,
         };
         Seen { id: t.id(), address: t.address.clone(), live: t.is_live(), program, not_ready }
     }
+}
+
+/// The terminal's own shell is in front (where job control says so): no agent
+/// would read what is typed, whatever status it last had.
+pub fn shell_in_front(t: &Terminal) -> bool {
+    crate::platform::foreground_tracks_jobs()
+        && t.foreground.as_ref().is_some_and(|f| Some(f.pid as u32) == t.pid && crate::foreground::shell_root(f))
 }
 
 /// What a delivery round changes, and what to type.
@@ -187,10 +199,17 @@ pub struct Filter {
 pub struct Book {
     messages: BTreeMap<u32, Message>,
     threads: BTreeMap<u32, Thread>,
+    /// Ids handed out by a write that failed: it may still be on disk, so never again.
+    used: (u32, u32),
 }
 
 fn number(id: &str, prefix: &str) -> Option<u32> {
     id.strip_prefix(prefix)?.parse().ok()
+}
+
+/// Shaped like a message id (`m42`).
+pub fn message_id(word: &str) -> bool {
+    number(word, "m").is_some()
 }
 
 fn not_found(what: String) -> RpcError {
@@ -220,9 +239,16 @@ impl Book {
         }
     }
 
+    /// A write with these records failed: their ids stay used.
+    pub fn burn(&mut self, change: &Change) {
+        let top = |ids: &mut dyn Iterator<Item = u32>| ids.max().unwrap_or(0);
+        self.used.0 = self.used.0.max(top(&mut change.messages.iter().filter_map(|m| number(&m.id, "m"))));
+        self.used.1 = self.used.1.max(top(&mut change.threads.iter().filter_map(|t| number(&t.id, "th"))));
+    }
+
     fn next_message(&self, change: &Change) -> u32 {
         let taken = change.messages.iter().filter_map(|m| number(&m.id, "m"));
-        self.messages.keys().copied().chain(taken).max().unwrap_or(0) + 1
+        self.messages.keys().copied().chain(taken).max().unwrap_or(0).max(self.used.0) + 1
     }
 
     fn new_message(&self, change: &Change, from: &str, to: &str, thread: &str, text: &str, now: u64) -> Message {
@@ -246,16 +272,17 @@ impl Book {
         }
     }
 
-    /// Messages to `mailbox` still waiting for it, notices aside.
+    /// Messages `mailbox` has before it and has neither answered nor acked,
+    /// notices aside. Mail not yet typed into it is not owed anything.
     pub fn open_for(&self, mailbox: &str) -> Vec<&Message> {
-        self.messages.values().filter(|m| m.to == mailbox && m.from != NOTICE && m.state.open()).collect()
+        self.messages.values().filter(|m| m.to == mailbox && m.from != NOTICE && m.state == Stage::Delivered).collect()
     }
 
     pub fn send(&self, s: Send, now: u64) -> Result<(Message, Change), RpcError> {
         if s.from == s.to {
             return Err(RpcError::invalid_params("mail to yourself goes nowhere"));
         }
-        check_text(s.text)?;
+        let text = clean(s.text)?;
         let joined = match s.within {
             Some(id) => Some(self.thread_of(id)?),
             None => None,
@@ -278,7 +305,7 @@ impl Book {
         let mut thread = match joined {
             Some(t) => t,
             None => {
-                let n = self.threads.keys().next_back().copied().unwrap_or(0) + 1;
+                let n = self.threads.keys().next_back().copied().unwrap_or(0).max(self.used.1) + 1;
                 Thread { id: format!("th{n}"), labels: BTreeMap::new(), created_ms: now }
             }
         };
@@ -287,7 +314,7 @@ impl Book {
             set_labels(&mut thread.labels, &s.labels);
             change.threads.push(thread.clone());
         }
-        let message = self.new_message(&change, s.from, s.to, &thread.id, s.text, now);
+        let message = self.new_message(&change, s.from, s.to, &thread.id, &text, now);
         change.messages.push(message.clone());
         Ok((message, change))
     }
@@ -310,7 +337,13 @@ impl Book {
         again: bool,
         now: u64,
     ) -> Result<(Message, bool, Change), RpcError> {
-        check_text(text)?;
+        let text = &clean(text)?;
+        if id.is_none() && number(text.trim(), "m").is_some() {
+            return Err(RpcError::invalid_params(format!(
+                "{text:?} looks like a message id, not an answer: {CLI} mail reply {} \"<answer>\"",
+                text.trim()
+            )));
+        }
         let asked = match id {
             Some(id) => self.message(id).ok_or_else(|| not_found(format!("no message {id:?}")))?,
             None => match self.open_for(caller).as_slice() {
@@ -484,13 +517,16 @@ impl Book {
     }
 }
 
-fn check_text(text: &str) -> Result<(), RpcError> {
+/// The text without control characters (they would drive the recipient's
+/// terminal): newlines and tabs stay. Empty or too long is refused.
+fn clean(text: &str) -> Result<String, RpcError> {
+    let text: String = text.chars().filter(|&c| c == '\n' || c == '\t' || !c.is_control()).collect();
     match text.len() {
         0 => Err(RpcError::invalid_params("the message is empty")),
         n if n > MAX_TEXT => Err(RpcError::invalid_params(format!(
             "the message is {n} bytes, at most {MAX_TEXT}: write it to a file and send its path"
         ))),
-        _ => Ok(()),
+        _ => Ok(text),
     }
 }
 
@@ -513,5 +549,7 @@ pub fn envelope(m: &Message, from: &str) -> String {
     } else {
         format!("reply=\"{CLI} mail reply {}\"", m.id)
     };
-    format!("<{CLI} mail=\"{}\" from=\"{from}\" thread=\"{}\"{re}{again} {how}>{}</{CLI}>", m.id, m.thread, m.text)
+    // The text can't open or close a tag of ours, so it can't pose as another message.
+    let text = m.text.replace(&format!("<{CLI}"), &format!("&lt;{CLI}")).replace(&format!("</{CLI}"), &format!("&lt;/{CLI}"));
+    format!("<{CLI} mail=\"{}\" from=\"{from}\" thread=\"{}\"{re}{again} {how}>{text}</{CLI}>", m.id, m.thread)
 }
