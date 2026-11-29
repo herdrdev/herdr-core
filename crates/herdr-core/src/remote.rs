@@ -20,6 +20,13 @@ use tokio::sync::{mpsc, oneshot};
 
 /// A viewer here that a stream there goes to: its connection and channel.
 type Sink = (Arc<Conn>, u32);
+
+struct Stream {
+    sink: Sink,
+    /// The last grid forwarded to a resize-following observer.
+    remote_cols: Option<u16>,
+}
+
 /// A pending reply, its stream sink and whether resize support is required.
 type Waiting = (oneshot::Sender<Value>, Option<(Sink, bool)>);
 
@@ -45,7 +52,7 @@ pub struct Line {
     frames: mpsc::UnboundedSender<Vec<u8>>,
     pending: Mutex<HashMap<u64, Waiting>>,
     /// Stream channel there -> the viewer here.
-    streams: Mutex<HashMap<u32, Sink>>,
+    streams: Mutex<HashMap<u32, Stream>>,
     next: AtomicU64,
     /// The events subscription that keeps this machine's mirror: its call id,
     /// then its channel, and a line of events not yet whole.
@@ -92,7 +99,7 @@ impl Line {
                     Err(RpcError::new("unavailable", RESIZE_LOST, "attach again")),
                 );
             } else {
-                lock(&self.streams).insert(there as u32, sink);
+                lock(&self.streams).insert(there as u32, Stream { sink, remote_cols: None });
             }
         }
         let _ = waiter.send(reply);
@@ -427,19 +434,20 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                 let _ = line.frames.send(wire::encode(there, wire::CREDIT, &(payload.len() as u32).to_le_bytes()));
             }
             (there, wire::DATA) => {
-                if let Some((conn, here)) = lock(&line.streams).get(&there) {
+                if let Some(Stream { sink: (conn, here), .. }) = lock(&line.streams).get(&there) {
                     conn.with(|out| {
                         out.data(*here, &payload);
                     });
                 }
             }
             (there, wire::RESIZE) if payload.len() == 4 => {
-                if let Some((conn, here)) = lock(&line.streams).get(&there) {
+                if let Some(Stream { sink: (conn, here), remote_cols }) = lock(&line.streams).get_mut(&there) {
+                    *remote_cols = Some(u16::from_le_bytes([payload[0], payload[1]]));
                     conn.with(|out| out.ordered_resize(*here, &payload));
                 }
             }
             (there, wire::CLOSE) => {
-                if let Some((conn, here)) = lock(&line.streams).remove(&there) {
+                if let Some(Stream { sink: (conn, here), .. }) = lock(&line.streams).remove(&there) {
                     core.lock().relayed.remove(&(conn_key(&conn), here));
                     conn.with(|out| out.finish(here, &payload));
                 }
@@ -461,8 +469,19 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     line.close();
     // Viewers here hear that the line is gone and stay open; the programs keep
     // running there, and the viewers get them back with the line.
-    let notice = lost_notice(&m.name);
-    for (_, (conn, here)) in lock(&line.streams).drain() {
+    let streams = std::mem::take(&mut *lock(&line.streams));
+    for Stream { sink: (conn, here), remote_cols } in streams.into_values() {
+        let cols = remote_cols
+            .map(u64::from)
+            .or_else(|| {
+                core.lock()
+                    .relayed
+                    .get(&(conn_key(&conn), here))
+                    .filter(|viewer| viewer.params["resize_notifications"] != true)
+                    .and_then(|viewer| viewer.params["cols"].as_u64())
+            })
+            .unwrap_or(1);
+        let notice = lost_notice(&m.name, cols);
         conn.with(|out| {
             out.data(here, notice.as_bytes());
         });
@@ -473,8 +492,11 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
 }
 
 /// CAN first: the line may have dropped mid-sequence, which would swallow this.
-fn lost_notice(machine: &str) -> String {
-    format!("\x18\r\n[line to {machine} lost; reconnecting...]\r\n")
+fn lost_notice(machine: &str, cols: u64) -> String {
+    // Machine names are ASCII, so each byte of the notice takes one cell.
+    let full = format!("[line to {machine} lost; reconnecting...]");
+    let text = [full.as_str(), "[line lost]", "lost"].into_iter().find(|s| s.len() as u64 <= cols).unwrap_or("!");
+    format!("\x18\r\x1b[0m\x1b[2K{text}")
 }
 
 /// A machine's terminals now (after a connect, or after it says we missed
