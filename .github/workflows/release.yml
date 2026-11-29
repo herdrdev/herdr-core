@@ -69,6 +69,8 @@ jobs:
         run: |
           want="v$(sed -n 's/^version = "\(.*\)"/\1/p' crates/herdr-core/Cargo.toml | head -1)"
           [ "$want" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $want"; exit 1; }
+          # Herdr's X.Y.Z, or Quoterm's X.Y.Z-qt.N counting from 1 (qt.0 would sort level with X.Y.Z).
+          printf '%s\n' "${want#v}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-qt\.[1-9][0-9]*)?$' || { echo "not a release name: $want"; exit 1; }
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p herdr-core
       - name: Assemble macOS bundle
@@ -223,12 +225,16 @@ jobs:
           export NOTES
           scripts/manifest dist > dist/manifest.json && cat dist/manifest.json
       # A pre-release: never GitHub's "latest" until promote.yml says so.
+      # A published release never changes: the builds aren't byte for byte
+      # reproducible, and lists people already have name these sha256s. A
+      # re-run of a published tag only passes if it has exactly these files.
       - name: GitHub pre-release
         run: |
           version=${GITHUB_REF_NAME#v}
           files=(dist/herdr-core-*.tar.gz dist/herdr-core-*.zip dist/manifest.json)
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" --clobber "${files[@]}"
+            gh release download "$GITHUB_REF_NAME" --dir published
+            scripts/same-release published "${files[@]}"
           else
             gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
               --title "herdr-core $version (Quoterm)" --notes-file dist/notes.md "${files[@]}"

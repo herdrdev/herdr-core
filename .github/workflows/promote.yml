@@ -36,7 +36,7 @@ jobs:
     steps:
       - name: Version
         run: |
-          printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-qt\.[0-9]+)?$' || { echo "bad version: $VERSION"; exit 1; }
+          printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-qt\.[1-9][0-9]*)?$' || { echo "bad version: $VERSION"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: v${{ inputs.version }}

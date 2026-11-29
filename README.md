@@ -218,7 +218,7 @@ small separate commits, so upstream merges stay easy:
 
 ### Releasing
 
-1. Set `version` in `crates/herdr-core/Cargo.toml` to the next `X.Y.Z-qt.N`, and
+1. Set `version` in `crates/herdr-core/Cargo.toml` to the next `X.Y.Z-qt.N` (N counts from 1), and
    write its `## [X.Y.Z-qt.N] - YYYY-MM-DD` section in CHANGELOG.md.
 2. Once CI passes, push the tag `vX.Y.Z-qt.N`. `release.yml` builds all five
    targets and publishes a GitHub **pre-release** (archives and `manifest.json`).
@@ -226,6 +226,9 @@ small separate commits, so upstream merges stay easy:
    To try it, point a machine at that channel:
    `HERDR_RELEASES_URL=https://raw.githubusercontent.com/q0tik/quoterm-core/releases/prerelease`,
    or install one version with `HC_VERSION=X.Y.Z-qt.N`.
+   A published release never changes: re-running its tag passes only if the
+   build has exactly the published files (`scripts/same-release`), and
+   `core/<v>/manifest.json` is never rewritten. To fix a release, release the next N.
 3. To give it to everyone, run `gh workflow run promote.yml -f version=X.Y.Z-qt.N`:
    GitHub's latest release, `core/latest.json`, `core/install.sh` and `install.ps1`.
 

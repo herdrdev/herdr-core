@@ -148,6 +148,8 @@ fn quoterm_releases_sit_between_herdrs() {
         }
     }
     assert!(!older("hc 0.1.22-rc.1", "hc 0.1.22") && !older("hc 0.1.22", "hc 0.1.22-rc.1"), "unparsed");
+    // qt.0 is no release name: never level with Herdr's 0.1.22, never between.
+    assert!(!older("hc 0.1.22", "hc 0.1.22-qt.0") && !older("hc 0.1.22-qt.0", "hc 0.1.22-qt.1"), "qt.0 unparsed");
 }
 
 #[test]
@@ -155,8 +157,19 @@ fn update_takes_quoterm_release_names() {
     for good in ["0.1.4", "0.1.22-qt.1", "10.20.30-qt.40"] {
         assert_eq!(release_version(good).as_deref(), Ok(good));
     }
-    for bad in ["0.1", "0.1.4.5", "0.1.4-rc.1", "0.1.4-qt", "0.1.4-qt.", "0.1.4-qt.x", "v0.1.4", "0.1.4-qt.1/../x", ""]
-    {
+    for bad in [
+        "0.1",
+        "0.1.4.5",
+        "0.1.4-rc.1",
+        "0.1.4-qt",
+        "0.1.4-qt.",
+        "0.1.4-qt.x",
+        "0.1.4-qt.0",
+        "0.1.4-qt.01",
+        "v0.1.4",
+        "0.1.4-qt.1/../x",
+        "",
+    ] {
         assert!(release_version(bad).is_err(), "{bad:?}");
     }
 }

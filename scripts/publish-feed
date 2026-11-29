@@ -13,7 +13,8 @@
 #     core/latest.json and core/install.sh, install.ps1: what everyone gets.
 #     The version's core/<v>/manifest.json must already be there.
 #
-# A list never goes back to an older version (FORCE=1 does).
+# A list never goes back to an older version (FORCE=1 does), and a
+# version's own manifest never changes.
 set -eu
 feed=${1:?usage: scripts/publish-feed <releases checkout> <manifest.json> prerelease|latest}
 manifest=${2:?usage: scripts/publish-feed <releases checkout> <manifest.json> prerelease|latest}
@@ -43,13 +44,23 @@ point() {
 }
 
 version=$(version_of "$manifest")
-printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-qt\.[0-9]+)?$' || { echo "publish-feed: bad version '$version' in $manifest" >&2; exit 1; }
+printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-qt\.[1-9][0-9]*)?$' || { echo "publish-feed: bad version '$version' in $manifest" >&2; exit 1; }
+
+# A version's list never changes once published: people's installs check
+# its sha256s. Writing the same one again (a re-run) is fine.
+keep() {
+    if [ -f "$2" ] && ! cmp -s "$1" "$2"; then
+        echo "publish-feed: $2 is already published with other files; release the next X.Y.Z-qt.N instead" >&2
+        exit 1
+    fi
+    cp "$1" "$2"
+}
 
 case $channel in
     prerelease)
         mkdir -p "$feed/core/$version" "$feed/prerelease/core/$version"
-        cp "$manifest" "$feed/core/$version/manifest.json"
-        cp "$manifest" "$feed/prerelease/core/$version/manifest.json"
+        keep "$manifest" "$feed/core/$version/manifest.json"
+        keep "$manifest" "$feed/prerelease/core/$version/manifest.json"
         cp "$root/distribution/install.sh" "$root/distribution/install.ps1" "$feed/prerelease/core/"
         point "$feed/prerelease/core"
         ;;

@@ -19,11 +19,16 @@ pub(super) fn release_version(s: &str) -> Result<String, String> {
 }
 
 /// `0.1.4` → (0, 1, 4, 0); Quoterm's `0.1.4-qt.2` → (0, 1, 4, 2): its own
-/// releases on top of Herdr's 0.1.4, older than Herdr's 0.1.5.
+/// releases on top of Herdr's 0.1.4, older than Herdr's 0.1.5. Quoterm's
+/// releases count from qt.1: `qt.0` (or `qt.01`) is no release name, so it
+/// can never sort level with Herdr's own 0.1.4.
 fn version_key(s: &str) -> Option<(u64, u64, u64, u64)> {
     let number = |p: &str| (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).then(|| p.parse().ok()).flatten();
     let (base, qt) = match s.split_once('-') {
-        Some((base, suffix)) => (base, number(suffix.strip_prefix("qt.")?)?),
+        Some((base, suffix)) => {
+            let n = suffix.strip_prefix("qt.")?;
+            (base, number(n).filter(|_| !n.starts_with('0'))?)
+        }
         None => (s, 0),
     };
     let mut parts = base.split('.').map(number);
