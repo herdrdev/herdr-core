@@ -22,6 +22,9 @@ Talk to programs
   interrupt <t>               press the stop key, report what happened
   wait <t>                    wait until it stops working (--output X: until it prints X,
                               --children: your helpers). Use it instead of sleep.
+  mail send|reply|ack|ls|label
+                              messages kept until read, answers back in their
+                              conversation (--skill: Mail)
   put <t> <file>              send a file beside it, print where it landed
 
 No terminal

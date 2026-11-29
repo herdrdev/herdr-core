@@ -139,6 +139,12 @@ Report with `hc send t3 "<result or blocker>"` when done or stuck, not just to
 acknowledge. hc itself notifies you when a child cannot report (blocked,
 error, exited); inspect its screen.
 
+Mail is the other way to talk: kept until read, typed in again after a
+restart, answered in its own conversation. If you receive
+`<qc mail="m42" ... reply="qc mail reply m42">`, answer with exactly that
+command (`qc mail reply m42 "..."`), or `qc mail ack m42` when no answer is
+needed. "Mail" at the end of this manual has the rest.
+
 ## Run programs
 
 API clients that already know a terminal's pane size can pass `size: {cols, rows}`

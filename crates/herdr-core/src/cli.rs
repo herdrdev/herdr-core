@@ -79,7 +79,7 @@ enum Cmd {
         #[command(subcommand)]
         action: FileCmd,
     },
-    /// Messages between agents and the owner that never go astray: send, reply, ack, ls, label.
+    /// Messages between agents and the owner, kept until read: send, reply, ack, ls, label.
     Mail {
         #[command(subcommand)]
         action: mail::MailCmd,
@@ -131,7 +131,7 @@ enum Cmd {
 }
 
 const HELP: &str = include_str!("help.txt");
-const SKILL: &str = include_str!("SKILL.md");
+const SKILL: &str = concat!(include_str!("SKILL.md"), include_str!("MAIL.md"));
 
 /// Every command a person or agent can type (for checking the help names them all).
 pub fn command_names() -> Vec<String> {

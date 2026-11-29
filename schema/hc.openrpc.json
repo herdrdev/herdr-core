@@ -687,6 +687,176 @@
         ],
         "type": "object"
       },
+      "MailListResult": {
+        "properties": {
+          "messages": {
+            "description": "Oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/Message"
+            },
+            "type": "array"
+          },
+          "threads": {
+            "description": "The threads they belong to.",
+            "items": {
+              "$ref": "#/components/schemas/Thread"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "messages",
+          "threads"
+        ],
+        "type": "object"
+      },
+      "MailMessagesResult": {
+        "properties": {
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/Message"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "type": "object"
+      },
+      "MailReplyResult": {
+        "properties": {
+          "duplicate": {
+            "description": "The answer was already sent: this is it, nothing new went out.",
+            "type": "boolean"
+          },
+          "message": {
+            "$ref": "#/components/schemas/Message"
+          }
+        },
+        "required": [
+          "duplicate",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Message": {
+        "properties": {
+          "answer": {
+            "description": "Its answer (the latest).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attempts": {
+            "description": "Times it was typed into its recipient; more than one means again after a restart.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "delivered_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "from": {
+            "description": "A terminal address, `owner`, or `mail` (a notice from the core).",
+            "type": "string"
+          },
+          "id": {
+            "description": "`m42`: this message, forever on this core.",
+            "type": "string"
+          },
+          "in_reply_to": {
+            "description": "The message this one answers.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "into": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Program"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The program it was last typed into."
+          },
+          "read_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/Stage",
+            "description": "queued, delivering, delivered, read, answered or bounced."
+          },
+          "text": {
+            "type": "string"
+          },
+          "thread": {
+            "description": "`th7`: the conversation it belongs to.",
+            "type": "string"
+          },
+          "to": {
+            "description": "A terminal address or `owner`.",
+            "type": "string"
+          },
+          "why": {
+            "description": "Why it is still waiting, or why it bounced.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "thread",
+          "from",
+          "to",
+          "text",
+          "state",
+          "attempts",
+          "created_ms"
+        ],
+        "type": "object"
+      },
+      "Program": {
+        "description": "The program a message was typed into: another one in the same terminal\n(a restart) means it may never have read it.",
+        "properties": {
+          "pid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "started_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pid",
+          "started_ms"
+        ],
+        "type": "object"
+      },
       "PutBeginResult": {
         "properties": {
           "transfer": {
@@ -1057,6 +1227,40 @@
           "turn"
         ],
         "type": "object"
+      },
+      "Stage": {
+        "oneOf": [
+          {
+            "const": "queued",
+            "description": "Kept, not yet typed into its recipient.",
+            "type": "string"
+          },
+          {
+            "const": "delivering",
+            "description": "Being typed now (after a crash: typed or not, it goes again).",
+            "type": "string"
+          },
+          {
+            "const": "delivered",
+            "description": "Typed into its recipient's input (the owner's: in their mailbox).",
+            "type": "string"
+          },
+          {
+            "const": "read",
+            "description": "Its recipient acknowledged it: no answer needed.",
+            "type": "string"
+          },
+          {
+            "const": "answered",
+            "description": "Its recipient answered it.",
+            "type": "string"
+          },
+          {
+            "const": "bounced",
+            "description": "Its recipient is gone; it went nowhere else.",
+            "type": "string"
+          }
+        ]
       },
       "Status": {
         "description": "One 7501 record. Words are the program's own; nothing is translated.",
@@ -1486,6 +1690,32 @@
           "screen",
           "cols",
           "rows"
+        ],
+        "type": "object"
+      },
+      "Thread": {
+        "properties": {
+          "created_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "`th7`.",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Free-form `key=value`, never interpreted (`card=12`).",
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "created_ms"
         ],
         "type": "object"
       },
@@ -3975,7 +4205,7 @@
       }
     },
     {
-      "description": "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
+      "description": "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc; mail for subscribers that select nothing) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
       "errors": [
         {
           "code": -32000,
@@ -4050,6 +4280,445 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/SubscribeResult"
+        }
+      }
+    },
+    {
+      "description": "Send a message to an agent (a live terminal here) or `owner`, in a new thread or `in` one. Kept on disk before this returns; typed into the agent as soon as it reports status and is not blocked, again into its next program if it restarts before reading. A message to a terminal that goes away bounces, and its sender is told.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "finished"
+          },
+          "message": "finished"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unanswered"
+          },
+          "message": "unanswered"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "mail.send",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who sends (`HC_TERMINAL_ID` of an agent; anyone else is the owner).",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "description": "Who sends (`HC_TERMINAL_ID` of an agent; anyone else is the owner).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Join a conversation: a message (`m42`) or thread (`th7`); without it a new thread starts.",
+          "name": "in",
+          "required": false,
+          "schema": {
+            "description": "Join a conversation: a message (`m42`) or thread (`th7`); without it a new thread starts.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Thread labels, key=value (`card=12`).",
+          "name": "labels",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Thread labels, key=value (`card=12`).",
+            "type": "object"
+          }
+        },
+        {
+          "description": "A new conversation although the owner waits for your answer.",
+          "name": "new",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "A new conversation although the owner waits for your answer.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "The message (at most 16 KiB; longer goes in a file).",
+          "name": "text",
+          "required": true,
+          "schema": {
+            "description": "The message (at most 16 KiB; longer goes in a file).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Who gets it: an agent's terminal (`t7` or a name) or `owner`.",
+          "name": "to",
+          "required": true,
+          "schema": {
+            "description": "Who gets it: an agent's terminal (`t7` or a name) or `owner`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Message"
+        }
+      }
+    },
+    {
+      "description": "Answer a message (or the one waiting for your answer): to its sender, in its thread. A second answer returns the first (duplicate) unless `again`.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "ambiguous"
+          },
+          "message": "ambiguous"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_yours"
+          },
+          "message": "not_yours"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "mail.reply",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Answer again although you already answered it.",
+          "name": "again",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Answer again although you already answered it.",
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The message you answer (`m42`); without it, the one message waiting for your answer.",
+          "name": "id",
+          "required": false,
+          "schema": {
+            "description": "The message you answer (`m42`); without it, the one message waiting for your answer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The answer.",
+          "name": "text",
+          "required": false,
+          "schema": {
+            "default": "",
+            "description": "The answer.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MailReplyResult"
+        }
+      }
+    },
+    {
+      "description": "Mark messages sent to you read when they need no answer.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_yours"
+          },
+          "message": "not_yours"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "mail.ack",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Messages read that need no answer (`m42`).",
+          "name": "ids",
+          "required": true,
+          "schema": {
+            "description": "Messages read that need no answer (`m42`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MailMessagesResult"
+        }
+      }
+    },
+    {
+      "description": "Messages with their state (queued, delivering, delivered, read, answered, bounced), oldest first, and their threads: the caller's by default, or a mailbox, thread, message, label or all.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        }
+      ],
+      "name": "mail.list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Every mailbox.",
+          "name": "all",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Every mailbox.",
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "One message (`m42`).",
+          "name": "id",
+          "required": false,
+          "schema": {
+            "description": "One message (`m42`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Threads with these labels (`card=12`).",
+          "name": "labels",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Threads with these labels (`card=12`).",
+            "type": "object"
+          }
+        },
+        {
+          "description": "Whose mail (to or from them): `owner`, `t7` or a name. Default: yours.",
+          "name": "mailbox",
+          "required": false,
+          "schema": {
+            "description": "Whose mail (to or from them): `owner`, `t7` or a name. Default: yours.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Only these states (queued, delivering, delivered, read, answered, bounced).",
+          "name": "state",
+          "required": false,
+          "schema": {
+            "description": "Only these states (queued, delivering, delivered, read, answered, bounced).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "One conversation (`th7`).",
+          "name": "thread",
+          "required": false,
+          "schema": {
+            "description": "One conversation (`th7`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MailListResult"
+        }
+      }
+    },
+    {
+      "description": "Set or remove a thread's labels (free-form `key=value`, such as `card=12`, never interpreted).",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "mail.label",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Labels to set, key=value; `key=` removes one.",
+          "name": "labels",
+          "required": true,
+          "schema": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Labels to set, key=value; `key=` removes one.",
+            "type": "object"
+          }
+        },
+        {
+          "description": "The thread (`th7`).",
+          "name": "thread",
+          "required": true,
+          "schema": {
+            "description": "The thread (`th7`).",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Thread"
         }
       }
     },
