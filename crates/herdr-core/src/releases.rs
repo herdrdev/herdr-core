@@ -1,4 +1,4 @@
-//! Released builds on releases.herdr.dev: the list (`core/latest.json`, or
+//! Released builds on [`FEED`]: the list (`core/latest.json`, or
 //! `core/<version>/manifest.json` for one version) and its checked
 //! downloads. curl, sha256sum/shasum (Windows: its own crypto) and tar do
 //! the work: no HTTP or crypto code in hc for something run this rarely.
@@ -22,15 +22,29 @@ pub struct Target {
     pub sha256: String,
 }
 
-fn base() -> String {
-    std::env::var("HERDR_RELEASES_URL")
-        .unwrap_or_else(|_| "https://releases.herdr.dev".into())
-        .trim_end_matches('/')
-        .into()
+/// Quoterm's release list: the `releases` branch of q0tik/quoterm-core.
+/// Each list gives full URLs (GitHub release assets) and their sha256.
+/// `HERDR_RELEASES_URL` points elsewhere (tests, mirrors). Keep in step with
+/// distribution/install.sh and install.ps1 (a test checks).
+pub const FEED: &str = "https://raw.githubusercontent.com/q0tik/quoterm-core/releases";
+
+/// Herdr's own release service: a macOS bundle from it must carry Herdr's
+/// Developer ID. From any other list (Quoterm's, a test server) the core's
+/// identifier is enough: ad-hoc until Quoterm signs with a Developer ID.
+pub const HERDR_FEED: &str = "https://releases.herdr.dev";
+
+/// Whether bundles from `base` must carry Herdr's Developer ID (macOS bundles only).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn needs_herdr_signature(base: &str) -> bool {
+    base.trim_end_matches('/') == HERDR_FEED
+}
+
+pub(crate) fn base() -> String {
+    std::env::var("HERDR_RELEASES_URL").unwrap_or_else(|_| FEED.into()).trim_end_matches('/').into()
 }
 
 fn unavailable(why: String) -> RpcError {
-    RpcError::new("unavailable", why, "check your connection; the releases are at releases.herdr.dev")
+    RpcError::new("unavailable", why, format!("check your connection; the releases are at {FEED}"))
 }
 
 fn curl(url: &str, to: &Path) -> Result<(), RpcError> {
@@ -145,4 +159,30 @@ impl Drop for Scratch {
 /// This machine as release targets name it: `linux-x86_64`, `macos-aarch64`.
 pub fn this_target() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_herdrs_feed_needs_herdrs_signature() {
+        assert!(needs_herdr_signature(HERDR_FEED));
+        assert!(needs_herdr_signature("https://releases.herdr.dev/"));
+        assert!(!needs_herdr_signature(FEED));
+        assert!(!needs_herdr_signature("file:///tmp/releases"));
+    }
+
+    #[test]
+    fn installers_default_to_the_same_feed() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for script in ["distribution/install.sh", "distribution/install.ps1", "scripts/manifest"] {
+            let text = std::fs::read_to_string(root.join(script)).unwrap();
+            assert!(text.contains(FEED), "{script} does not default to {FEED}");
+            assert!(
+                !text.contains("https://releases.herdr.dev/core/install"),
+                "{script} still tells people to use Herdr's installer"
+            );
+        }
+    }
 }

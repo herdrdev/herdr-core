@@ -1,0 +1,40 @@
+#!/bin/sh
+# A tag that is already published again (a re-run of release.yml): passes only
+# when the new build has exactly the published files. Builds aren't byte for
+# byte reproducible, and every list that names this release (core/latest.json,
+# core/<v>/manifest.json, people's caches) holds the published sha256s, so
+# replacing a file would break every install and update of it.
+#
+#   scripts/same-release <folder of the published files> <new file>...
+set -eu
+published=${1:?usage: scripts/same-release <published folder> <new file>...}
+shift
+[ "$#" -gt 0 ] || { echo "same-release: no new files" >&2; exit 2; }
+
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+    else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+
+differs=0
+for f in "$@"; do
+    name=$(basename "$f")
+    if [ ! -f "$published/$name" ]; then
+        echo "same-release: $name is not in the published release" >&2
+        differs=1
+    elif [ "$(sha256 "$f")" != "$(sha256 "$published/$name")" ]; then
+        echo "same-release: $name differs from the published one" >&2
+        differs=1
+    fi
+done
+for f in "$published"/*; do
+    [ -f "$f" ] || continue
+    found=0
+    for g in "$@"; do [ "$(basename "$g")" = "$(basename "$f")" ] && found=1; done
+    [ "$found" = 1 ] || { echo "same-release: the published $(basename "$f") is missing from this build" >&2; differs=1; }
+done
+if [ "$differs" = 1 ]; then
+    echo "same-release: this release is published and never changes; release the next X.Y.Z-qt.N instead" >&2
+    exit 1
+fi
+echo "same-release: already published with exactly these files"

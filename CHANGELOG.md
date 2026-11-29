@@ -1,5 +1,10 @@
 # herdr-core changelog
 
+## [0.1.22-qt.3] - 2026-11-29
+
+### New
+- **Quoterm's own core.** Installs and updates come from Quoterm's releases (q0tik/quoterm-core), and `hc --version` says `0.1.22-qt.3`. Same terminals, paths and commands as Herdr's 0.1.22, with Herdr's fixes since.
+
 ## [0.1.22] - 2026-11-22
 
 ### New

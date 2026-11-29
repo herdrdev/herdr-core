@@ -9,23 +9,38 @@ pub(super) fn version_of(path: &std::path::Path) -> Option<String> {
     (out.status.success() && v.starts_with("hc ")).then_some(v)
 }
 
-/// A release name for `--version`: `0.1.4` (it goes into a URL).
+/// A release name for `--version`: `0.1.4`, or Quoterm's `0.1.4-qt.2` (it goes into a URL).
 pub(super) fn release_version(s: &str) -> Result<String, String> {
-    let parts: Vec<&str> = s.split('.').collect();
-    let number = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-    if parts.len() == 3 && parts.iter().all(number) {
+    if version_key(s).is_some() {
         Ok(s.into())
     } else {
-        Err(format!("expected a release like 0.1.4, got {s:?}"))
+        Err(format!("expected a release like 0.1.4 or 0.1.4-qt.1, got {s:?}"))
     }
 }
 
-/// `hc 0.1.9` is older than `hc 0.2.0`; anything unparsed is not older.
-pub(super) fn older(a: &str, b: &str) -> bool {
-    let parts = |v: &str| -> Option<Vec<u64>> {
-        v.strip_prefix("hc ")?.split(['.', '-']).take(3).map(|p| p.parse().ok()).collect()
+/// `0.1.4` → (0, 1, 4, 0); Quoterm's `0.1.4-qt.2` → (0, 1, 4, 2): its own
+/// releases on top of Herdr's 0.1.4, older than Herdr's 0.1.5. Quoterm's
+/// releases count from qt.1: `qt.0` (or `qt.01`) is no release name, so it
+/// can never sort level with Herdr's own 0.1.4.
+fn version_key(s: &str) -> Option<(u64, u64, u64, u64)> {
+    let number = |p: &str| (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).then(|| p.parse().ok()).flatten();
+    let (base, qt) = match s.split_once('-') {
+        Some((base, suffix)) => {
+            let n = suffix.strip_prefix("qt.")?;
+            (base, number(n).filter(|_| !n.starts_with('0'))?)
+        }
+        None => (s, 0),
     };
-    matches!((parts(a), parts(b)), (Some(a), Some(b)) if a < b)
+    let mut parts = base.split('.').map(number);
+    let key = (parts.next()??, parts.next()??, parts.next()??, qt);
+    parts.next().is_none().then_some(key)
+}
+
+/// `hc 0.1.9` is older than `hc 0.2.0`, `hc 0.1.9` than `hc 0.1.9-qt.1`;
+/// anything unparsed is not older.
+pub(super) fn older(a: &str, b: &str) -> bool {
+    let key = |v: &str| version_key(v.strip_prefix("hc ")?);
+    matches!((key(a), key(b)), (Some(a), Some(b)) if a < b)
 }
 
 /// The installed binary can be current while a core started before it was

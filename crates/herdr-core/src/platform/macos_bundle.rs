@@ -7,6 +7,8 @@ use std::process::Command;
 pub const EXECUTABLE: &str = "Contents/MacOS/herdr-core";
 const REQUIREMENT: &str =
     "=identifier \"dev.herdr.core\" and anchor apple generic and certificate leaf[subject.OU] = \"2W9652Q7QR\"";
+/// Quoterm's releases: a Developer ID signature with the core's identifier.
+const QUOTERM_REQUIREMENT: &str = "=identifier \"dev.herdr.core\" and anchor apple generic";
 const LSREGISTER: &str =
     "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 
@@ -34,11 +36,15 @@ pub fn verify(path: &Path, local: bool) -> io::Result<()> {
     if verify(REQUIREMENT).is_ok() {
         return Ok(());
     }
-    // Explicit local builds can be ad-hoc, but another team's signature is never ours.
+    // Local builds and Quoterm's releases can be ad-hoc or carry Quoterm's
+    // Developer ID once it has one. Either way the core's identifier.
     if local {
         let out = Command::new("/usr/bin/codesign").arg("-dv").arg(path).output()?;
         if String::from_utf8_lossy(&out.stderr).lines().any(|line| line == "Signature=adhoc") {
             return verify("=identifier \"dev.herdr.core\"");
+        }
+        if verify(QUOTERM_REQUIREMENT).is_ok() {
+            return Ok(());
         }
     }
     Err(io::Error::other("expected Herdr's Developer ID signature (dev.herdr.core, team 2W9652Q7QR)"))
@@ -421,6 +427,29 @@ mod tests {
     #[test]
     fn another_vendor_is_not_a_core_release() {
         assert!(verify(Path::new("/bin/ls"), true).is_err());
+    }
+
+    #[test]
+    fn an_ad_hoc_core_is_a_release_only_from_quoterms_feed() {
+        let root = std::env::temp_dir().join(format!("hc-adhoc-{}", super::super::random_hex()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sign = |name: &str, identifier: &str| {
+            let bin = root.join(name);
+            std::fs::copy("/bin/ls", &bin).unwrap();
+            let ok = Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--identifier", identifier])
+                .arg(&bin)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+            bin
+        };
+        let core = sign("core", "dev.herdr.core");
+        assert!(verify(&core, true).is_ok(), "Quoterm's feed takes an ad-hoc core");
+        assert!(verify(&core, false).is_err(), "Herdr's feed wants Herdr's Developer ID");
+        let other = sign("other", "dev.example.other");
+        assert!(verify(&other, true).is_err(), "another identifier is never the core");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

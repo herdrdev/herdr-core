@@ -85,11 +85,19 @@ hc wait --children any             # next child's news or a message to you
 
 Never sleep or poll to wait for anything hc runs: `hc wait <t>` (it stops
 working or exits), `hc wait <t> --output X` (it prints X, e.g. a server is
-ready), `hc wait --children` (your helpers). Wait can return before all
-children finish:
+ready), `hc wait --children` (your helpers).
+
+Want every helper done? Use `--children all`, not `any` in a loop.
+One `hc wait` per tool call. No loops, no `seq`, no grepping its output to
+wait again in the same call. Messages to you arrive only after your tool call
+ends, so a loop hides every report until it finishes. When a wait returns,
+end the tool call, look at the result, then start a new wait if needed.
+
+Wait can return before all children finish:
 - `reason: message`: the message arrives as your next input, possibly late;
-  it is not output to fetch with `hc read`. Process it and wait again if needed.
-- `reason: timeout` (default 180 seconds): a check-in, not failure; wait again.
+  it is not output to fetch with `hc read`. End the tool call to receive it.
+- `reason: timeout` (default 180 seconds): a check-in, not failure; wait again
+  in a new tool call.
 - A child with a sent launch task counts as working until its turn advances
   past delivery, its root reports done, blocked, error after delivery, or it
   exits. Startup words and child records do not complete that task in either
