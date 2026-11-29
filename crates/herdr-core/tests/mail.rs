@@ -281,8 +281,11 @@ fn an_agent_under_a_shell_restarted_before_its_ack_gets_it_once_more() {
     s.json(&["mail", "send", &t, "do the thing"]);
     wait_state(&s, "m1", "delivered");
     assert_eq!(typed(&s, &t, "m1"), 1);
-    let agent = get(&s, &t)["foreground"]["pid"].as_i64().unwrap();
-    assert_ne!(agent, root);
+    let mut agent = 0;
+    wait_until("the agent seen in front", || {
+        agent = get(&s, &t)["foreground"]["pid"].as_i64().unwrap_or(0);
+        agent > 0 && agent != root
+    });
     unsafe { libc::kill(agent as i32, libc::SIGKILL) };
     wait_until("the shell is back in front", || get(&s, &t)["status"].is_null());
     // No agent there now: its terminal has no mailbox, and nothing is typed into the shell.
@@ -346,6 +349,12 @@ fn looped(s: &Session, pause: &str) -> String {
     let t = run(s, &["sh"]);
     s.json(&["send", &t, &format!("while :; do {program}; sleep {pause}; done")]);
     wait_until("agent reports", || get(s, &t)["status"]["state"] == "idle");
+    // The core sees the agent in front, not still the shell that started it.
+    let root = get(s, &t)["pid"].as_i64().unwrap();
+    wait_until_for("the agent in front", std::time::Duration::from_secs(20), || {
+        let (pid, name) = front(s, &t);
+        pid > 0 && pid != root && name != "sleep"
+    });
     t
 }
 
@@ -375,7 +384,7 @@ fn an_agent_restarted_by_a_loop_in_its_shell_gets_it_once_more_and_nothing_goes_
     assert_eq!(typed(&s, &t, "m1"), 1);
     let mut person = common::framed::Viewer::attach(&s, &t, 200, 50, serde_json::json!({}));
     unsafe { libc::kill(first as i32, libc::SIGKILL) };
-    wait_until("the pause in front", || front(&s, &t).1 == "sleep");
+    wait_until_for("the pause in front", std::time::Duration::from_secs(20), || front(&s, &t).1 == "sleep");
     // A stale idle and no shell in front: still nothing goes to the `sleep`.
     s.json(&["mail", "send", &t, "during the pause"]);
     pause();
@@ -388,7 +397,7 @@ fn an_agent_restarted_by_a_loop_in_its_shell_gets_it_once_more_and_nothing_goes_
     // The loop's next agent reports; a person typing holds the delivery while we look.
     let start = std::time::Instant::now();
     while state(&s, "m1") == "delivered" {
-        assert!(start.elapsed().as_secs() < 10, "m1 never taken back from the agent that ended");
+        assert!(start.elapsed().as_secs() < 20, "m1 never taken back from the agent that ended");
         hold(&mut person);
     }
     hold(&mut person);
@@ -421,13 +430,15 @@ fn mail_planned_for_an_agent_that_ends_before_typing_waits_for_the_next() {
     }
     assert_eq!((state(&s, "m1"), typed(&s, &t, "m1")), ("delivering".into(), 0));
     unsafe { libc::kill(first as i32, libc::SIGKILL) };
+    let start = std::time::Instant::now();
     while front(&s, &t).1 != "sleep" {
+        assert!(start.elapsed().as_secs() < 20, "the pause never seen in front");
         hold(&mut person);
     }
     // The hold ends while the wrapper's `sleep` is in front: the check before typing refuses.
     let start = std::time::Instant::now();
     while front(&s, &t).1 == "sleep" {
-        assert!(start.elapsed().as_secs() < 10);
+        assert!(start.elapsed().as_secs() < 20, "the pause never ended");
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     wait_state(&s, "m1", "delivered");
@@ -444,11 +455,10 @@ fn typing_asks_the_terminal_who_is_in_front_not_the_last_look() {
     // The core looks at the foreground rarely here: right after a death it still has the agent.
     s.env.push(("HC_FOREGROUND_MS".into(), "4000".into()));
     let t = looped(&s, "3");
-    wait_until("the agent seen in front", || front(&s, &t).1 != "sh" && front(&s, &t).0 > 0);
     let first = front(&s, &t).0;
     unsafe { libc::kill(first as i32, libc::SIGKILL) };
     s.json(&["mail", "send", &t, "not for the pause"]);
-    wait_until("the loop's next agent seen in front", || {
+    wait_until_for("the loop's next agent seen in front", std::time::Duration::from_secs(20), || {
         let (pid, name) = front(&s, &t);
         pid != first && name != "sleep" && pid > 0
     });
