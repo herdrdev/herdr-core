@@ -1,0 +1,62 @@
+#!/bin/sh
+# Writes a release into Quoterm's release list: a checkout of the `releases`
+# branch, served as https://raw.githubusercontent.com/q0tik/quoterm-core/releases
+# (releases::FEED). The archives are GitHub release assets; a manifest gives
+# their full URLs and sha256, so a list file that a cache still serves old
+# only points at an older, still complete release.
+#
+#   scripts/publish-feed <releases checkout> <manifest.json> prerelease
+#     core/<v>/manifest.json, and the prerelease channel (prerelease/core/:
+#     latest.json, <v>/manifest.json, install.sh, install.ps1). Point a
+#     machine at it with HERDR_RELEASES_URL=<feed>/prerelease.
+#   scripts/publish-feed <releases checkout> <manifest.json> latest
+#     core/latest.json and core/install.sh, install.ps1: what everyone gets.
+#     The version's core/<v>/manifest.json must already be there.
+#
+# A list never goes back to an older version (FORCE=1 does).
+set -eu
+feed=${1:?usage: scripts/publish-feed <releases checkout> <manifest.json> prerelease|latest}
+manifest=${2:?usage: scripts/publish-feed <releases checkout> <manifest.json> prerelease|latest}
+channel=${3:?usage: scripts/publish-feed <releases checkout> <manifest.json> prerelease|latest}
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+
+version_of() { sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$1" | head -1; }
+# 0.1.22 < 0.1.22-qt.1 < 0.1.22-qt.2 < 0.1.23, as cli/update.rs compares.
+older() {
+    awk -v old="$1" -v new="$2" 'BEGIN {
+      sub(/-qt\./, ".", old); sub(/-qt\./, ".", new)
+      split(old, a, /[.-]/); split(new, b, /[.-]/)
+      for (i=1; i<=4; i++) { if (a[i]+0 < b[i]+0) exit 0; if (a[i]+0 > b[i]+0) exit 1 }
+      exit 1
+    }'
+}
+# Points <dir>/latest.json at this release unless it already names a newer one.
+point() {
+    if [ -f "$1/latest.json" ] && [ "${FORCE:-0}" != 1 ]; then
+        have=$(version_of "$1/latest.json")
+        if older "$version" "$have"; then
+            echo "publish-feed: $1/latest.json stays at $have (newer than $version)" >&2
+            return 0
+        fi
+    fi
+    cp "$manifest" "$1/latest.json"
+}
+
+version=$(version_of "$manifest")
+printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-qt\.[0-9]+)?$' || { echo "publish-feed: bad version '$version' in $manifest" >&2; exit 1; }
+
+case $channel in
+    prerelease)
+        mkdir -p "$feed/core/$version" "$feed/prerelease/core/$version"
+        cp "$manifest" "$feed/core/$version/manifest.json"
+        cp "$manifest" "$feed/prerelease/core/$version/manifest.json"
+        cp "$root/distribution/install.sh" "$root/distribution/install.ps1" "$feed/prerelease/core/"
+        point "$feed/prerelease/core"
+        ;;
+    latest)
+        cmp -s "$manifest" "$feed/core/$version/manifest.json" || { echo "publish-feed: $version is not published (core/$version/manifest.json differs or is missing)" >&2; exit 1; }
+        cp "$root/distribution/install.sh" "$root/distribution/install.ps1" "$feed/core/"
+        point "$feed/core"
+        ;;
+    *) echo "publish-feed: channel is prerelease or latest, not $channel" >&2; exit 2 ;;
+esac

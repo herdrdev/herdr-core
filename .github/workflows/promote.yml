@@ -1,0 +1,62 @@
+# Makes a published pre-release (release.yml) the release everyone gets:
+# GitHub's latest release, and core/latest.json plus core/install.sh and
+# install.ps1 on the release list (`releases` branch). Run by hand:
+#
+#   gh workflow run promote.yml -f version=0.1.22-qt.1
+#
+# The installers come from that version's tag. The list never goes back to
+# an older version.
+name: promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Published pre-release to make the latest, e.g. 0.1.22-qt.1 (no v)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promote
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: github.triggering_actor == github.repository_owner
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Version
+        run: printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-qt\.[0-9]+)?$' || { echo "bad version: $VERSION"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: v${{ inputs.version }}
+          persist-credentials: false
+      - name: The release's manifest
+        run: gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern manifest.json --dir dist
+      - name: Release list (latest)
+        run: |
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          for attempt in 1 2 3 4 5; do
+            rm -rf feed
+            git clone -q --depth 1 --branch releases "$remote" feed
+            scripts/publish-feed feed dist/manifest.json latest
+            git -C feed add -A
+            git -C feed diff --cached --quiet && break
+            git -C feed commit -qm "latest v$VERSION"
+            git -C feed push -q origin HEAD:releases && break
+            [ "$attempt" != 5 ] || exit 1
+            sleep $((attempt * 3))
+          done
+      - name: GitHub latest release
+        run: gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest

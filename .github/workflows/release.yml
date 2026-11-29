@@ -1,8 +1,11 @@
-# A release: push a tag `v<version>` matching crates/herdr-core/Cargo.toml.
+# A release: push a tag `v<version>` matching crates/herdr-core/Cargo.toml
+# (Quoterm: `v0.1.22-qt.1`, see README "Quoterm's fork").
 # Five builds: Linux x86_64/aarch64, macOS x86_64/aarch64, and Windows x86_64.
 # Linux uses static musl for compatibility with older distros.
-# Upload versioned files first, core/latest.json last, so nobody sees a
-# version whose files aren't up yet.
+# A tag publishes a GitHub pre-release with the archives and manifest.json,
+# then the release list (`releases` branch): core/<v>/manifest.json and the
+# prerelease channel. Nobody gets it by default until promote.yml makes it
+# the latest release (core/latest.json).
 name: release
 
 on:
@@ -71,16 +74,16 @@ jobs:
       - name: Assemble macOS bundle
         if: runner.os == 'macOS'
         run: sh scripts/mac-bundle target/${{ matrix.target }}/release/herdr-core 'target/${{ matrix.target }}/release/Herdr Core.app'
+      # Quoterm: a Developer ID in the release environment (APPLE_* secrets)
+      # signs and notarizes; without one the builds are ad-hoc signed, which
+      # the core takes from Quoterm's feed (identifier dev.herdr.core).
       - name: Sign macOS bundle and standalone executable
         if: runner.os == 'macOS'
         env:
           APPLE_CERTIFICATE_P12: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.APPLE_CERTIFICATE_P12 || '' }}
           APPLE_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
         run: |
-          if [ "$IS_TAG" = true ] && [ "${{ github.event_name }}" = push ]; then
-            : "${APPLE_CERTIFICATE_P12:?missing release certificate}"
-            : "${APPLE_CERTIFICATE_PASSWORD:?missing release certificate password}"
-          fi
+          [ -n "$APPLE_CERTIFICATE_P12" ] || echo "::notice::no Developer ID certificate: ad-hoc signed, not notarized"
           scripts/mac-sign 'target/${{ matrix.target }}/release/Herdr Core.app'
           scripts/mac-sign 'target/${{ matrix.target }}/release/herdr-core'
       - name: Notarize macOS bundle and standalone executable
@@ -90,6 +93,7 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
+          if [ -z "$APPLE_API_KEY" ]; then echo "no notarization key: not notarized"; exit 0; fi
           bash scripts/mac-notarize 'target/${{ matrix.target }}/release/Herdr Core.app'
           bash scripts/mac-notarize 'target/${{ matrix.target }}/release/herdr-core'
       - name: Pack
@@ -188,23 +192,18 @@ jobs:
 
   publish:
     needs: [build, sign-windows]
-    # Only a tag push by Can publishes: anyone with write access can re-run an
-    # old tag's run, which would point latest.json back at that version.
-    # sign-windows may be skipped, not failed.
+    # Only a tag push by the repository owner publishes. sign-windows (Herdr's
+    # Azure account, Can only) is skipped here: Windows builds are unsigned.
     if: >-
       !cancelled() && needs.build.result == 'success' && needs.sign-windows.result != 'failure'
-      && github.event_name == 'push' && github.ref_type == 'tag' && github.triggering_actor == 'ogulcancelik'
-    # The R2 keys live here, usable only from v* tags.
+      && github.event_name == 'push' && github.ref_type == 'tag' && github.triggering_actor == github.repository_owner
     environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
     env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-      AWS_DEFAULT_REGION: auto
-      ENDPOINT: https://${{ vars.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
-      BUCKET: ${{ vars.R2_BUCKET }}
-      RELEASES_URL: ${{ vars.RELEASES_URL }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -214,17 +213,42 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Manifest
+        env:
+          DOWNLOADS_URL: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}
         run: |
           version=${GITHUB_REF_NAME#v}
-          export NOTES="$(awk -v heading="## [$version] - " 'index($0, heading) == 1 { found = 1; next } found && /^## / { exit } found && /^- / { sub(/^- /, ""); print; exit }' CHANGELOG.md)"
+          awk -v heading="## [$version] - " 'index($0, heading) == 1 { found = 1; next } found && /^## / { exit } found' CHANGELOG.md > dist/notes.md
+          [ -s dist/notes.md ] || echo "herdr-core $version (Quoterm)" > dist/notes.md
+          export NOTES="$(awk '/^- / { sub(/^- /, ""); print; exit }' dist/notes.md)"
           scripts/manifest dist > dist/manifest.json && cat dist/manifest.json
-      - name: Upload
+      # A pre-release: never GitHub's "latest" until promote.yml says so.
+      - name: GitHub pre-release
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/herdr-core/Cargo.toml | head -1)
-          s3() { aws s3 cp --endpoint-url "$ENDPOINT" "$@"; }
-          for f in dist/herdr-core-*.tar.gz dist/herdr-core-*.zip dist/manifest.json; do
-            s3 "$f" "s3://$BUCKET/core/$version/$(basename "$f")" --cache-control "public, max-age=31536000, immutable"
+          version=${GITHUB_REF_NAME#v}
+          files=(dist/herdr-core-*.tar.gz dist/herdr-core-*.zip dist/manifest.json)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --clobber "${files[@]}"
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
+              --title "herdr-core $version (Quoterm)" --notes-file dist/notes.md "${files[@]}"
+          fi
+      - name: Release list (prerelease channel)
+        run: |
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          for attempt in 1 2 3 4 5; do
+            rm -rf feed
+            if git ls-remote --exit-code "$remote" refs/heads/releases >/dev/null; then
+              git clone -q --depth 1 --branch releases "$remote" feed
+            else
+              git init -q -b releases feed && git -C feed remote add origin "$remote"
+            fi
+            scripts/publish-feed feed dist/manifest.json prerelease
+            git -C feed add -A
+            git -C feed diff --cached --quiet && exit 0
+            git -C feed commit -qm "prerelease ${GITHUB_REF_NAME}"
+            git -C feed push -q origin HEAD:releases && exit 0
+            sleep $((attempt * 3))
           done
-          s3 dist/manifest.json "s3://$BUCKET/core/latest.json" --cache-control "no-cache" --content-type application/json
-          s3 distribution/install.sh "s3://$BUCKET/core/install.sh" --cache-control "no-cache" --content-type text/x-shellscript
-          s3 distribution/install.ps1 "s3://$BUCKET/core/install.ps1" --cache-control "no-cache" --content-type text/plain
+          exit 1
