@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::io::{IsTerminal, Read};
 
 mod file;
+mod mail;
 mod machine;
 mod output;
 mod run;
@@ -77,6 +78,11 @@ enum Cmd {
     File {
         #[command(subcommand)]
         action: FileCmd,
+    },
+    /// Messages between agents and the owner that never go astray: send, reply, ack, ls, label.
+    Mail {
+        #[command(subcommand)]
+        action: mail::MailCmd,
     },
     /// Start, stop or inspect the core.
     Server {
@@ -635,6 +641,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         }
         Cmd::Update { from: Some(from), force, .. } => update(&paths, &from, force)?,
         Cmd::Machine { action } => machine(&paths, action, call)?,
+        Cmd::Mail { action } => mail::mail(action, call)?,
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
             None => return Ok(None),
@@ -837,6 +844,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("file write", "file.write"),
     ("file edit", "file.edit"),
     ("events", "events.subscribe"),
+    ("mail send", "mail.send"),
+    ("mail reply", "mail.reply"),
+    ("mail ack", "mail.ack"),
+    ("mail ls", "mail.list"),
+    ("mail label", "mail.label"),
     ("templates", "templates.list"),
     ("schema", "rpc.discover"),
     ("server start", "server.status"),

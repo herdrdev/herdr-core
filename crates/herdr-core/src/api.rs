@@ -30,10 +30,12 @@ pub const FINISHED_LINES: usize = 1000;
 pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM"];
 
 mod doc;
+mod mail;
 mod put;
 mod run;
 mod types;
 use doc::*;
+use mail::*;
 use put::*;
 pub use put::{begin_read, forget_puts};
 mod waiting;
@@ -154,8 +156,23 @@ methods! { Ctx<'_>;
         "Write an opaque JSON document (at most 1 MiB) if its version still matches. Null deletes the value but retains its version. Persists atomically and emits a doc event.",
         errors ["invalid_params", "conflict", "internal", "machine_unknown", "unavailable", "needs_update"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
-        "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
+        "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc; mail for subscribers that select nothing) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
         errors ["not_found", "machine_unknown"];
+    "mail.send" => mail_send, crate::mail::types::MailSendParams => crate::mail::Message,
+        "Send a message to an agent (a live terminal here) or `owner`, in a new thread or `in` one. Kept on disk before this returns; typed into the agent as soon as it reports status and is not blocked, again into its next program if it restarts before reading. A message to a terminal that goes away bounces, and its sender is told.",
+        errors ["invalid_params", "not_found", "finished", "machine_unknown", "unanswered", "internal"];
+    "mail.reply" => mail_reply, crate::mail::types::MailReplyParams => crate::mail::types::MailReplyResult,
+        "Answer a message (or the one waiting for your answer): to its sender, in its thread. A second answer returns the first (duplicate) unless `again`.",
+        errors ["invalid_params", "not_found", "ambiguous", "not_yours", "internal"];
+    "mail.ack" => mail_ack, crate::mail::types::MailAckParams => crate::mail::types::MailMessagesResult,
+        "Mark messages sent to you read when they need no answer.",
+        errors ["not_found", "not_yours", "internal"];
+    "mail.list" => mail_list, crate::mail::types::MailListParams => crate::mail::types::MailListResult,
+        "Messages with their state (queued, delivering, delivered, read, answered, bounced), oldest first, and their threads: the caller's by default, or a mailbox, thread, message, label or all.",
+        errors ["invalid_params", "not_found", "machine_unknown"];
+    "mail.label" => mail_label, crate::mail::types::MailLabelParams => crate::mail::Thread,
+        "Set or remove a thread's labels (free-form `key=value`, such as `card=12`, never interpreted).",
+        errors ["not_found", "internal"];
     "machine.add" => machine_add, MachineAddParams => crate::machines::Machine,
         "Add another machine: dial it over ssh, check that hc answers there, and keep it under a name.",
         errors ["invalid_params", "name_taken", "already_added", "unreachable", "hc_missing", "incompatible"];

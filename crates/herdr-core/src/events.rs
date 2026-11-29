@@ -85,6 +85,8 @@ pub(crate) enum Target<'a> {
     Doc {
         name: &'a str,
     },
+    /// Mail concerns the subscribers that select nothing (they hear everything).
+    Mail,
 }
 
 fn record(t: &Terminal) -> Value {
@@ -184,6 +186,11 @@ impl Core {
         self.deliver_event(st, params, Target::Doc { name });
     }
 
+    /// A message changed state (mail.rs).
+    pub fn mail_event(&self, st: &mut State, data: Value) {
+        self.deliver_event(st, json!({"type": "mail", "data": data}), Target::Mail);
+    }
+
     fn deliver_event(&self, st: &mut State, mut params: Value, target: Target<'_>) {
         st.events.seq += 1;
         params["seq"] = st.events.seq.into();
@@ -205,6 +212,7 @@ impl Core {
                     (was.is_some() && sub.filter.wants_terminals() && sub.filter.matches(record)).then_some(record),
                 ),
                 Target::Doc { name } => (sub.filter.wants_doc(name), false, None),
+                Target::Mail => (sub.filter.all_terminals() && sub.filter.docs.is_empty(), false, None),
             };
             if !now && !before {
                 return true;

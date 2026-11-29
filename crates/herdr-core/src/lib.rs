@@ -14,6 +14,7 @@ pub mod input;
 mod kept;
 pub mod keys;
 pub mod locale;
+pub mod mail;
 pub mod machines;
 pub mod notes;
 pub mod paths;

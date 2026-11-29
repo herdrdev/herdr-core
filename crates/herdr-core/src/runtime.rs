@@ -43,6 +43,7 @@ pub struct Core {
     save_due: Notify,
     pub(crate) image_due: Notify,
     registry_writer: RegistryWriter,
+    pub mail: crate::mail::live::Mail,
 }
 
 #[derive(Default)]
@@ -192,6 +193,7 @@ impl Core {
             stop: Notify::new(),
             restart: Default::default(),
             registry_writer: RegistryWriter::new(paths.state.join("terminals.json"))?,
+            mail: crate::mail::live::Mail::open(&paths.state)?,
             paths,
             state: Mutex::new(State { reg, docs, machines, peers, ..Default::default() }),
             changed: Notify::new(),

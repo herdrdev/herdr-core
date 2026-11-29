@@ -40,7 +40,7 @@ impl std::str::FromStr for Label {
 }
 
 /// Labels as a JSON object of strings (the last of a repeated key wins).
-mod label_map {
+pub(crate) mod label_map {
     use super::Label;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::collections::BTreeMap;
