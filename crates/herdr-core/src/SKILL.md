@@ -206,10 +206,9 @@ Unix stays an sh line. For WSL: `hc machine add --via 'wsl.exe -d Ubuntu -e sh -
 A machine whose SSH login fails shows `needs_login` and retries slowly (up to
 every 10 minutes); `hc machine login <name>` in a terminal reconnects now.
 
-On Windows, `hc server status` never starts a core. If elevated SSH startup
-would block the same user's desktop session, open Herdr on that Windows
-machine or run `hc server start` in a normal desktop terminal, then reconnect.
-Headless Windows machines can still start their core over SSH.
+On Windows, `hc server status` never starts a core. A core started from an
+administrator's SSH login runs without administrator rights, as the desktop's
+would, so the same user's desktop can still reach it.
 New Windows terminals refresh user/system environment settings, including PATH.
 
 ```sh
@@ -342,8 +341,7 @@ paths start at your current folder. Prefer explicit paths for remote work.
   recovery. An explicit `hc server start` also takes the calling shell's
   environment when the core is stopped. Agents should let a normal command
   wake the core. An explicit start from a tool shell adopts that shell's exports.
-  On Windows, a plain restart of a stopped core uses the implicit-start check
-  for elevated SSH. Per-terminal API `env` overrides still apply, as do Linux
+  Per-terminal API `env` overrides still apply, as do Linux
   session and Windows registry refreshes. On macOS, a saved SSH agent socket that
   no longer answers is replaced by the launcher's value. SIGTERM hands over
   terminals and screens without saving an environment.
