@@ -63,15 +63,20 @@ impl Stage {
     }
 }
 
-/// The agent a message was typed into: the terminal's program (its root) and
-/// which agent start in it. Either changing means it may never have read it:
-/// the root restarted, or an agent under a shell ended and another began.
+/// The agent a message was typed into: the terminal's program (its root),
+/// which agent start in it, and the foreground process that reported status.
+/// Any of them changing means it may never have read it: the root restarted,
+/// an agent under a shell ended and another began (`while :; do claude; done`
+/// too, where the shell never comes back in front).
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Program {
     pub pid: u32,
     pub started_ms: u64,
     /// The terminal's count of agent starts (a root status after none).
     pub agent: u64,
+    /// The foreground process group that reported its status last (0 where
+    /// the OS has no job control to say).
+    pub front: i32,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -143,17 +148,27 @@ pub struct Seen {
 }
 
 impl Seen {
-    pub fn of(t: &Terminal) -> Seen {
+    /// `owner`: the foreground process group seen right after its last status report.
+    pub fn of(t: &Terminal, owner: Option<i32>) -> Seen {
+        let tracks = crate::platform::foreground_tracks_jobs();
+        let owner = owner.filter(|_| tracks);
         let program = match (t.pid, t.program_started_ms) {
-            (Some(pid), Some(started_ms)) => Some(Program { pid, started_ms, agent: t.agent_starts }),
+            (Some(pid), Some(started_ms)) => {
+                Some(Program { pid, started_ms, agent: t.agent_starts, front: owner.unwrap_or(0) })
+            }
             _ => None,
         };
-        // Only an agent reporting status gets typed into: a recovered shell would run the text.
+        let front = t.foreground.as_ref().map(|f| f.pid);
+        // Only the agent that reports status gets typed into: a shell would run the
+        // text, and a program in its place (a wrapper's `sleep`) would pass it on.
         let not_ready = match &t.status {
             _ if program.is_none() => Some("its program is not running"),
+            None if t.agent_starts == 0 => Some("waiting for an agent that reports status"),
             _ if shell_in_front(t) => Some("a shell is in front: its agent left"),
             None => Some("waiting for an agent that reports status"),
             Some(s) if s.state == "blocked" => Some("it is blocked (a person must answer it first)"),
+            Some(_) if tracks && owner.is_none() => Some("waiting to see which program reports status"),
+            Some(_) if tracks && front.is_some() && front != owner => Some("its agent is not in front"),
             Some(_) => None,
         };
         Seen { id: t.id(), address: t.address.clone(), live: t.is_live(), program, not_ready }

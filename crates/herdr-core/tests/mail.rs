@@ -338,3 +338,117 @@ fn mail_survives_a_planned_restart_and_is_not_typed_twice() {
     wait_state(&s, "m1", "delivered");
     assert_eq!(typed(&s, &waiting, "m1"), 1);
 }
+
+/// A shell running `while :; do <agent>; sleep <pause>; done`: the agent comes
+/// back without its shell ever coming back in front.
+fn looped(s: &Session, pause: &str) -> String {
+    let program = executable(s, &format!("#!/bin/sh\n{}", script(s, AGENT)));
+    let t = run(s, &["sh"]);
+    s.json(&["send", &t, &format!("while :; do {program}; sleep {pause}; done")]);
+    wait_until("agent reports", || get(s, &t)["status"]["state"] == "idle");
+    t
+}
+
+fn front(s: &Session, t: &str) -> (i64, String) {
+    let f = get(s, t)["foreground"].clone();
+    (f["pid"].as_i64().unwrap_or(0), f["name"].as_str().unwrap_or("").to_string())
+}
+
+/// A person at `t`'s keyboard: typing then erasing a space leaves no draft but
+/// holds any delivery for `HC_QUIET_MS` after it.
+fn hold(person: &mut common::framed::Viewer) {
+    person.typed(b" \x7f");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+}
+
+#[test]
+fn an_agent_restarted_by_a_loop_in_its_shell_gets_it_once_more_and_nothing_goes_to_the_pause() {
+    let mut s = session();
+    s.env.push(("HC_FOREGROUND_MS".into(), "50".into()));
+    s.env.push(("HC_QUIET_MS".into(), "1500".into()));
+    let t = looped(&s, "2");
+    let first = front(&s, &t).0;
+    s.json(&["mail", "send", &t, "loop mail"]);
+    wait_state(&s, "m1", "delivered");
+    assert_eq!(typed(&s, &t, "m1"), 1);
+    let mut person = common::framed::Viewer::attach(&s, &t, 200, 50, serde_json::json!({}));
+    unsafe { libc::kill(first as i32, libc::SIGKILL) };
+    wait_until("the pause in front", || front(&s, &t).1 == "sleep");
+    // A stale idle and no shell in front: still nothing goes to the `sleep`.
+    s.json(&["mail", "send", &t, "during the pause"]);
+    pause();
+    assert_eq!(front(&s, &t).1, "sleep");
+    let m2 = message(&s, "m2");
+    assert_eq!((m2["state"].as_str(), m2["why"].as_str()), (Some("queued"), Some("its agent is not in front")));
+    // The loop's next agent reports; a person typing holds the delivery while we look.
+    let start = std::time::Instant::now();
+    while state(&s, "m1") == "delivered" {
+        assert!(start.elapsed().as_secs() < 10, "m1 never taken back from the agent that ended");
+        hold(&mut person);
+    }
+    hold(&mut person);
+    assert_ne!(front(&s, &t).0, first);
+    // The new agent never saw m1: an answer without an id has nothing to go to.
+    assert_eq!(as_err(&s, &t, &["mail", "reply", "an answer"])["error"]["kind"], "not_found");
+    wait_until("both typed into the new agent", || typed(&s, &t, "m1") == 2 && typed(&s, &t, "m2") == 1);
+    assert_eq!(text(&s, &t).matches("again=\"2\"").count(), 1);
+    let (m1, m2) = (message(&s, "m1"), message(&s, "m2"));
+    assert_eq!((m1["state"].as_str(), m1["attempts"].as_u64()), (Some("delivered"), Some(2)));
+    assert_eq!((m2["state"].as_str(), m2["attempts"].as_u64()), (Some("delivered"), Some(1)));
+    as_(&s, &t, &["mail", "ack", "m1", "m2"]);
+    pause();
+    assert_eq!((typed(&s, &t, "m1"), typed(&s, &t, "m2")), (2, 1), "read: never again");
+}
+
+#[test]
+fn mail_planned_for_an_agent_that_ends_before_typing_waits_for_the_next() {
+    let mut s = session();
+    s.env.push(("HC_FOREGROUND_MS".into(), "50".into()));
+    s.env.push(("HC_QUIET_MS".into(), "1500".into()));
+    let t = looped(&s, "3");
+    let first = front(&s, &t).0;
+    let mut person = common::framed::Viewer::attach(&s, &t, 200, 50, serde_json::json!({}));
+    hold(&mut person);
+    s.json(&["mail", "send", &t, "almost typed"]);
+    // Planned for this agent, its typing held by the person: the agent ends meanwhile.
+    for _ in 0..5 {
+        hold(&mut person);
+    }
+    assert_eq!((state(&s, "m1"), typed(&s, &t, "m1")), ("delivering".into(), 0));
+    unsafe { libc::kill(first as i32, libc::SIGKILL) };
+    while front(&s, &t).1 != "sleep" {
+        hold(&mut person);
+    }
+    // The hold ends while the wrapper's `sleep` is in front: the check before typing refuses.
+    let start = std::time::Instant::now();
+    while front(&s, &t).1 == "sleep" {
+        assert!(start.elapsed().as_secs() < 10);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    wait_state(&s, "m1", "delivered");
+    pause();
+    assert_eq!(typed(&s, &t, "m1"), 1, "typed once, into the next agent, nothing into the pause");
+    let m = message(&s, "m1");
+    assert_eq!(m["attempts"], 1, "the try that found its agent gone typed nothing");
+    assert_eq!(m["into"]["front"].as_i64(), Some(front(&s, &t).0));
+}
+
+#[test]
+fn typing_asks_the_terminal_who_is_in_front_not_the_last_look() {
+    let mut s = session();
+    // The core looks at the foreground rarely here: right after a death it still has the agent.
+    s.env.push(("HC_FOREGROUND_MS".into(), "4000".into()));
+    let t = looped(&s, "3");
+    wait_until("the agent seen in front", || front(&s, &t).1 != "sh" && front(&s, &t).0 > 0);
+    let first = front(&s, &t).0;
+    unsafe { libc::kill(first as i32, libc::SIGKILL) };
+    s.json(&["mail", "send", &t, "not for the pause"]);
+    wait_until("the loop's next agent seen in front", || {
+        let (pid, name) = front(&s, &t);
+        pid != first && name != "sleep" && pid > 0
+    });
+    wait_state(&s, "m1", "delivered");
+    pause();
+    assert_eq!(typed(&s, &t, "m1"), 1, "typed once, into the next agent, nothing into the pause");
+    assert_eq!(message(&s, "m1")["attempts"], 1);
+}

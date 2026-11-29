@@ -28,7 +28,8 @@ It comes as your input, tagged:
   new conversation.
 - Mail that needs no answer: `hc mail ack m42`. A reply also counts as read.
 - `again="2"`: the same message once more, because your program restarted
-  (or the agent in your terminal ended and you began) before it was read.
+  (or the agent in your terminal ended and you began, even inside a loop like
+  `while :; do claude; done`) before it was read.
   If you already handled `m42`, don't do it twice: answer or ack it. A second `hc mail reply m42` returns your first answer
   (`duplicate: true`) and sends nothing; `--again` sends another.
 - `from="mail"`: a notice from the core (a message of yours bounced). Ack it.
@@ -59,8 +60,9 @@ States: `queued` (kept, not typed yet; `why` says what it waits for),
 `delivering`, `delivered` (typed into the recipient; the owner's arrive at
 once), `read` (acked), `answered`, `bounced` (the recipient's terminal
 finished or was removed: it went nowhere else, and the sender gets a notice). Mail is
-typed only into an agent that reports status, is not blocked and has no
-shell in front of it, after a person's unsent draft, like `hc send`; a shell
+typed only into the agent that reports status, while that very process is
+in front (not its shell, not a wrapper's `sleep` between two runs) and it is
+not blocked, after a person's unsent draft, like `hc send`; a shell
 never gets it. `reply` without an id, and the guard on `send owner`, count
 only mail already typed into you and neither answered nor acked. Mail survives
 core restarts and crashes; `attempts` counts how often it was typed.

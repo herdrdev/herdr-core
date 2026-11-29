@@ -838,12 +838,17 @@
         "type": "object"
       },
       "Program": {
-        "description": "The agent a message was typed into: the terminal's program (its root) and\nwhich agent start in it. Either changing means it may never have read it:\nthe root restarted, or an agent under a shell ended and another began.",
+        "description": "The agent a message was typed into: the terminal's program (its root),\nwhich agent start in it, and the foreground process that reported status.\nAny of them changing means it may never have read it: the root restarted,\nan agent under a shell ended and another began (`while :; do claude; done`\ntoo, where the shell never comes back in front).",
         "properties": {
           "agent": {
             "description": "The terminal's count of agent starts (a root status after none).",
             "format": "uint64",
             "minimum": 0,
+            "type": "integer"
+          },
+          "front": {
+            "description": "The foreground process group that reported its status last (0 where\nthe OS has no job control to say).",
+            "format": "int32",
             "type": "integer"
           },
           "pid": {
@@ -860,7 +865,8 @@
         "required": [
           "pid",
           "started_ms",
-          "agent"
+          "agent",
+          "front"
         ],
         "type": "object"
       },
