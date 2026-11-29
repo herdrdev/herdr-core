@@ -118,6 +118,41 @@ fn a_painted_terminal_looks_the_same_on_a_fresh_one() {
 }
 
 #[test]
+fn a_repaint_keeps_soft_wraps_in_history_on_screen_and_across_the_boundary() {
+    let url = format!("https://example.com/{}/end", "abcdefghij".repeat(6));
+    // "x" then wide glyphs: the 20th doesn't fit in column 40, leaving a spacer head.
+    let wide = format!("x{}", "\u{754c}".repeat(25));
+    let cursor = |t: &mut Terminal| {
+        t.write(b"\x1b[6n");
+        t.take_responses()
+    };
+    // Move the long lines and a blank row through history, the history/screen boundary and the screen.
+    for after in 0..7 {
+        for alt in [false, true] {
+            let mut source = Terminal::new(40, 4, 1 << 20);
+            source.write(format!("a\r\n{url}\r\n{wide}\r\n\r\n").as_bytes());
+            source.write("b\r\n".repeat(after).as_bytes());
+            source.write(b"$ ");
+            if alt {
+                source.write(format!("\x1b[?1049h\x1b[H{url}\r\n\x1b[1m{wide}").as_bytes());
+            }
+            let mut viewer = Terminal::new(40, 4, 1 << 20);
+            viewer.write(&source.paint(100));
+            let case = (after, alt);
+            assert_eq!(viewer.plain_text(), source.plain_text(), "{case:?}");
+            assert_eq!(viewer.screen_rows(), source.screen_rows(), "{case:?}");
+            assert_eq!(cursor(&mut viewer), cursor(&mut source), "{case:?}");
+            if alt {
+                for t in [&mut source, &mut viewer] {
+                    t.write(b"\x1b[?1049l");
+                }
+                assert_eq!(viewer.plain_text(), source.plain_text(), "{case:?} primary");
+            }
+        }
+    }
+}
+
+#[test]
 fn attaching_on_alternate_screen_preserves_primary_when_the_program_exits() {
     for mode in [47, 1047, 1049] {
         for history in [0, 3] {
