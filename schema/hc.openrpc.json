@@ -838,8 +838,14 @@
         "type": "object"
       },
       "Program": {
-        "description": "The program a message was typed into: another one in the same terminal\n(a restart) means it may never have read it.",
+        "description": "The agent a message was typed into: the terminal's program (its root) and\nwhich agent start in it. Either changing means it may never have read it:\nthe root restarted, or an agent under a shell ended and another began.",
         "properties": {
+          "agent": {
+            "description": "The terminal's count of agent starts (a root status after none).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "pid": {
             "format": "uint32",
             "minimum": 0,
@@ -853,7 +859,8 @@
         },
         "required": [
           "pid",
-          "started_ms"
+          "started_ms",
+          "agent"
         ],
         "type": "object"
       },
@@ -4284,7 +4291,7 @@
       }
     },
     {
-      "description": "Send a message to an agent (a live terminal here) or `owner`, in a new thread or `in` one. Kept on disk before this returns; typed into the agent as soon as it reports status and is not blocked, again into its next program if it restarts before reading. A message to a terminal that goes away bounces, and its sender is told.",
+      "description": "Send a message to an agent (a live terminal here) or `owner`, in a new thread or `in` one. Kept on disk before this returns; typed into the agent once it reports status, is not blocked and no shell is in front; again into the next agent if it restarts, or another starts in its terminal, before reading. The caller is its terminal's agent; outside every terminal, the owner. A message to a terminal that goes away bounces, and its sender is told.",
       "errors": [
         {
           "code": -32602,
@@ -4320,6 +4327,13 @@
             "kind": "unanswered"
           },
           "message": "unanswered"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_an_agent"
+          },
+          "message": "not_an_agent"
         },
         {
           "code": -32603,
@@ -4437,6 +4451,13 @@
           "message": "not_yours"
         },
         {
+          "code": -32000,
+          "data": {
+            "kind": "not_an_agent"
+          },
+          "message": "not_an_agent"
+        },
+        {
           "code": -32603,
           "data": {
             "kind": "internal"
@@ -4515,6 +4536,13 @@
           "message": "not_yours"
         },
         {
+          "code": -32000,
+          "data": {
+            "kind": "not_an_agent"
+          },
+          "message": "not_an_agent"
+        },
+        {
           "code": -32603,
           "data": {
             "kind": "internal"
@@ -4578,6 +4606,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_an_agent"
+          },
+          "message": "not_an_agent"
         }
       ],
       "name": "mail.list",

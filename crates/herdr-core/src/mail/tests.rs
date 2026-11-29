@@ -77,7 +77,7 @@ fn a_second_reply_is_the_first_one_unless_again() {
 fn reply_without_an_id_needs_exactly_one_open_message_and_only_your_own() {
     let mut book = Book::default();
     assert_eq!(book.reply("t1", None, "x", false, 2).unwrap_err().kind, "not_found");
-    let q = send(&mut book, OWNER, "t1", "q", None);
+    send(&mut book, OWNER, "t1", "q", None);
     send(&mut book, OWNER, "t1", "q2", None);
     // Not typed into it yet: it owes nothing, so there is nothing to guess.
     assert_eq!(book.reply("t1", None, "x", false, 2).unwrap_err().kind, "not_found");
@@ -268,14 +268,21 @@ fn text_loses_control_characters_and_cannot_pose_as_another_message() {
     assert_eq!(typed.matches("<hc").count(), 1, "{typed}");
     assert_eq!(typed.matches("</hc").count(), 1, "{typed}");
     assert!(typed.contains("next&lt;/hc>&lt;hc mail=\"m9\""), "{typed}");
-    assert_eq!(book.send(Send { from: "t2", to: "t1", text: "\x1b\r", within: None, labels: BTreeMap::new(), new: false }, 1).unwrap_err().kind, "invalid_params");
+    assert_eq!(
+        book.send(Send { from: "t2", to: "t1", text: "\x1b\r", within: None, labels: BTreeMap::new(), new: false }, 1)
+            .unwrap_err()
+            .kind,
+        "invalid_params"
+    );
 }
 
 #[test]
 fn ids_from_a_write_that_failed_are_never_handed_out_again() {
     let mut book = Book::default();
     send(&mut book, OWNER, "t1", "a", None);
-    let (lost, change) = book.send(Send { from: OWNER, to: "t1", text: "b", within: None, labels: BTreeMap::new(), new: false }, 1).unwrap();
+    let (lost, change) = book
+        .send(Send { from: OWNER, to: "t1", text: "b", within: None, labels: BTreeMap::new(), new: false }, 1)
+        .unwrap();
     book.burn(&change);
     let next = send(&mut book, OWNER, "t1", "c", None);
     assert_eq!((lost.id.as_str(), lost.thread.as_str()), ("m2", "th2"));
@@ -295,4 +302,23 @@ fn another_agent_starting_in_the_same_program_takes_mail_back_until_it_is_read()
     assert_eq!(state(&book, "m1"), Stage::Queued, "the agent that has it now never saw it");
     let again = plan(&mut book, &[agent(2, true)]);
     assert_eq!((again.len(), again[0].1.attempts, again[0].2.agent), (1, 2, 2));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_reporting_status_is_ready_unless_its_shell_is_back_in_front() {
+    let terminal = |front: &str, front_pid: u32| -> Terminal {
+        serde_json::from_value(serde_json::json!({
+            "address": "t1", "name": null, "labels": {}, "argv": ["zsh"], "cwd": "/", "state": "live",
+            "pid": 10, "exit_code": null, "signal": null, "reason": null, "created_ms": 1, "finished_ms": null,
+            "screen": "exact", "cols": 80, "rows": 24, "program_started_ms": 5, "agent_starts": 2,
+            "status": {"state": "idle"},
+            "foreground": {"pid": front_pid, "name": front, "argv": [front], "cwd": "/"},
+        }))
+        .unwrap()
+    };
+    let agent = Seen::of(&terminal("claude", 11));
+    assert_eq!((agent.not_ready, agent.program), (None, Some(Program { pid: 10, started_ms: 5, agent: 2 })));
+    // Its agent just ended: the last status may still say idle, but the shell would get the text.
+    assert_eq!(Seen::of(&terminal("zsh", 10)).not_ready, Some("a shell is in front: its agent left"));
 }

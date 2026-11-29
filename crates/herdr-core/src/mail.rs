@@ -550,6 +550,7 @@ pub fn envelope(m: &Message, from: &str) -> String {
         format!("reply=\"{CLI} mail reply {}\"", m.id)
     };
     // The text can't open or close a tag of ours, so it can't pose as another message.
-    let text = m.text.replace(&format!("<{CLI}"), &format!("&lt;{CLI}")).replace(&format!("</{CLI}"), &format!("&lt;/{CLI}"));
+    let text =
+        m.text.replace(&format!("<{CLI}"), &format!("&lt;{CLI}")).replace(&format!("</{CLI}"), &format!("&lt;/{CLI}"));
     format!("<{CLI} mail=\"{}\" from=\"{from}\" thread=\"{}\"{re}{again} {how}>{text}</{CLI}>", m.id, m.thread)
 }

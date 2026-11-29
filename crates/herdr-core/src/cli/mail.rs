@@ -45,7 +45,7 @@ pub(super) fn mail(action: MailCmd, call: impl Fn(&str, Value) -> Result<Value, 
                         ),
                         _ => e,
                     })?;
-                    (Some(id.clone()), String::from_utf8_lossy(&piped).into_owned())
+                    (Some(id.clone()), String::from_utf8_lossy(&piped).trim_end_matches('\n').to_string())
                 }
                 [text] => (None, text.clone()),
                 _ => (None, String::new()),

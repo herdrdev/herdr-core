@@ -103,7 +103,7 @@ fn a_message_is_queued_delivered_read_and_answered() {
     wait_state(&s, "m2", "delivered");
     // An id alone takes its answer from what is piped in (`reply m2 <<EOF`).
     let answer = as_piped(&s, &t, &["mail", "reply", "m2"], "the answer\n");
-    assert_eq!(answer["message"]["text"], "the answer\n");
+    assert_eq!(answer["message"]["text"], "the answer", "the heredoc's last newline goes");
     assert_eq!(answer["duplicate"], false);
     assert_eq!(
         (answer["message"]["to"].as_str(), answer["message"]["thread"].as_str(), answer["message"]["state"].as_str()),
@@ -308,7 +308,9 @@ fn a_terminal_without_an_agent_is_never_the_owner() {
     let bot = agent(&s, &[]);
     as_(&s, &bot, &["mail", "send", "owner", "a note"]);
     let shell = run(&s, &["cat"]);
-    for args in [&["mail", "send", "owner", "hi"][..], &["mail", "ls"], &["mail", "reply", "m1", "x"], &["mail", "ack", "m1"]] {
+    for args in
+        [&["mail", "send", "owner", "hi"][..], &["mail", "ls"], &["mail", "reply", "m1", "x"], &["mail", "ack", "m1"]]
+    {
         let err = as_err(&s, &shell, args);
         assert_eq!(err["error"]["kind"], "not_an_agent", "{args:?}");
         assert!(err["error"]["hint"].as_str().unwrap().contains("outside"), "{err}");
