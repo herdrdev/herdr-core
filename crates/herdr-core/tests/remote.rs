@@ -678,12 +678,12 @@ fn remote_observer_receives_grid_and_paint_including_after_reconnect() {
     let (rohan, s) = with_rohan();
     let t = run(&s, &["--on", "rohan", "sh", "-c", "echo retained; exec sleep 100"]);
     wait_until("retained", || text(&rohan, "t1").contains("retained"));
-    let _leader = Viewer::attach(&rohan, "t1", 80, 24, json!({}));
-    let mut observer = Viewer::attach(&s, &t, 40, 10, json!({"observe": true, "resize_notifications": true}));
-    let mut check = |cols: u16, rows: u16| {
+    let mut leader = Viewer::attach(&rohan, "t1", 12, 24, json!({}));
+    let mut observer = Viewer::attach(&s, &t, 11, 10, json!({"observe": true, "resize_notifications": true}));
+    let check = |observer: &mut Viewer, cols: u16, rows: u16| {
         let mut frames: Vec<_> = observer.conn.stash.drain(..).collect();
         let until = std::time::Instant::now() + Duration::from_secs(5);
-        let mut screen = ghostty_vt::Terminal::new(cols, rows, 1 << 20);
+        observer.screen = ghostty_vt::Terminal::new(cols, rows, 1 << 20);
         let mut sized = false;
         loop {
             for (ch, kind, payload) in frames.drain(..) {
@@ -694,10 +694,10 @@ fn remote_observer_receives_grid_and_paint_including_after_reconnect() {
                     assert_eq!(payload, [cols.to_le_bytes(), rows.to_le_bytes()].concat());
                     sized = true;
                 } else if kind == wire::DATA && sized {
-                    screen.write(&payload);
+                    observer.screen.write(&payload);
                 }
             }
-            if sized && screen.plain_text().contains("retained") {
+            if sized && observer.text().contains("retained") {
                 break;
             }
             assert!(std::time::Instant::now() < until, "missing remote grid or paint");
@@ -706,15 +706,18 @@ fn remote_observer_receives_grid_and_paint_including_after_reconnect() {
             }
         }
     };
-    check(80, 24);
+    check(&mut observer, 12, 24);
+    leader.conn.send(leader.channel, wire::RESIZE, &[80, 0, 24, 0]);
+    check(&mut observer, 80, 24);
     std::fs::write(s.root.join("down"), "").unwrap();
     rohan.json(&["server", "restart"]);
     wait_until("remote disconnected", || s.json(&["machine", "ls"])["machines"][0]["state"] == "unreachable");
+    observer.shows("[line to rohan lost; reconnecting...]");
     let mut leader = Viewer::attach(&rohan, "t1", 90, 30, json!({}));
     std::fs::remove_file(s.root.join("down")).unwrap();
-    check(90, 30);
+    check(&mut observer, 90, 30);
     leader.conn.send(leader.channel, wire::RESIZE, &[100, 0, 40, 0]);
-    check(100, 40);
+    check(&mut observer, 100, 40);
 }
 
 #[test]
@@ -732,7 +735,7 @@ fn reconnect_preserves_a_viewers_scrollback() {
     let (rohan, s) = with_rohan();
     let script = r"echo ready; read l; printf '\033[2J\033[Htop-row\nsecond-row\nthird-row\nfourth-row\nbottom-row'; exec sleep 100";
     let t = run(&s, &["--on", "rohan", "sh", "-c", script]);
-    let mut viewer = Viewer::attach(&s, &t, 24, 5, json!({}));
+    let mut viewer = Viewer::attach(&s, &t, 12, 5, json!({}));
     viewer.shows("ready");
     viewer.typed(b"start\r");
     viewer.shows("bottom-row");
@@ -743,7 +746,8 @@ fn reconnect_preserves_a_viewers_scrollback() {
     std::fs::write(&down, "").unwrap();
     rohan.hc(&["server", "restart"]);
     wait_until("rohan unreachable", || s.json(&["machine", "ls"])["machines"][0]["state"] == "unreachable");
-    viewer.shows("[line to rohan lost;");
+    viewer.shows("[line lost]");
+    assert_eq!(viewer.text(), before.replace("bottom-row", "[line lost]"));
     let notice_end = viewer.raw.len();
 
     std::fs::remove_file(down).unwrap();
