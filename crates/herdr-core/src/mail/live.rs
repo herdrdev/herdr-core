@@ -106,7 +106,10 @@ async fn ask_owner(core: Arc<Core>, id: u32) {
         return;
     }
     let pgid = core.foreground(id).await;
-    let front = (pgid > 0).then(|| crate::foreground::about(pgid)).flatten();
+    if pgid <= 0 {
+        return; // no answer: what was known stays known
+    }
+    let front = crate::foreground::about(pgid);
     let owner = {
         let st = core.lock();
         let t = st.reg.terminals.get(&id);

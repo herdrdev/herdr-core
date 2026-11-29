@@ -108,9 +108,6 @@ pub fn apply(t: &mut Terminal, r: &StatusReport) -> Change {
             t.records.retain(|id, _| *id != r.id && !id.starts_with(&child));
         }
     } else if r.id.is_empty() {
-        if t.status.is_none() {
-            t.agent_starts += 1;
-        }
         t.status = Some(Status::from(r));
     } else {
         // Over the limit, the record updated longest ago goes (approximated by first id).

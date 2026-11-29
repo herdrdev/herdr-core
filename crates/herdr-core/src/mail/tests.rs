@@ -18,7 +18,7 @@ fn seen(id: u32, pid: u32, ready: bool) -> Seen {
         id,
         address: crate::terminals::address(id),
         live: true,
-        program: Some(Program { pid, started_ms: u64::from(pid), agent: 1, front: pid as i32 }),
+        program: Some(Program { pid, started_ms: u64::from(pid), front: pid as i32 }),
         not_ready: (!ready).then_some("waiting for an agent that reports status"),
     }
 }
@@ -34,7 +34,7 @@ fn deliver(book: &mut Book, id: &str) {
     let mut m = book.message(id).unwrap().clone();
     m.state = Stage::Delivering;
     book.apply(Change { messages: vec![m], ..Default::default() });
-    let change = book.typed(id, Program { pid: 1, started_ms: 1, agent: 1, front: 1 }, 3);
+    let change = book.typed(id, Program { pid: 1, started_ms: 1, front: 1 }, 3);
     book.apply(change);
 }
 
@@ -295,16 +295,13 @@ fn another_agent_starting_in_the_same_program_takes_mail_back_until_it_is_read()
     send(&mut book, OWNER, "t1", "a", None);
     let typed = plan(&mut book, &[seen(1, 10, true)]);
     book.apply(book.typed("m1", typed[0].2, 4));
-    let agent = |n, ready| Seen {
-        program: Some(Program { pid: 10, started_ms: 10, agent: n, front: 10 }),
-        ..seen(1, 10, ready)
-    };
-    assert!(plan(&mut book, &[agent(1, false)]).is_empty(), "its agent left, the shell is in front: wait");
+    let agent = |front, ready| Seen { program: Some(Program { pid: 10, started_ms: 10, front }), ..seen(1, 10, ready) };
+    assert!(plan(&mut book, &[agent(0, false)]).is_empty(), "its agent left, the shell is in front: wait");
     assert_eq!(state(&book, "m1"), Stage::Delivered);
-    assert!(plan(&mut book, &[agent(2, true)]).is_empty());
+    assert!(plan(&mut book, &[agent(20, true)]).is_empty());
     assert_eq!(state(&book, "m1"), Stage::Queued, "the agent that has it now never saw it");
-    let again = plan(&mut book, &[agent(2, true)]);
-    assert_eq!((again.len(), again[0].1.attempts, again[0].2.agent), (1, 2, 2));
+    let again = plan(&mut book, &[agent(20, true)]);
+    assert_eq!((again.len(), again[0].1.attempts, again[0].2.front), (1, 2, 20));
 }
 
 #[cfg(unix)]
@@ -314,14 +311,14 @@ fn only_the_agent_that_reported_status_and_is_in_front_is_ready() {
         serde_json::from_value(serde_json::json!({
             "address": "t1", "name": null, "labels": {}, "argv": ["zsh"], "cwd": "/", "state": "live",
             "pid": 10, "exit_code": null, "signal": null, "reason": null, "created_ms": 1, "finished_ms": null,
-            "screen": "exact", "cols": 80, "rows": 24, "program_started_ms": 5, "agent_starts": starts,
+            "screen": "exact", "cols": 80, "rows": 24, "program_started_ms": 5, "reported": starts > 0,
             "status": if status { serde_json::json!({"state": "idle"}) } else { serde_json::Value::Null },
             "foreground": {"pid": front_pid, "name": front, "argv": [front], "cwd": "/"},
         }))
         .unwrap()
     };
     let agent = Seen::of(&terminal("claude", 11, true, 2), Some(11));
-    assert_eq!((agent.not_ready, agent.program), (None, Some(Program { pid: 10, started_ms: 5, agent: 2, front: 11 })));
+    assert_eq!((agent.not_ready, agent.program), (None, Some(Program { pid: 10, started_ms: 5, front: 11 })));
     // Its agent just ended: the last status may still say idle, but the shell would get the text.
     assert_eq!(
         Seen::of(&terminal("zsh", 10, true, 2), Some(11)).not_ready,
@@ -354,4 +351,15 @@ fn another_agent_reporting_in_the_same_shell_takes_mail_back_though_the_shell_ne
     let next = Seen { program: Some(Program { front: 77, ..typed[0].2 }), ..seen(1, 10, true) };
     let again = plan(&mut book, &[next]);
     assert_eq!((again[0].1.attempts, again[0].2.front), (2, 77));
+}
+
+#[test]
+fn no_agent_in_front_yet_is_not_another_agent() {
+    let into = Some(Program { pid: 10, started_ms: 5, front: 11 });
+    let now = |front| Program { pid: 10, started_ms: 5, front };
+    assert!(!now(11).replaced(into));
+    assert!(!now(0).replaced(into), "its shell or a pause in front: wait for the next agent");
+    assert!(now(12).replaced(into));
+    assert!(Program { pid: 13, ..now(0) }.replaced(into), "another root");
+    assert!(now(11).replaced(None));
 }

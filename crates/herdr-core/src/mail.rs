@@ -63,20 +63,28 @@ impl Stage {
     }
 }
 
-/// The agent a message was typed into: the terminal's program (its root),
-/// which agent start in it, and the foreground process that reported status.
-/// Any of them changing means it may never have read it: the root restarted,
-/// an agent under a shell ended and another began (`while :; do claude; done`
-/// too, where the shell never comes back in front).
+/// The agent a message was typed into: the terminal's program (its root) and
+/// the foreground process that reported status. Either changing means it may
+/// never have read it: the root restarted, or an agent under a shell ended and
+/// another began (`while :; do claude; done` too, where the shell never comes
+/// back in front).
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Program {
     pub pid: u32,
     pub started_ms: u64,
-    /// The terminal's count of agent starts (a root status after none).
-    pub agent: u64,
     /// The foreground process group that reported its status last (0 where
     /// the OS has no job control to say).
     pub front: i32,
+}
+
+impl Program {
+    /// Another agent than the one `into` names. Which process reported status
+    /// counts only once it is known: none in front (its shell back, a wrapper's
+    /// pause) is not yet another agent.
+    pub fn replaced(self, into: Option<Program>) -> bool {
+        let Some(into) = into else { return true };
+        (self.pid, self.started_ms) != (into.pid, into.started_ms) || (self.front != 0 && self.front != into.front)
+    }
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -153,9 +161,7 @@ impl Seen {
         let tracks = crate::platform::foreground_tracks_jobs();
         let owner = owner.filter(|_| tracks);
         let program = match (t.pid, t.program_started_ms) {
-            (Some(pid), Some(started_ms)) => {
-                Some(Program { pid, started_ms, agent: t.agent_starts, front: owner.unwrap_or(0) })
-            }
+            (Some(pid), Some(started_ms)) => Some(Program { pid, started_ms, front: owner.unwrap_or(0) }),
             _ => None,
         };
         let front = t.foreground.as_ref().map(|f| f.pid);
@@ -163,7 +169,7 @@ impl Seen {
         // text, and a program in its place (a wrapper's `sleep`) would pass it on.
         let not_ready = match &t.status {
             _ if program.is_none() => Some("its program is not running"),
-            None if t.agent_starts == 0 => Some("waiting for an agent that reports status"),
+            None if !t.reported => Some("waiting for an agent that reports status"),
             _ if shell_in_front(t) => Some("a shell is in front: its agent left"),
             None => Some("waiting for an agent that reports status"),
             Some(s) if s.state == "blocked" => Some("it is blocked (a person must answer it first)"),
@@ -479,7 +485,7 @@ impl Book {
                 continue;
             };
             if m.state == Stage::Delivered {
-                if t.program.is_some() && t.program != m.into {
+                if t.program.is_some_and(|now| now.replaced(m.into)) {
                     m.state = Stage::Queued;
                     m.why = Some("its program restarted before reading it".into());
                     plan.change.messages.push(m);

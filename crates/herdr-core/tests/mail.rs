@@ -364,7 +364,9 @@ fn hold(person: &mut common::framed::Viewer) {
 #[test]
 fn an_agent_restarted_by_a_loop_in_its_shell_gets_it_once_more_and_nothing_goes_to_the_pause() {
     let mut s = session();
-    s.env.push(("HC_FOREGROUND_MS".into(), "50".into()));
+    // Rare enough looks that the shell, in front for an instant between two
+    // commands, is seldom caught: the status stays a stale idle, as in real use.
+    s.env.push(("HC_FOREGROUND_MS".into(), "300".into()));
     s.env.push(("HC_QUIET_MS".into(), "1500".into()));
     let t = looped(&s, "2");
     let first = front(&s, &t).0;
@@ -379,7 +381,10 @@ fn an_agent_restarted_by_a_loop_in_its_shell_gets_it_once_more_and_nothing_goes_
     pause();
     assert_eq!(front(&s, &t).1, "sleep");
     let m2 = message(&s, "m2");
-    assert_eq!((m2["state"].as_str(), m2["why"].as_str()), (Some("queued"), Some("its agent is not in front")));
+    assert_eq!((m2["state"].as_str(), m2["attempts"].as_u64()), (Some("queued"), Some(0)));
+    // A stale idle (usual), or a status cleared if a look caught the shell in between.
+    let why = m2["why"].as_str().unwrap();
+    assert!(["its agent is not in front", "waiting for an agent that reports status"].contains(&why), "{why}");
     // The loop's next agent reports; a person typing holds the delivery while we look.
     let start = std::time::Instant::now();
     while state(&s, "m1") == "delivered" {
