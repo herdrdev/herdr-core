@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs herdr-core (hc), or updates it:
 #
-#   curl -fsSL https://releases.herdr.dev/core/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/q0tik/quoterm-core/releases/core/install.sh | sh
 #
 # Into ~/.local/bin/herdr-core, with `hc` beside it only if no `hc` exists
 # (some window managers ship one). An hc that is already there is swapped
@@ -10,7 +10,7 @@
 # HERDR_RELEASES_URL points elsewhere (tests).
 set -eu
 
-releases=${HERDR_RELEASES_URL:-https://releases.herdr.dev}
+releases=${HERDR_RELEASES_URL:-https://raw.githubusercontent.com/q0tik/quoterm-core/releases}
 bin=${HC_INSTALL_DIR:-$HOME/.local/bin}
 
 say() { printf '%s\n' "$*"; }

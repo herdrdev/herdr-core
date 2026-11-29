@@ -10,13 +10,13 @@ Core draws nothing. Use it from your shell, an agent, or your own app.
 Linux and macOS:
 
 ```sh
-curl -fsSL https://releases.herdr.dev/core/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/q0tik/quoterm-core/releases/core/install.sh | sh
 ```
 
 Windows (PowerShell):
 
 ```powershell
-powershell -c "irm https://releases.herdr.dev/core/install.ps1 | iex"
+powershell -c "irm https://raw.githubusercontent.com/q0tik/quoterm-core/releases/core/install.ps1 | iex"
 ```
 
 Builds are available for Linux and macOS on x86_64 and aarch64, and Windows on x86_64.
