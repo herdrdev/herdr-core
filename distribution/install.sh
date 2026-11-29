@@ -90,10 +90,11 @@ if [ "$bundle" = 1 ] && [ -x "$tmp/Herdr Core.app/Contents/MacOS/herdr-core" ]; 
   if [ "$action" = updated ]; then
     installed=$("$bin/herdr-core" --version)
     candidate=$("$bundled" --version)
+    # 0.1.22 < 0.1.22-qt.1 < 0.1.22-qt.2 < 0.1.23 (Quoterm's releases on top of Herdr's).
     awk -v old="$installed" -v new="$candidate" 'BEGIN {
-      sub(/^hc /, "", old); sub(/^hc /, "", new)
+      sub(/^hc /, "", old); sub(/^hc /, "", new); sub(/-qt\./, ".", old); sub(/-qt\./, ".", new)
       split(old, a, /[.-]/); split(new, b, /[.-]/)
-      for (i=1; i<=3; i++) { if (a[i]+0 > b[i]+0) exit 1; if (a[i]+0 < b[i]+0) exit 0 }
+      for (i=1; i<=4; i++) { if (a[i]+0 > b[i]+0) exit 1; if (a[i]+0 < b[i]+0) exit 0 }
     }' || fail "$candidate is older than $installed; use hc update --from with --force to downgrade"
   fi
   case "$releases" in

@@ -140,6 +140,28 @@ fn older_compares_versions_as_numbers() {
 }
 
 #[test]
+fn quoterm_releases_sit_between_herdrs() {
+    let order = ["hc 0.1.22", "hc 0.1.22-qt.1", "hc 0.1.22-qt.2", "hc 0.1.22-qt.10", "hc 0.1.23"];
+    for (i, a) in order.iter().enumerate() {
+        for (j, b) in order.iter().enumerate() {
+            assert_eq!(older(a, b), i < j, "{a} older than {b}");
+        }
+    }
+    assert!(!older("hc 0.1.22-rc.1", "hc 0.1.22") && !older("hc 0.1.22", "hc 0.1.22-rc.1"), "unparsed");
+}
+
+#[test]
+fn update_takes_quoterm_release_names() {
+    for good in ["0.1.4", "0.1.22-qt.1", "10.20.30-qt.40"] {
+        assert_eq!(release_version(good).as_deref(), Ok(good));
+    }
+    for bad in ["0.1", "0.1.4.5", "0.1.4-rc.1", "0.1.4-qt", "0.1.4-qt.", "0.1.4-qt.x", "v0.1.4", "0.1.4-qt.1/../x", ""]
+    {
+        assert!(release_version(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn labels_need_a_key() {
     assert!(Cli::try_parse_from(["hc", "label", "t1", "nokey"]).is_err());
     assert!(Cli::try_parse_from(["hc", "label", "t1", "=v"]).is_err());
