@@ -10,7 +10,7 @@ use std::path::Path;
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Record {
-    Message(Message),
+    Message(Box<Message>),
     Thread(Thread),
 }
 
@@ -33,7 +33,7 @@ impl Journal {
         let mut skipped = 0;
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             match serde_json::from_str(line) {
-                Ok(Record::Message(m)) => change.messages.push(m),
+                Ok(Record::Message(m)) => change.messages.push(*m),
                 Ok(Record::Thread(t)) => change.threads.push(t),
                 Err(_) => skipped += 1,
             }
@@ -53,7 +53,7 @@ impl Journal {
             out.push(b'\n');
         }
         let records = change.threads.iter().cloned().map(Record::Thread);
-        for record in records.chain(change.messages.iter().cloned().map(Record::Message)) {
+        for record in records.chain(change.messages.iter().map(|m| Record::Message(Box::new(m.clone())))) {
             serde_json::to_writer(&mut out, &record).map_err(io::Error::other)?;
             out.push(b'\n');
         }

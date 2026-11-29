@@ -45,7 +45,14 @@ fn mailbox(core: &Core, name: &str) -> Result<String, RpcError> {
 pub(super) async fn mail_send(core: Ctx<'_>, p: MailSendParams) -> Result<Message, RpcError> {
     let from = mailbox_of(core, p.caller.as_deref())?;
     let to = recipient(core, &p.to)?;
-    let send = Send { from: &from, to: &to, text: &p.text, within: p.within.as_deref(), labels: labels(&p.labels), new: p.new };
+    let send = Send {
+        from: &from,
+        to: &to,
+        text: &p.text,
+        within: p.within.as_deref(),
+        labels: labels(&p.labels),
+        new: p.new,
+    };
     core.mail.change(core, |book| book.send(send, now_ms()))
 }
 

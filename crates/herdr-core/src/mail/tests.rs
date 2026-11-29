@@ -100,7 +100,14 @@ fn labels_mark_a_thread_and_filter_finds_it() {
     let mut book = Book::default();
     let (m, change) = book
         .send(
-            Send { from: OWNER, to: "t1", text: "x", within: None, labels: [("card".into(), "12".into())].into(), new: false },
+            Send {
+                from: OWNER,
+                to: "t1",
+                text: "x",
+                within: None,
+                labels: [("card".into(), "12".into())].into(),
+                new: false,
+            },
             1,
         )
         .unwrap();
@@ -195,7 +202,9 @@ fn the_journal_replays_to_the_same_book_and_survives_a_torn_last_line() {
     let (mut journal, _) = Journal::open(&path).unwrap();
     let mut book = Book::default();
     for text in ["a", "b"] {
-        let (_, change) = book.send(Send { from: OWNER, to: "t1", text, within: None, labels: BTreeMap::new(), new: false }, 1).unwrap();
+        let (_, change) = book
+            .send(Send { from: OWNER, to: "t1", text, within: None, labels: BTreeMap::new(), new: false }, 1)
+            .unwrap();
         journal.append(&change).unwrap();
         book.apply(change);
     }

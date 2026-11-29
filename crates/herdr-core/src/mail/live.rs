@@ -110,10 +110,13 @@ async fn type_one(core: Arc<Core>, id: u32, message: Message, program: Program) 
         crash_point();
     }
     let result = core.mail.change(&core, |book| {
-        Ok(((), match &sent {
-            Ok(_) => book.typed(&message.id, program, now_ms()),
-            Err(e) => book.untyped(&message.id, &e.message),
-        }))
+        Ok((
+            (),
+            match &sent {
+                Ok(_) => book.typed(&message.id, program, now_ms()),
+                Err(e) => book.untyped(&message.id, &e.message),
+            },
+        ))
     });
     if let Err(e) = result {
         let _ = writeln!(io::stderr(), "core: mail {}: {}", message.id, e.message);

@@ -6,7 +6,8 @@ use common::*;
 use serde_json::Value;
 
 /// A fake agent: reports idle, prints each line it gets, working while it does.
-const AGENT: &str = "stty -echo; r state=idle; while read -r l; do r state=working; echo \"got:$l\"; r state=idle; done";
+const AGENT: &str =
+    "stty -echo; r state=idle; while read -r l; do r state=working; echo \"got:$l\"; r state=idle; done";
 
 fn session() -> Session {
     let mut s = Session::new();
@@ -64,9 +65,15 @@ fn a_message_is_queued_delivered_read_and_answered() {
     let t = run(&s, &["sh", "-c", &script(&s, &format!("w go; {AGENT}"))]);
     // From a plain shell or script: the owner.
     let m = s.json(&["mail", "send", &t, "hello there"]);
-    assert_eq!((m["id"].as_str(), m["from"].as_str(), m["state"].as_str()), (Some("m1"), Some("owner"), Some("queued")));
+    assert_eq!(
+        (m["id"].as_str(), m["from"].as_str(), m["state"].as_str()),
+        (Some("m1"), Some("owner"), Some("queued"))
+    );
     let ev = next_event(&mut events, |e| e["params"]["type"] == "mail");
-    assert_eq!((ev["params"]["data"]["id"].as_str(), ev["params"]["data"]["state"].as_str()), (Some("m1"), Some("queued")));
+    assert_eq!(
+        (ev["params"]["data"]["id"].as_str(), ev["params"]["data"]["state"].as_str()),
+        (Some("m1"), Some("queued"))
+    );
     pause();
     assert_eq!(state(&s, "m1"), "queued", "not an agent yet");
     touch(&s, "go");
@@ -221,7 +228,10 @@ fn answers_come_back_to_their_own_thread_among_parallel_ones() {
     assert_eq!(help["thread"], "th2");
     wait_state(&s, help["id"].as_str().unwrap(), "delivered");
     let back = as_(&s, &worker, &["mail", "reply", help["id"].as_str().unwrap(), "here is help"]);
-    assert_eq!((back["message"]["to"].as_str(), back["message"]["thread"].as_str()), (Some(lead.as_str()), Some("th2")));
+    assert_eq!(
+        (back["message"]["to"].as_str(), back["message"]["thread"].as_str()),
+        (Some(lead.as_str()), Some("th2"))
+    );
     // Answers in another order than asked.
     for (q, a) in [("m3", "third answer"), ("m1", "first answer"), ("m2", "second answer")] {
         as_(&s, &lead, &["mail", "reply", q, a]);
