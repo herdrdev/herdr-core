@@ -471,11 +471,21 @@ impl Core {
     /// Paste + Enter, after a person has paused typing. Refuses a blocked
     /// program (typing would answer its dialog) unless `force`.
     pub async fn send(&self, id: u32, text: &str, force: bool, only_if: Option<&str>) -> Result<Sent, RpcError> {
-        self.send_message(id, text, force, only_if, false).await
+        self.send_message(id, text, force, only_if, false, &|_| Ok(())).await
+    }
+
+    /// `send`, with `check` asked under the lock just before anything is typed (mail).
+    pub(crate) async fn send_checked(
+        &self,
+        id: u32,
+        text: &str,
+        check: &(dyn Fn(&Terminal) -> Result<(), RpcError> + Sync),
+    ) -> Result<Sent, RpcError> {
+        self.send_message(id, text, false, None, false, check).await
     }
 
     pub(crate) async fn send_first_task(&self, id: u32, text: &str) -> Result<Sent, RpcError> {
-        self.send_message(id, text, false, None, true).await
+        self.send_message(id, text, false, None, true, &|_| Ok(())).await
     }
 
     async fn send_message(
@@ -485,6 +495,7 @@ impl Core {
         force: bool,
         only_if: Option<&str>,
         first_task: bool,
+        check: &(dyn Fn(&Terminal) -> Result<(), RpcError> + Sync),
     ) -> Result<Sent, RpcError> {
         if let Some(t) = self.lock().reg.terminals.get(&id) {
             t.check_program()?;
@@ -492,6 +503,7 @@ impl Core {
         self.settle(id).await?;
         let (status, turn, reported) = self
             .type_in(id, quiet(), true, |st, t| {
+                check(t)?;
                 let word = state_word(t);
                 if word.as_deref() == Some("blocked") && !force {
                     return Err(RpcError::new(

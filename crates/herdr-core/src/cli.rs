@@ -14,6 +14,7 @@ use std::io::{IsTerminal, Read};
 
 mod file;
 mod machine;
+mod mail;
 mod output;
 mod run;
 mod server;
@@ -78,6 +79,11 @@ enum Cmd {
         #[command(subcommand)]
         action: FileCmd,
     },
+    /// Messages between agents and the owner, kept until read: send, reply, ack, ls, label.
+    Mail {
+        #[command(subcommand)]
+        action: mail::MailCmd,
+    },
     /// Start, stop or inspect the core.
     Server {
         #[command(subcommand)]
@@ -125,7 +131,7 @@ enum Cmd {
 }
 
 const HELP: &str = include_str!("help.txt");
-const SKILL: &str = include_str!("SKILL.md");
+const SKILL: &str = concat!(include_str!("SKILL.md"), include_str!("MAIL.md"));
 
 /// Every command a person or agent can type (for checking the help names them all).
 pub fn command_names() -> Vec<String> {
@@ -635,6 +641,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         }
         Cmd::Update { from: Some(from), force, .. } => update(&paths, &from, force)?,
         Cmd::Machine { action } => machine(&paths, action, call)?,
+        Cmd::Mail { action } => mail::mail(action, call)?,
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
             None => return Ok(None),
@@ -837,6 +844,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("file write", "file.write"),
     ("file edit", "file.edit"),
     ("events", "events.subscribe"),
+    ("mail send", "mail.send"),
+    ("mail reply", "mail.reply"),
+    ("mail ack", "mail.ack"),
+    ("mail ls", "mail.list"),
+    ("mail label", "mail.label"),
     ("templates", "templates.list"),
     ("schema", "rpc.discover"),
     ("server start", "server.status"),

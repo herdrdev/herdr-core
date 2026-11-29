@@ -32,6 +32,9 @@ Talk to programs
   interrupt <t>               press the stop key, report what happened
   wait <t>                    wait until it stops working (--output X: until it prints X,
                               --children: your helpers). Use it instead of sleep.
+  mail send|reply|ack|ls|label
+                              messages kept until read, answers back in their
+                              conversation (--skill: Mail)
   put <t> <file>              send a file beside it, print where it landed
 
 No terminal
@@ -432,6 +435,110 @@ Arguments:
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
+```
+
+## hc mail
+
+```text
+Messages between agents and the owner, kept until read: send, reply, ack, ls, label
+
+Usage: hc mail [OPTIONS] <COMMAND>
+
+Commands:
+  send   Send a message to an agent (t7, a name) or `owner`; --in m42 joins its conversation
+  reply  Answer a message: it goes to its sender, in its conversation
+  ack    Mark messages read that need no answer
+  ls     Messages with their state: yours, --mailbox owner, --thread th7, --label card=12, --all
+  label  Set a conversation's labels (card=12; key= removes)
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc mail ack
+
+```text
+Mark messages read that need no answer
+
+Usage: hc mail ack [OPTIONS] <ID>...
+
+Arguments:
+  <ID>...  Messages read that need no answer (`m42`)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc mail label
+
+```text
+Set a conversation's labels (card=12; key= removes)
+
+Usage: hc mail label [OPTIONS] <THREAD> <K=V>...
+
+Arguments:
+  <THREAD>  The thread (`th7`)
+  <K=V>...  Labels to set, key=value; `key=` removes one
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc mail ls
+
+```text
+Messages with their state: yours, --mailbox owner, --thread th7, --label card=12, --all
+
+Usage: hc mail ls [OPTIONS]
+
+Options:
+      --json               JSON output even in a terminal
+      --mailbox <MAILBOX>  Whose mail (to or from them): `owner`, `t7` or a name. Default: yours
+      --thread <THREAD>    One conversation (`th7`)
+      --id <ID>            One message (`m42`)
+      --label <K=V>        Threads with these labels (`card=12`)
+      --state <STATE>      Only these states (queued, delivering, delivered, read, answered, bounced)
+      --all                Every mailbox
+  -h, --help               Print help
+```
+
+## hc mail reply
+
+```text
+Answer a message: it goes to its sender, in its conversation
+
+Usage: hc mail reply [OPTIONS] <[ID] TEXT>...
+
+Arguments:
+  <[ID] TEXT>...  [ID] TEXT, as typed
+
+Options:
+      --again  Answer again although you already answered it
+      --json   JSON output even in a terminal
+  -h, --help   Print help
+```
+
+## hc mail send
+
+```text
+Send a message to an agent (t7, a name) or `owner`; --in m42 joins its conversation
+
+Usage: hc mail send [OPTIONS] <TO> <TEXT>
+
+Arguments:
+  <TO>    Who gets it: an agent's terminal (`t7` or a name) or `owner`
+  <TEXT>  The message (at most 16 KiB; longer goes in a file)
+
+Options:
+      --in <ID>      Join a conversation: a message (`m42`) or thread (`th7`); without it a new thread starts
+      --json         JSON output even in a terminal
+      --label <K=V>  Thread labels, key=value (`card=12`)
+      --new          A new conversation although the owner waits for your answer
+  -h, --help         Print help
 ```
 
 ## hc put
