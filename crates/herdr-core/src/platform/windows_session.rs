@@ -4,7 +4,7 @@
 //! only interactive logons, and that token has no filtered twin. A core started
 //! from it would label its pipe High, and the same user's desktop could not
 //! reach it until it was stopped elevated. Right after a restart, before anyone
-//! has logged in, that is the first thing a phone connecting over SSH does. So
+//! has logged in, that is the first thing a remote client over SSH does. So
 //! such a start runs on the token UAC would have given instead.
 
 use std::io;

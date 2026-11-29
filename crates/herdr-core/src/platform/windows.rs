@@ -259,12 +259,6 @@ pub struct Listener {
     next: std::sync::Mutex<Option<Pipe>>,
 }
 
-/// Any start may go ahead: one from an elevated SSH login runs unelevated
-/// (`windows_session`), so it can no longer lock the desktop out.
-pub fn may_autostart(_explicit: bool) -> Result<(), crate::rpc::RpcError> {
-    Ok(())
-}
-
 pub fn status_may_start_core() -> bool {
     false
 }

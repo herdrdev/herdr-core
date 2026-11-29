@@ -341,10 +341,10 @@ paths start at your current folder. Prefer explicit paths for remote work.
   recovery. An explicit `hc server start` also takes the calling shell's
   environment when the core is stopped. Agents should let a normal command
   wake the core. An explicit start from a tool shell adopts that shell's exports.
-  Per-terminal API `env` overrides still apply, as do Linux
-  session and Windows registry refreshes. On macOS, a saved SSH agent socket that
-  no longer answers is replaced by the launcher's value. SIGTERM hands over
-  terminals and screens without saving an environment.
+  Per-terminal API `env` overrides still apply, as do Linux session and Windows
+  registry refreshes. On macOS, a saved SSH agent socket that no longer answers
+  is replaced by the launcher's value. SIGTERM hands over terminals and screens
+  without saving an environment.
   Preservation is best effort: a failed save never blocks a restart.
   The private handoff expires after three
   minutes and cannot cross a Linux/macOS boot. Windows checks age, not the boot:
