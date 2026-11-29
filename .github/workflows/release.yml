@@ -219,7 +219,8 @@ jobs:
           version=${GITHUB_REF_NAME#v}
           awk -v heading="## [$version] - " 'index($0, heading) == 1 { found = 1; next } found && /^## / { exit } found' CHANGELOG.md > dist/notes.md
           [ -s dist/notes.md ] || echo "herdr-core $version (Quoterm)" > dist/notes.md
-          export NOTES="$(awk '/^- / { sub(/^- /, ""); print; exit }' dist/notes.md)"
+          NOTES="$(awk '/^- / { sub(/^- /, ""); print; exit }' dist/notes.md)"
+          export NOTES
           scripts/manifest dist > dist/manifest.json && cat dist/manifest.json
       # A pre-release: never GitHub's "latest" until promote.yml says so.
       - name: GitHub pre-release
