@@ -28,6 +28,17 @@ pub struct Target {
 /// distribution/install.sh and install.ps1 (a test checks).
 pub const FEED: &str = "https://raw.githubusercontent.com/q0tik/quoterm-core/releases";
 
+/// Herdr's own release service: a macOS bundle from it must carry Herdr's
+/// Developer ID. From any other list (Quoterm's, a test server) the core's
+/// identifier is enough: ad-hoc until Quoterm signs with a Developer ID.
+pub const HERDR_FEED: &str = "https://releases.herdr.dev";
+
+/// Whether bundles from `base` must carry Herdr's Developer ID (macOS bundles only).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn needs_herdr_signature(base: &str) -> bool {
+    base.trim_end_matches('/') == HERDR_FEED
+}
+
 pub(crate) fn base() -> String {
     std::env::var("HERDR_RELEASES_URL").unwrap_or_else(|_| FEED.into()).trim_end_matches('/').into()
 }
@@ -153,6 +164,14 @@ pub fn this_target() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_herdrs_feed_needs_herdrs_signature() {
+        assert!(needs_herdr_signature(HERDR_FEED));
+        assert!(needs_herdr_signature("https://releases.herdr.dev/"));
+        assert!(!needs_herdr_signature(FEED));
+        assert!(!needs_herdr_signature("file:///tmp/releases"));
+    }
 
     #[test]
     fn installers_default_to_the_same_feed() {
