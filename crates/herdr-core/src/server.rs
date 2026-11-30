@@ -112,7 +112,7 @@ pub fn serve() -> io::Result<()> {
 
 /// Finish queued registry work before the runtime cancels its tasks (which still own Core).
 pub(crate) async fn finish(core: &Core) -> io::Result<()> {
-    core.mail.stop().await;
+    crate::mail::live::stop(core).await;
     if core.restart.load(std::sync::atomic::Ordering::SeqCst) {
         core.handover().await?;
     }
@@ -450,7 +450,7 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
     Ok(())
 }
 
-/// Only the draft hold observes cancellation; input already being typed must finish.
+/// Only waiting (for a turn, for the draft hold) observes cancellation; input already being typed must finish.
 #[derive(Default)]
 pub(crate) struct Sends(Vec<(String, std::sync::Weak<std::sync::atomic::AtomicBool>)>);
 

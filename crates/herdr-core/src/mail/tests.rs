@@ -311,14 +311,16 @@ fn another_agent_starting_in_the_same_program_takes_mail_back_until_it_is_read()
 #[test]
 fn only_the_agent_that_reported_status_and_is_in_front_is_ready() {
     let terminal = |front: &str, front_pid: u32, status: bool, starts: u64| -> Terminal {
-        serde_json::from_value(serde_json::json!({
+        let t: Terminal = serde_json::from_value(serde_json::json!({
             "address": "t1", "name": null, "labels": {}, "argv": ["zsh"], "cwd": "/", "state": "live",
             "pid": 10, "exit_code": null, "signal": null, "reason": null, "created_ms": 1, "finished_ms": null,
             "screen": "exact", "cols": 80, "rows": 24, "program_started_ms": 5, "reported": starts > 0,
             "status": if status { serde_json::json!({"state": "idle"}) } else { serde_json::Value::Null },
             "foreground": {"pid": front_pid, "name": front, "argv": [front], "cwd": "/"},
         }))
-        .unwrap()
+        .unwrap();
+        // Looked at: the leader of its own group reads the terminal.
+        Terminal { agent: front_pid as i32, ..t }
     };
     let owner = |front, agent| Some(Owner { front, agent });
     let agent = Seen::of(&terminal("claude", 11, true, 2), owner(11, 11));
@@ -342,6 +344,8 @@ fn only_the_agent_that_reported_status_and_is_in_front_is_ready() {
     assert_eq!(Seen::of(&wrapped(12), owner(10, 12)).not_ready, None);
     // Its agent died, a stale idle stays, its pause (`sleep`) reads the terminal now.
     assert_eq!(Seen::of(&wrapped(13), owner(10, 12)).not_ready, Some("its agent is not in front"));
+    // Not looked at yet (a core just started): nothing goes in until it is.
+    assert_eq!(Seen::of(&wrapped(0), owner(10, 12)).not_ready, Some("its agent is not in front"));
     // A shell where no agent ever ran.
     assert_eq!(
         Seen::of(&terminal("zsh", 10, false, 0), None).not_ready,
@@ -388,9 +392,18 @@ fn passing_your_own_message_on_inside_its_conversation_reads_it() {
     deliver(&mut book, &q.id);
     let passed = send(&mut book, "t1", "t2", "please review x.rs", Some(&q.id));
     assert_eq!(passed.thread, q.thread);
-    let q = book.message(&q.id).unwrap().clone();
-    assert_eq!((q.state, q.read_ms), (Stage::Read, Some(1)), "passed on: read, its answer still owed");
-    let (answer, _) = reply(&mut book, "t1", Some(&q.id), "reviewed");
+    let read = book.message(&q.id).unwrap().clone();
+    assert_eq!((read.state, read.read_ms), (Stage::Read, Some(1)), "passed on: read");
+    // The helper answers: that is help for q, and q's own answer is still owed.
+    let (help, _) = reply(&mut book, "t2", Some(&passed.id), "looks fine");
+    deliver(&mut book, &help.id);
+    let unanswered = book
+        .send(Send { from: "t1", to: OWNER, text: "unrelated", within: None, labels: BTreeMap::new(), new: false }, 2)
+        .unwrap_err();
+    assert_eq!(unanswered.kind, "unanswered");
+    assert!(unanswered.hint.contains(&format!("hc mail reply {}", q.id)), "{}", unanswered.hint);
+    let (answer, _) = reply(&mut book, "t1", None, "reviewed");
+    assert_eq!(answer.in_reply_to.as_deref(), Some(q.id.as_str()), "reply without an id answers q");
     assert_eq!((answer.to.as_str(), state(&book, &q.id)), (OWNER, Stage::Answered));
     // Only the sender's own open mail: joining another's message or a thread reads nothing.
     let other = send(&mut book, OWNER, "t3", "for t3", None);
@@ -400,6 +413,12 @@ fn passing_your_own_message_on_inside_its_conversation_reads_it() {
     assert_eq!(state(&book, &other.id), Stage::Delivered);
     send(&mut book, "t1", "t2", "once more", Some(&q.id));
     assert_eq!(state(&book, &q.id), Stage::Answered, "answered stays answered");
+    // Passed on, then acked: nothing is owed any more.
+    let fyi = send(&mut book, OWNER, "t1", "fyi", None);
+    deliver(&mut book, &fyi.id);
+    send(&mut book, "t1", "t2", "fyi too", Some(&fyi.id));
+    book.apply(book.ack("t1", std::slice::from_ref(&fyi.id), 3).unwrap().1);
+    assert!(book.open_for("t1").is_empty(), "{:?}", book.open_for("t1"));
 }
 
 #[test]

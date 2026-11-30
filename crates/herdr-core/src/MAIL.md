@@ -29,8 +29,10 @@ It comes as your input, tagged:
 - Mail that needs no answer: `hc mail ack m42`. A reply also counts as read.
 - To pass it on, use the `forward` command it names, with the agent and your
   text: `hc mail send reviewer "Check y.rs" --in m42`. Passing on your own
-  message counts as reading it; its answer is still yours to send, with
-  `hc mail reply m42` once the help is back.
+  message counts as reading it, but its answer is still yours to send, with
+  `hc mail reply m42` once the help is back: until then it still counts as
+  waiting for your answer (`unanswered`, `reply` without an id). The help
+  that comes back is for m42, not a question to you.
 - `again="2"`: the same message once more, because your program restarted
   (or the agent in your terminal ended and you began, even inside a loop like
   `while :; do claude; done`, with or without job control) before it was read.
@@ -68,7 +70,7 @@ typed only into the agent that reports status, while that very process is
 in front (not its shell, not a wrapper's `sleep` between two runs) and it is
 not blocked, after a person's unsent draft, like `hc send`; a shell
 never gets it. `reply` without an id, and the guard on `send owner`, count
-only mail already typed into you and neither answered nor acked. Mail survives
+only mail already typed into you (or passed on) and neither answered nor acked. Mail survives
 core restarts and crashes; `attempts` counts how often it was typed. A planned
 restart (`hc server restart`) first finishes the message it is typing, its
 Enter too: only a crash can leave one half typed, to be typed `again`.
@@ -82,6 +84,12 @@ Enter too: only a crash can leave one half typed, to be typed `again`.
   opens) counts as the agent while it runs: mail waits for it to close, and
   mail typed before it is typed `again` if the agent reported status while it
   was open.
+- Who reported status last is kept across core restarts and crashes. Only
+  an agent that last reported to a core older than this one is unknown: the
+  first core of this version takes whoever reads the terminal when it first
+  looks. If its agent had just died with a stale status and a wrapper's
+  `sleep` reads the terminal then, mail can be typed into that `sleep`
+  (`delivered`, never read). Its next report sets it right.
 - Windows has no process groups to look into: an agent that ends and another
   that starts under the same shell look like one, so mail is not typed again.
 - An agent that decides at its start that the terminal takes no status

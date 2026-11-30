@@ -373,6 +373,14 @@ pub enum Interrupted {
     Unknown,
 }
 
+/// Waits for `turn` unless the send is cancelled first (nothing of it typed yet).
+async fn cancellable<T>(turn: impl std::future::Future<Output = T>) -> Result<T, RpcError> {
+    tokio::select! {
+        got = turn => Ok(got),
+        cancelled = crate::server::send_cancelled() => Err(cancelled),
+    }
+}
+
 impl Core {
     /// Types `steps` (built by `prepare` from the live state) into terminal `id`.
     /// `quiet`: how long a person must have stopped typing first.
@@ -387,7 +395,7 @@ impl Core {
         let draft = draft_timeout(&self.paths.config);
         let queue = self.lock().queues.entry(id).or_default().clone();
         let sends = self.lock().sends.entry(id).or_default().clone();
-        let _send_turn = if submits { Some(sends.lock().await) } else { None };
+        let _send_turn = if submits { Some(cancellable(sends.lock()).await?) } else { None };
         let (out, steps, _turn) = 'waiting: loop {
             if submits {
                 loop {
@@ -399,7 +407,7 @@ impl Core {
                     tokio::time::sleep(left.min(Duration::from_millis(25))).await;
                 }
             }
-            let turn = queue.lock().await;
+            let turn = if submits { cancellable(queue.lock()).await? } else { queue.lock().await };
             loop {
                 if submits {
                     crate::server::check_cancelled()?;

@@ -131,6 +131,7 @@ impl Core {
             t.submit = None;
             t.stop = None;
             t.paste_gap_ms = None;
+            t.reporter = None;
             let spawn = proto::Spawn { argv, env, cwd, cols: t.cols, rows: t.rows };
             let identity = t.identity.clone();
             if !restore_screen {

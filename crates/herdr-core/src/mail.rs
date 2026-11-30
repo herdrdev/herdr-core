@@ -127,6 +127,10 @@ pub struct Message {
     /// The program it was last typed into.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub into: Option<Program>,
+    /// The message its recipient passed it on in (`send --in`): read, its
+    /// answer still owed until it is answered (or acked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed_on: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -165,7 +169,7 @@ pub struct Seen {
 
 /// Who reported status last, seen right after: its foreground process group
 /// and the agent in it (`foreground::agent`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner {
     pub front: i32,
     pub agent: i32,
@@ -195,8 +199,9 @@ impl Seen {
             Some(_) if tracks && front.is_some() && front != owner.map(|o| o.front) => {
                 Some("its agent is not in front")
             }
-            // A wrapper without job control: its group is in front, its agent is gone (its pause).
-            Some(_) if tracks && owner.is_some_and(|o| o.agent != 0 && t.agent != 0 && o.agent != t.agent) => {
+            // A wrapper without job control: its group is in front, its agent is gone (its pause),
+            // or not looked at yet since this core started.
+            Some(_) if tracks && owner.is_some_and(|o| o.agent != 0 && o.agent != t.agent) => {
                 Some("its agent is not in front")
             }
             Some(_) => None,
@@ -314,13 +319,23 @@ impl Book {
             answer: None,
             why: None,
             into: None,
+            passed_on: None,
         }
     }
 
     /// Messages `mailbox` has before it and has neither answered nor acked,
-    /// notices aside. Mail not yet typed into it is not owed anything.
+    /// notices aside: typed into it, or passed on (read, still owed). Mail not
+    /// yet typed into it is not owed anything, and the answer to a message it
+    /// passed one on in is help for that one, not a question to it.
     pub fn open_for(&self, mailbox: &str) -> Vec<&Message> {
-        self.messages.values().filter(|m| m.to == mailbox && m.from != NOTICE && m.state == Stage::Delivered).collect()
+        let mine = |m: &&Message| m.to == mailbox && m.from != NOTICE;
+        let help: HashSet<&str> = self.messages.values().filter(mine).filter_map(|m| m.passed_on.as_deref()).collect();
+        let owed = |m: &&Message| match m.state {
+            Stage::Delivered => !m.in_reply_to.as_deref().is_some_and(|r| help.contains(r)),
+            Stage::Read => m.passed_on.is_some(),
+            _ => false,
+        };
+        self.messages.values().filter(mine).filter(owed).collect()
     }
 
     pub fn send(&self, s: Send, now: u64) -> Result<(Message, Change), RpcError> {
@@ -363,11 +378,12 @@ impl Book {
         change.messages.push(message.clone());
         // Passing your own message on inside its conversation reads it: the answer is still owed.
         if let Some(mut passed) = s.within.and_then(|id| self.message(id)).filter(|m| m.to == s.from).cloned()
-            && passed.state.open()
+            && (passed.state.open() || passed.state == Stage::Read && passed.passed_on.is_some())
         {
             passed.state = Stage::Read;
-            passed.read_ms = Some(now);
+            passed.read_ms.get_or_insert(now);
             passed.why = None;
+            passed.passed_on = Some(message.id.clone());
             change.messages.push(passed);
         }
         Ok((message, change))
@@ -456,10 +472,12 @@ impl Book {
                 ));
             }
             let mut m = m.clone();
-            if m.state.open() {
+            // Acked: nothing owed, a message passed on too.
+            if m.state.open() || m.passed_on.is_some() && m.state == Stage::Read {
                 m.state = Stage::Read;
-                m.read_ms = Some(now);
+                m.read_ms.get_or_insert(now);
                 m.why = None;
+                m.passed_on = None;
                 change.messages.push(m.clone());
             }
             out.push(m);

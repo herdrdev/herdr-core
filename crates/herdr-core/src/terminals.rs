@@ -142,6 +142,11 @@ pub struct Terminal {
     /// none. Mail's own: neither saved nor shown.
     #[serde(skip)]
     pub agent: i32,
+    /// Who reported status last, seen right after it: the agent mail goes to,
+    /// known again after a core restart or crash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub reporter: Option<crate::mail::Owner>,
     /// Machines (core ids) it started work on: they may call back to it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub afar: std::collections::BTreeSet<String>,
@@ -316,6 +321,7 @@ impl Registry {
                 paste_gap_ms: new.template.as_ref().and_then(|t| t.paste_gap_ms),
                 foreground: None,
                 agent: 0,
+                reporter: None,
                 afar: Default::default(),
                 template: new.template.map(|t| t.name),
                 first_message: None,
@@ -372,6 +378,7 @@ impl Registry {
             t.finished_ms = (!pending).then_some(now_ms);
             t.foreground = None;
             t.agent = 0;
+            t.reporter = None;
         }
     }
 
@@ -444,6 +451,7 @@ const PRIVATE: &[&str] = &[
     "restart_after_ms",
     "restart_delay_ms",
     "program_started_ms",
+    "reporter",
 ];
 
 /// A terminal as clients see it (API results, events): its facts, without

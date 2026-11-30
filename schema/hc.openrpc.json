@@ -794,6 +794,13 @@
             ],
             "description": "The program it was last typed into."
           },
+          "passed_on": {
+            "description": "The message its recipient passed it on in (`send --in`): read, its\nanswer still owed until it is answered (or acked).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "read_ms": {
             "format": "uint64",
             "minimum": 0,
