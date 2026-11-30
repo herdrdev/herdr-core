@@ -89,13 +89,14 @@ pub async fn forward(core: &Arc<Core>, conn: &Arc<Conn>, p: NetForwardParams) ->
         std::io::ErrorKind::Unsupported => RpcError::new("unsupported", e.to_string(), "leave socket off here"),
         _ => RpcError::new("io", e.to_string(), ""),
     };
-    let mut st = core.lock();
-    if st.net.forwards.len() >= MAX_FORWARDS {
-        return Err(RpcError::new("busy", format!("{MAX_FORWARDS} forwards are open"), "net.unforward one first"));
-    }
-    st.net.next_forward += 1;
-    let id = st.net.next_forward;
-    drop(st);
+    let id = {
+        let mut st = core.lock();
+        if st.net.forwards.len() >= MAX_FORWARDS {
+            return Err(RpcError::new("busy", format!("{MAX_FORWARDS} forwards are open"), "net.unforward one first"));
+        }
+        st.net.next_forward += 1;
+        st.net.next_forward
+    };
     let (listener, result, socket) = if p.socket {
         let dir = core.paths.socket.parent().map_or_else(|| core.paths.state.clone(), |d| d.join("forwards"));
         let path = dir.join(format!("{id}.sock"));
