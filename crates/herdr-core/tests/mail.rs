@@ -93,7 +93,7 @@ fn a_message_is_queued_delivered_read_and_answered() {
     wait_state(&s, "m1", "delivered");
     let shown = text(&s, &t);
     assert!(
-        shown.contains("got:<hc mail=\"m1\" from=\"owner\" thread=\"th1\" reply=\"hc mail reply m1\">hello there</hc>"),
+        shown.contains("got:<hc mail=\"m1\" from=\"owner\" thread=\"th1\" reply=\"hc mail reply m1\" forward=\"hc mail send AGENT TEXT --in m1\">hello there</hc>"),
         "{shown}"
     );
     assert_eq!(message(&s, "m1")["attempts"], 1);
@@ -466,4 +466,201 @@ fn typing_asks_the_terminal_who_is_in_front_not_the_last_look() {
     pause();
     assert_eq!(typed(&s, &t, "m1"), 1, "typed once, into the next agent, nothing into the pause");
     assert_eq!(message(&s, "m1")["attempts"], 1);
+}
+
+#[test]
+fn a_planned_restart_while_mail_is_typed_finishes_it_and_never_types_it_again() {
+    let s = session();
+    // An agent that echoes what is typed, with a long pause between the paste and its Enter.
+    let program = executable(&s, &format!("#!/bin/sh\n{}", script(&s, &AGENT.replace("stty -echo; ", ""))));
+    let templates = s.root.join("config/herdr-core/templates");
+    std::fs::create_dir_all(&templates).unwrap();
+    std::fs::write(templates.join("slow.md"), format!("---\npaste_gap_ms: 2000\ncommand: {program}\n---\n")).unwrap();
+    let t = run(&s, &["slow"]);
+    wait_until("agent reports", || get(&s, &t)["status"]["state"] == "idle");
+    s.json(&["mail", "send", &t, "typed across a restart"]);
+    wait_until("pasted, its Enter not yet", || text(&s, &t).contains("<hc mail=\"m1\""));
+    assert_eq!(state(&s, "m1"), "delivering");
+    let core = s.json(&["server", "status"])["pid"].clone();
+    assert_ne!(s.json(&["server", "restart"])["pid"], core);
+    wait_state(&s, "m1", "delivered");
+    pause();
+    let shown = text(&s, &t);
+    assert_eq!(typed(&s, &t, "m1"), 1, "{shown}");
+    assert_eq!(shown.matches("mail=\"m1\"").count(), 2, "its echo and the line the agent got, once each: {shown}");
+    assert!(!shown.contains("again="), "{shown}");
+    assert_eq!(message(&s, "m1")["attempts"], 1);
+}
+
+/// `sh loop.sh` running `while :; do <agent>; sleep 3; done`: no job control,
+/// so each agent runs in the loop's own process group. Returns the terminal
+/// and the agents' pids so far, oldest first.
+fn unjobbed(s: &mut Session) -> (String, impl Fn() -> Vec<i32> + use<>) {
+    s.env.push(("HC_FOREGROUND_MS".into(), "50".into()));
+    let pids = s.root.join("pids");
+    let program = executable(s, &format!("#!/bin/sh\necho $$ >> {}\n{}", pids.display(), script(s, AGENT)));
+    let looped = executable(s, &format!("while :; do {program}; sleep 3; done\n"));
+    let t = run(s, &["sh", &looped]);
+    wait_until("agent reports", || get(s, &t)["status"]["state"] == "idle");
+    let root = get(s, &t)["pid"].as_i64().unwrap();
+    // The loop leads the group the agent runs in.
+    wait_until("the loop in front", || front(s, &t).0 == root);
+    let agents =
+        move || std::fs::read_to_string(&pids).unwrap_or_default().lines().filter_map(|l| l.parse().ok()).collect();
+    (t, agents)
+}
+
+#[test]
+fn an_agent_restarted_by_a_loop_without_job_control_gets_it_once_more_and_nothing_goes_to_the_pause() {
+    let mut s = session();
+    let (t, agents) = unjobbed(&mut s);
+    s.json(&["mail", "send", &t, "loop mail"]);
+    wait_state(&s, "m1", "delivered");
+    assert_eq!(typed(&s, &t, "m1"), 1);
+    unsafe { libc::kill(agents()[0], libc::SIGKILL) };
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    // The pause: the agent's status is a stale idle, the loop still leads the group.
+    s.json(&["mail", "send", &t, "during the pause"]);
+    pause();
+    assert_eq!(agents().len(), 1, "still the pause");
+    let m2 = message(&s, "m2");
+    assert_eq!((m2["state"].as_str(), m2["attempts"].as_u64()), (Some("queued"), Some(0)), "nothing into the pause");
+    assert_eq!(m2["why"], "its agent is not in front");
+    wait_until_for("both typed into the next agent", std::time::Duration::from_secs(20), || {
+        typed(&s, &t, "m1") == 2 && typed(&s, &t, "m2") == 1
+    });
+    assert_eq!(agents().len(), 2);
+    assert_eq!(text(&s, &t).matches("again=\"2\"").count(), 1);
+    let (m1, m2) = (message(&s, "m1"), message(&s, "m2"));
+    assert_eq!((m1["state"].as_str(), m1["attempts"].as_u64()), (Some("delivered"), Some(2)));
+    assert_eq!((m2["state"].as_str(), m2["attempts"].as_u64()), (Some("delivered"), Some(1)));
+    as_(&s, &t, &["mail", "ack", "m1", "m2"]);
+    pause();
+    assert_eq!((typed(&s, &t, "m1"), typed(&s, &t, "m2")), (2, 1), "read: never again");
+}
+
+#[test]
+fn after_a_core_restart_the_next_agent_of_a_loop_without_job_control_still_gets_mail_again() {
+    let mut s = session();
+    let (t, agents) = unjobbed(&mut s);
+    // The agent idles through a planned restart: the new core never saw it report.
+    s.json(&["server", "restart"]);
+    pause();
+    s.json(&["mail", "send", &t, "after the restart"]);
+    wait_state(&s, "m1", "delivered");
+    assert_eq!(message(&s, "m1")["into"]["agent"].as_i64(), Some(i64::from(agents()[0])));
+    unsafe { libc::kill(agents()[0], libc::SIGKILL) };
+    wait_until_for("typed again into the next agent", std::time::Duration::from_secs(20), || typed(&s, &t, "m1") == 2);
+    assert_eq!(text(&s, &t).matches("again=\"2\"").count(), 1);
+    let m = message(&s, "m1");
+    assert_eq!((m["attempts"].as_u64(), m["into"]["agent"].as_i64()), (Some(2), Some(i64::from(agents()[1]))));
+}
+
+#[test]
+fn after_a_core_restart_nothing_goes_to_the_pause_of_a_loop_without_job_control() {
+    let mut s = session();
+    let (t, agents) = unjobbed(&mut s);
+    s.json(&["server", "restart"]);
+    // The agent dies right after: a stale idle, the loop's `sleep` reads the terminal.
+    unsafe { libc::kill(agents()[0], libc::SIGKILL) };
+    s.json(&["mail", "send", &t, "during the pause"]);
+    pause();
+    assert_eq!(agents().len(), 1, "still the pause");
+    let m = message(&s, "m1");
+    assert_eq!((m["state"].as_str(), m["attempts"].as_u64()), (Some("queued"), Some(0)), "nothing into the pause");
+    wait_state(&s, "m1", "delivered");
+    pause();
+    let m = message(&s, "m1");
+    assert_eq!((m["attempts"].as_u64(), m["into"]["agent"].as_i64()), (Some(1), Some(i64::from(agents()[1]))));
+    assert_eq!(typed(&s, &t, "m1"), 1, "typed once, into the next agent");
+}
+
+#[test]
+fn a_planned_restart_puts_back_mail_waiting_behind_another_send_without_waiting_for_it() {
+    let s = session();
+    let t = agent(&s, &[]);
+    // A person's unsent draft holds an `hc send` (up to the 60 s draft wait), and the mail behind it.
+    let mut person = common::framed::Viewer::attach(&s, &t, 200, 50, serde_json::json!({}));
+    person.typed(b"x");
+    let mut held = s.cmd();
+    held.args(["send", &t, "someone else's send"]);
+    let held = std::thread::spawn(move || held.output());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    s.json(&["mail", "send", &t, "behind the send"]);
+    wait_state(&s, "m1", "delivering");
+    pause();
+    let core = s.json(&["server", "status"])["pid"].clone();
+    let start = std::time::Instant::now();
+    assert_ne!(s.json(&["server", "restart"])["pid"], core);
+    assert!(start.elapsed().as_secs() < 5, "the restart waited {:?} for a send that never began", start.elapsed());
+    let _ = held.join();
+    // Back in the queue, nothing typed, not counted; the person clears the draft and it goes, once.
+    let mut person = common::framed::Viewer::attach(&s, &t, 200, 50, serde_json::json!({}));
+    person.typed(b"\x7f");
+    wait_state(&s, "m1", "delivered");
+    pause();
+    assert_eq!((typed(&s, &t, "m1"), message(&s, "m1")["attempts"].as_u64()), (1, Some(1)));
+    assert!(!text(&s, &t).contains("again="));
+}
+
+/// Kills the core outright, as a crash would; the next `hc` starts another.
+fn crash(s: &Session) {
+    let core = s.json(&["server", "status"])["pid"].as_i64().unwrap();
+    unsafe { libc::kill(core as i32, libc::SIGKILL) };
+    wait_until("core gone", || !pid_alive(core));
+}
+
+#[test]
+fn after_a_core_crash_right_after_another_agent_reported_its_mail_goes_to_that_agent() {
+    let mut s = session();
+    let (t, agents) = unjobbed(&mut s);
+    unsafe { libc::kill(agents()[0], libc::SIGKILL) };
+    wait_until_for("the loop's next agent", std::time::Duration::from_secs(20), || agents().len() == 2);
+    // It reports at once; the core dies a moment later.
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    crash(&s);
+    s.json(&["mail", "send", &t, "after the crash"]);
+    wait_state(&s, "m1", "delivered");
+    let m = message(&s, "m1");
+    assert_eq!((m["attempts"].as_u64(), m["into"]["agent"].as_i64()), (Some(1), Some(i64::from(agents()[1]))));
+    assert_eq!(typed(&s, &t, "m1"), 1);
+}
+
+#[test]
+fn after_a_core_crash_right_after_another_agent_reported_under_a_shell_its_mail_goes_to_that_agent() {
+    let mut s = session();
+    s.env.push(("HC_FOREGROUND_MS".into(), "50".into()));
+    let t = looped(&s, "2");
+    let first = front(&s, &t).0;
+    unsafe { libc::kill(first as i32, libc::SIGKILL) };
+    wait_until_for("the loop's next agent in front", std::time::Duration::from_secs(20), || {
+        let (pid, name) = front(&s, &t);
+        pid > 0 && pid != first && name != "sleep"
+    });
+    let next = front(&s, &t).0;
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    crash(&s);
+    s.json(&["mail", "send", &t, "after the crash"]);
+    wait_state(&s, "m1", "delivered");
+    let m = message(&s, "m1");
+    assert_eq!((m["attempts"].as_u64(), m["into"]["front"].as_i64()), (Some(1), Some(next)));
+    assert_eq!(typed(&s, &t, "m1"), 1);
+}
+
+#[test]
+fn an_agent_that_died_while_no_core_ran_is_not_mistaken_for_its_loop_pause() {
+    let mut s = session();
+    let (t, agents) = unjobbed(&mut s);
+    // Who reported is on disk; the agent dies while no core runs, its loop pauses.
+    crash(&s);
+    unsafe { libc::kill(agents()[0], libc::SIGKILL) };
+    s.json(&["mail", "send", &t, "during the pause"]);
+    pause();
+    assert_eq!(agents().len(), 1, "still the pause");
+    let m = message(&s, "m1");
+    assert_eq!((m["state"].as_str(), m["attempts"].as_u64()), (Some("queued"), Some(0)), "nothing into the pause");
+    wait_state(&s, "m1", "delivered");
+    let m = message(&s, "m1");
+    assert_eq!((m["attempts"].as_u64(), m["into"]["agent"].as_i64()), (Some(1), Some(i64::from(agents()[1]))));
+    assert_eq!(typed(&s, &t, "m1"), 1);
 }

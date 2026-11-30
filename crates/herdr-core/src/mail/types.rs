@@ -12,6 +12,7 @@ pub struct MailSendParams {
     /// The message (at most 16 KiB; longer goes in a file).
     pub text: String,
     /// Join a conversation: a message (`m42`) or thread (`th7`); without it a new thread starts.
+    /// A message of yours passed on this way counts as read (its answer is still owed).
     #[arg(long = "in", value_name = "ID")]
     #[serde(rename = "in", default, skip_serializing_if = "Option::is_none")]
     pub within: Option<String>,

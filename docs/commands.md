@@ -445,7 +445,7 @@ Messages between agents and the owner, kept until read: send, reply, ack, ls, la
 Usage: hc mail [OPTIONS] <COMMAND>
 
 Commands:
-  send   Send a message to an agent (t7, a name) or `owner`; --in m42 joins its conversation
+  send   Send a message to an agent (t7, a name) or `owner`; --in m42 joins its conversation (and reads your own m42)
   reply  Answer a message: it goes to its sender, in its conversation
   ack    Mark messages read that need no answer
   ls     Messages with their state: yours, --mailbox owner, --thread th7, --label card=12, --all
@@ -525,7 +525,7 @@ Options:
 ## hc mail send
 
 ```text
-Send a message to an agent (t7, a name) or `owner`; --in m42 joins its conversation
+Send a message to an agent (t7, a name) or `owner`; --in m42 joins its conversation (and reads your own m42)
 
 Usage: hc mail send [OPTIONS] <TO> <TEXT>
 
@@ -534,7 +534,7 @@ Arguments:
   <TEXT>  The message (at most 16 KiB; longer goes in a file)
 
 Options:
-      --in <ID>      Join a conversation: a message (`m42`) or thread (`th7`); without it a new thread starts
+      --in <ID>      Join a conversation: a message (`m42`) or thread (`th7`); without it a new thread starts. A message of yours passed on this way counts as read (its answer is still owed)
       --json         JSON output even in a terminal
       --label <K=V>  Thread labels, key=value (`card=12`)
       --new          A new conversation although the owner waits for your answer

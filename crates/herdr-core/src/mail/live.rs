@@ -2,24 +2,24 @@
 //! journal under it, events, and the delivery loop that types mail into
 //! agents' terminals with the same paste + Enter as `send`.
 use super::store::Journal;
-use super::{Book, Change, Message, NOTICE, Program, Seen, envelope};
+use super::{Book, Change, Message, NOTICE, Owner, Program, Seen, envelope};
 use crate::rpc::RpcError;
 use crate::runtime::{Core, now_ms};
 use crate::terminals::Terminal;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Mail {
     book: Mutex<(Book, Journal)>,
     /// Terminals mail is being typed into right now: one message at a time each.
     typing: Mutex<HashSet<u32>>,
-    /// Each terminal's foreground process group, asked right after its last
-    /// status report: the agent that mail goes to (where job control says).
-    owners: Mutex<HashMap<u32, i32>>,
+    /// The core is stopping: nothing new is typed, and typing that has not begun gives up.
+    stopping: Arc<AtomicBool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -31,7 +31,7 @@ impl Mail {
         let (journal, change) = Journal::open(&state.join("mail.jsonl"))?;
         let mut book = Book::default();
         book.apply(change);
-        Ok(Mail { book: Mutex::new((book, journal)), typing: Mutex::default(), owners: Mutex::default() })
+        Ok(Mail { book: Mutex::new((book, journal)), typing: Mutex::default(), stopping: Arc::default() })
     }
 
     /// Decide against the book, write what changed, then apply it and tell
@@ -90,14 +90,12 @@ pub async fn deliver(core: Arc<Core>) {
     }
 }
 
-/// After a status report, which process is in front is the agent that made it;
-/// a terminal that ended or went away has none.
+/// After a status report, which process is in front is the agent that made it
+/// (kept in the terminal's record as its `reporter`, across core restarts).
 fn noticed(core: &Arc<Core>, event: &Value) {
     let Some(id) = event["terminal"].as_str().and_then(crate::terminals::parse_id) else { return };
-    match event["type"].as_str() {
-        Some("status" | "created" | "restarted") => drop(tokio::spawn(ask_owner(core.clone(), id))),
-        Some("lost" | "finished" | "removed") => drop(lock(&core.mail.owners).remove(&id)),
-        _ => {}
+    if let Some("status" | "created" | "restarted") = event["type"].as_str() {
+        drop(tokio::spawn(ask_owner(core.clone(), id)));
     }
 }
 
@@ -109,45 +107,68 @@ async fn ask_owner(core: Arc<Core>, id: u32) {
     if pgid <= 0 {
         return; // no answer: what was known stays known
     }
-    let front = crate::foreground::about(pgid);
-    let owner = {
-        let st = core.lock();
-        let t = st.reg.terminals.get(&id);
-        let agent = t.filter(|t| t.status.is_some());
-        let shell = |f: &crate::foreground::Foreground| {
-            agent.is_some_and(|t| Some(f.pid as u32) == t.pid) && crate::foreground::shell_root(f)
-        };
-        front.filter(|f| agent.is_some() && !shell(f)).map(|f| f.pid)
-    };
-    let mut owners = lock(&core.mail.owners);
-    let was = match owner {
-        Some(pgid) => owners.insert(id, pgid),
-        None => owners.remove(&id),
-    };
-    drop(owners);
-    if was != owner {
+    let (front, reader) = (crate::foreground::about(pgid), crate::foreground::agent(pgid));
+    let mut st = core.lock();
+    let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else { return };
+    let shell = |f: &crate::foreground::Foreground| Some(f.pid as u32) == t.pid && crate::foreground::shell_root(f);
+    let owner = front.filter(|f| t.status.is_some() && !shell(f)).map(|f| Owner {
+        front: f.pid,
+        agent: reader.0,
+        started: reader.1,
+    });
+    // Saved at once: a core that dies right after must not wake up to the agent before.
+    if std::mem::replace(&mut t.reporter, owner) != owner {
+        core.save(&st);
+        drop(st);
         core.changed.notify_waiters();
     }
 }
 
+/// Before the core stops or hands over: no more deliveries, and a message
+/// being typed is finished (its Enter too) and recorded, or, if nothing of it
+/// was typed yet (waiting for its turn, a person's draft, its agent), put back.
+/// The next core then neither types it twice nor calls it `again`: only a
+/// crash leaves a message half typed. A paste already in waits out its
+/// terminal's pause before the Enter, however long a template made it.
+pub async fn stop(core: &Core) {
+    core.mail.stopping.store(true, Ordering::SeqCst);
+    let gap = core.lock().reg.terminals.values().filter_map(|t| t.paste_gap_ms).max().unwrap_or(0);
+    let deadline = Instant::now() + Duration::from_secs(10) + Duration::from_millis(gap);
+    while !lock(&core.mail.typing).is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn round(core: &Arc<Core>) {
-    let seen: Vec<Seen> = {
-        let st = core.lock();
-        let mut owners = lock(&core.mail.owners);
-        st.reg
+    if core.mail.stopping.load(Ordering::SeqCst) {
+        return;
+    }
+    let seen = {
+        let mut st = core.lock();
+        let mut guessed = false;
+        let seen: Vec<Seen> = st
+            .reg
             .terminals
-            .values()
+            .values_mut()
             .map(|t| {
-                // Not seen report since this core started: whoever is in front, unless a shell.
-                if t.status.is_some()
+                // A status from before any report was seen (a core before this one kept
+                // none): whoever reads the terminal once looked at, unless a shell.
+                if t.reporter.is_none()
+                    && t.status.is_some()
+                    && t.agent != 0
                     && !super::shell_in_front(t)
                     && let Some(f) = &t.foreground
                 {
-                    owners.entry(t.id()).or_insert(f.pid);
+                    t.reporter = Some(Owner { front: f.pid, agent: t.agent, started: t.agent_started });
+                    guessed = true;
                 }
-                Seen::of(t, owners.get(&t.id()).copied())
+                Seen::of(t, t.reporter)
             })
-            .collect()
+            .collect();
+        if guessed {
+            core.save(&st);
+        }
+        seen
     };
     let typing = lock(&core.mail.typing).clone();
     let planned = core.mail.change(core, |book| {
@@ -174,11 +195,15 @@ async fn type_one(core: Arc<Core>, id: u32, message: Message, program: Program) 
         t.map(|t| (crate::notes::who(t), t.address.clone()))
     };
     let from = sender.as_ref().map_or(message.from.clone(), |(who, _)| who.clone());
-    let sent = match !in_front(&core, id, program).await {
-        true => Err(RpcError::new("unavailable", "its agent is not in front", "")),
+    let typing = async {
+        if !in_front(&core, id, program).await {
+            return Err(RpcError::new("unavailable", "its agent is not in front", ""));
+        }
         // Asked again under the lock right before typing: still the agent it was planned for.
-        false => core.send_checked(id, &envelope(&message, &from), &|t| same_agent(t, program)).await,
+        core.send_checked(id, &envelope(&message, &from), &|t| same_agent(t, program)).await
     };
+    // A stopping core cancels it while nothing is typed yet; once typing begins, it finishes.
+    let sent = crate::server::SEND_CANCELLED.scope(core.mail.stopping.clone(), typing).await;
     if sent.is_ok() {
         crash_point();
     }
@@ -206,11 +231,18 @@ async fn type_one(core: Arc<Core>, id: u32, message: Message, program: Program) 
 /// than the last poll: it may have just ended, its shell or a wrapper's
 /// `sleep` in its place.
 async fn in_front(core: &Core, id: u32, program: Program) -> bool {
-    !crate::platform::foreground_tracks_jobs() || program.front == 0 || core.foreground(id).await == program.front
+    if !crate::platform::foreground_tracks_jobs() || program.front == 0 {
+        return true;
+    }
+    let front = core.foreground(id).await;
+    front == program.front
+        && (program.agent == 0
+            || super::same_process(crate::foreground::agent(front), (program.agent, program.agent_started)))
 }
 
 fn same_agent(t: &Terminal, planned: Program) -> Result<(), RpcError> {
-    let now = Seen::of(t, Some(planned.front).filter(|f| *f != 0));
+    let owner = Owner { front: planned.front, agent: planned.agent, started: planned.agent_started };
+    let now = Seen::of(t, Some(owner).filter(|o| o.front != 0));
     match (now.not_ready, now.program) {
         (None, Some(p)) if p == planned => Ok(()),
         (why, _) => Err(RpcError::new("unavailable", why.unwrap_or("its agent changed before typing"), "")),

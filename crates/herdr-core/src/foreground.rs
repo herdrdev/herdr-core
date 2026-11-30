@@ -102,6 +102,123 @@ pub fn about(pid: i32) -> Option<Foreground> {
     Some(Foreground { pid, name, argv, cwd })
 }
 
+/// The agent in foreground group `pgid`: the oldest process in it, other than
+/// its leader, that reads the terminal (its stdin is the terminal), else the
+/// leader. Under a wrapper without job control (`sh loop.sh` running `while :;
+/// do claude; done`) the agent shares its wrapper's group, and this tells one
+/// agent from the next. An agent's own helpers (MCP servers, tool shells) read
+/// pipes, so they never count; a program it runs on the terminal (an editor) does.
+/// Returns it with when it started (`started`), so a pid used again later is
+/// not taken for it.
+pub fn agent(pgid: i32) -> (i32, u64) {
+    if pgid <= 0 {
+        return (pgid, 0);
+    }
+    let oldest = readers(pgid).into_iter().filter(|(pid, _)| *pid != pgid).min_by_key(|&(_, at)| (at == 0, at));
+    oldest.unwrap_or_else(|| (pgid, started(pgid)))
+}
+
+/// When process `pid` started, on a clock of the OS's own: only compared with
+/// itself. 0 when unknown (or gone).
+#[cfg(target_os = "linux")]
+pub fn started(pid: i32) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    // starttime is field 22: the 20th after the command's closing parenthesis.
+    stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(19)?.parse().ok()).unwrap_or(0)
+}
+
+#[cfg(target_os = "macos")]
+pub fn started(pid: i32) -> u64 {
+    let mut usage: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
+    let read = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, (&raw mut usage).cast()) };
+    if read == 0 { usage.ri_proc_start_abstime } else { 0 }
+}
+
+#[cfg(windows)]
+pub fn started(_pid: i32) -> u64 {
+    0 // mail compares it only where the OS has process groups to look into
+}
+
+/// (pid, start) of each process in group `pgid` whose stdin is its terminal.
+#[cfg(target_os = "linux")]
+fn readers(pgid: i32) -> Vec<(i32, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    // /proc/<pid>/stat's tty_nr: the kernel's encoding of a device number.
+    let tty_nr = |dev: u64| {
+        let (major, minor) = (u64::from(libc::major(dev)), u64::from(libc::minor(dev)));
+        (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
+    };
+    let (mut out, mut todo) = (Vec::new(), vec![pgid]);
+    // The group's members descend from its leader: walk its children.
+    while let Some(pid) = todo.pop() {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        let Some((_, rest)) = stat.rsplit_once(')') else { continue };
+        let fields: Vec<u64> = rest.split_whitespace().skip(1).map(|f| f.parse().unwrap_or(0)).collect();
+        // After the state: ppid, pgrp, session, tty_nr, ... starttime (field 22).
+        if fields.get(1) != Some(&(pgid as u64)) {
+            continue; // another group, and what it started is not in this one
+        }
+        let tty = fields.get(3).copied().unwrap_or(0);
+        let stdin = std::fs::metadata(format!("/proc/{pid}/fd/0")).map(|m| tty_nr(m.rdev()));
+        if tty != 0 && stdin.is_ok_and(|dev| dev == tty) {
+            out.push((pid, fields.get(18).copied().unwrap_or(0)));
+        }
+        for task in std::fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
+            let children = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+            todo.extend(children.split_whitespace().filter_map(|c| c.parse::<i32>().ok()));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn readers(pgid: i32) -> Vec<(i32, u64)> {
+    use std::mem::{size_of, zeroed};
+    const PROC_PGRP_ONLY: u32 = 2;
+    const PROC_PIDFDVNODEINFO: libc::c_int = 1;
+    // <sys/proc_info.h>: struct vnode_fdinfo.
+    #[repr(C)]
+    struct FileInfo {
+        openflags: u32,
+        status: u32,
+        offset: i64,
+        kind: i32,
+        guardflags: u32,
+    }
+    #[repr(C)]
+    struct VnodeFdInfo {
+        file: FileInfo,
+        vnode: libc::vnode_info,
+    }
+    let mut pids = vec![0i32; 256];
+    let size = (pids.len() * size_of::<i32>()) as libc::c_int;
+    let got = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgid as u32, pids.as_mut_ptr().cast(), size) };
+    pids.truncate(got.max(0) as usize / size_of::<i32>());
+    pids.into_iter()
+        .filter(|&pid| pid > 0)
+        .filter_map(|pid| {
+            let mut info: libc::proc_bsdinfo = unsafe { zeroed() };
+            let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+            let mut fd: VnodeFdInfo = unsafe { zeroed() };
+            let fd_size = size_of::<VnodeFdInfo>() as libc::c_int;
+            let read = unsafe { libc::proc_pidfdinfo(pid, 0, PROC_PIDFDVNODEINFO, (&raw mut fd).cast(), fd_size) };
+            let stat = &fd.vnode.vi_stat;
+            let on_tty = got == size
+                && read == fd_size
+                && info.e_tdev != u32::MAX
+                && u32::from(stat.vst_mode) & u32::from(libc::S_IFMT) == u32::from(libc::S_IFCHR)
+                && stat.vst_rdev == info.e_tdev;
+            on_tty.then(|| (pid, started(pid)))
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn readers(_pgid: i32) -> Vec<(i32, u64)> {
+    Vec::new() // a pseudo console has no process groups to look into
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn process_cwd(pid: i32) -> Option<String> {
     Some(std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?.display().to_string())
@@ -175,13 +292,14 @@ impl Core {
     /// Keeps every live terminal's `foreground` current, with an event on each change.
     pub async fn watch_foreground(self: Arc<Self>) {
         let ms = std::env::var("HC_FOREGROUND_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
+        // Looks at once when the core starts: mail waits until it knows who reads each terminal.
         loop {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
             let live: Vec<u32> = self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect();
             for id in live {
                 self.reconcile_resume(id);
                 let pgid = self.foreground(id).await;
                 let now = (pgid > 0).then(|| about(pgid)).flatten();
+                let (agent, agent_started) = if now.is_some() { agent(pgid) } else { (0, 0) };
                 let mut st = self.lock();
                 let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else {
                     continue;
@@ -197,6 +315,7 @@ impl Core {
                     t.last_cwd = Some(f.cwd.clone());
                 }
                 t.foreground = now.clone();
+                (t.agent, t.agent_started) = (agent, agent_started);
                 if change.is_some() || foreground_changed {
                     self.save_soon();
                 }
@@ -207,6 +326,7 @@ impl Core {
                     self.emit(&mut st, "foreground", id, serde_json::to_value(&now).unwrap_or_default());
                 }
             }
+            tokio::time::sleep(Duration::from_millis(ms)).await;
         }
     }
 }

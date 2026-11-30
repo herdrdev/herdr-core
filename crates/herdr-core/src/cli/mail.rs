@@ -5,7 +5,7 @@ use crate::mail::types::*;
 
 #[derive(Subcommand)]
 pub(super) enum MailCmd {
-    /// Send a message to an agent (t7, a name) or `owner`; --in m42 joins its conversation.
+    /// Send a message to an agent (t7, a name) or `owner`; --in m42 joins its conversation (and reads your own m42).
     Send(MailSendParams),
     /// Answer a message: it goes to its sender, in its conversation.
     Reply(MailReplyParams),
