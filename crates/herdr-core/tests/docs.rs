@@ -153,10 +153,8 @@ fn reconnecting_a_machine_tells_document_readers_to_refetch() {
     let missed = next_event(&mut events, |m| m["method"] == "missed");
     assert!(missed["params"]["seq"].is_u64());
     assert_eq!(missed["params"]["terminals"], json!([]));
-    assert_eq!(
-        c.call(3, "doc.get", json!({"on": "rohan", "name": "app"}))["result"],
-        json!({"value": "during gap", "version": 2})
-    );
+    let got = c.call(3, "doc.get", json!({"on": "rohan", "name": "app"}))["result"].clone();
+    assert_eq!((&got["value"], &got["version"]), (&json!("during gap"), &json!(2)));
 }
 
 #[test]
@@ -175,12 +173,18 @@ fn documents_work_through_another_core_without_rewriting_json() {
         c.call(1, "doc.set", json!({"on": "desktop", "name": "app", "value": value, "version": 0}))["result"]["version"],
         1
     );
+    let got = c.call(2, "doc.get", json!({"on": "desktop", "name": "app"}))["result"].clone();
     assert_eq!(
-        c.call(2, "doc.get", json!({"on": "desktop", "name": "app"}))["result"],
-        json!({"value": value, "version": 1})
+        (&got["value"], &got["version"], &got["actor"]),
+        (&value, &json!(1), &json!({"kind": "client"})),
+        "the value is not rewritten; who wrote it is core's"
     );
     let event = next_event(&mut events, |m| m["params"]["type"] == "doc");
-    assert_eq!(event["params"]["data"], json!({"name": "app", "version": 1}));
+    let data = &event["params"]["data"];
+    assert_eq!(
+        (&data["name"], &data["version"], &data["actor"]),
+        (&json!("app"), &json!(1), &json!({"kind": "client"}))
+    );
     assert_eq!(event["params"]["machine"], "desktop");
     assert_eq!(c.call(3, "doc.get", json!({"name": "app"}))["result"]["version"], 0);
 }
