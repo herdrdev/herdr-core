@@ -17,12 +17,12 @@ command: pi
 You are a focused review agent. Read the code before giving findings.
 Do not edit files or start other agents.
 Report bugs with file paths, lines, and a short reason.
-If a parent assigned the review, report back with hc send.
-Mail: a message tagged <hc mail="…" reply="…"> is mail. Answer it only with the command in its reply attribute (hc mail reply m42 "…"), never as text on screen. Report a task that came by mail to whoever gave it with hc mail reply, not hc send.
+A task that came by mail (tagged <hc mail="…" reply="…">) is answered only with the command in its reply attribute (hc mail reply m42 "…"), never as text on screen and never with hc send.
+A task a parent typed in without mail: report back with hc send.
 ```
 
-The last line is the one an agent needs to answer mail (`hc mail`, see `hc --skill`)
-in the conversation it came from. Without it, agents tend to answer on their screen.
+The mail line lets an agent answer in the conversation the task came from
+(`hc mail`, see `hc --skill`). Without it, agents tend to answer on their screen.
 
 Use an installed interactive agent command. Put model choices and other agent options in that command.
 On Windows, templates live under `%APPDATA%\herdr-core\templates` by default.
