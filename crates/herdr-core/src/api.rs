@@ -5,9 +5,9 @@
 use crate::holder_proto as proto;
 use crate::rpc::{RpcError, methods};
 use crate::runtime::{Core, now_ms};
-use crate::watch::{FileUnwatchParams, FileUnwatchResult, FileWatchParams, FileWatchResult};
 use crate::terminals::{NewTerminal, Public, Terminal};
 use crate::wait::{WaitResult, WaitSpec};
+use crate::watch::{FileUnwatchParams, FileUnwatchResult, FileWatchParams, FileWatchResult};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -601,7 +601,11 @@ async fn events_subscribe(core: Ctx<'_>, p: SubscribeParams) -> Result<Subscribe
     };
     let terminal = p.terminal.as_deref().map(address).transpose()?;
     let children_of = p.children_of.as_deref().map(address).transpose()?;
-    let filter = Filter { terminal, children_of, labels: labels(&p.labels), docs: p.docs,
+    let filter = Filter {
+        terminal,
+        children_of,
+        labels: labels(&p.labels),
+        docs: p.docs,
         watches: p.watches,
         here_only: from_afar(core),
     };

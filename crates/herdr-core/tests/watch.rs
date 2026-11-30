@@ -74,6 +74,12 @@ fn a_watch_on_a_machine_reports_through_this_core() {
     assert!(w["error"].is_null(), "{w}");
     std::fs::write(rohan.root.join("there/x.txt"), "x").unwrap();
     let event = next_event(&mut events, |m| m["params"]["type"] == "file");
-    assert_eq!((&event["params"]["machine"], &event["params"]["data"]["watch"]), (&json!("rohan"), &w["result"]["watch"]));
-    assert_eq!(c.call(3, "file.unwatch", json!({"watch": w["result"]["watch"], "on": "rohan"}))["result"]["removed"], true);
+    assert_eq!(
+        (&event["params"]["machine"], &event["params"]["data"]["watch"]),
+        (&json!("rohan"), &w["result"]["watch"])
+    );
+    assert_eq!(
+        c.call(3, "file.unwatch", json!({"watch": w["result"]["watch"], "on": "rohan"}))["result"]["removed"],
+        true
+    );
 }
