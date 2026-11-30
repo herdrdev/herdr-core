@@ -29,6 +29,46 @@
         ],
         "type": "object"
       },
+      "BranchRow": {
+        "properties": {
+          "name": {
+            "description": "`main`, or `origin/main` for a remote one.",
+            "type": "string"
+          },
+          "remote": {
+            "type": "boolean"
+          },
+          "sha": {
+            "type": "string"
+          },
+          "upstream": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "sha",
+          "remote"
+        ],
+        "type": "object"
+      },
+      "Change": {
+        "description": "How a file differs, in the index (`staged`) or the work tree (`unstaged`).",
+        "enum": [
+          "modified",
+          "typechange",
+          "added",
+          "deleted",
+          "renamed",
+          "copied",
+          "unmerged",
+          "untracked"
+        ],
+        "type": "string"
+      },
       "Children": {
         "enum": [
           "any",
@@ -303,6 +343,207 @@
           "name",
           "argv",
           "cwd"
+        ],
+        "type": "object"
+      },
+      "GitBranches": {
+        "properties": {
+          "current": {
+            "description": "The branch HEAD is on; null when detached.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "items": {
+            "description": "Local branches, then remote ones, by name.",
+            "items": {
+              "$ref": "#/components/schemas/BranchRow"
+            },
+            "type": "array"
+          },
+          "limited": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "limited"
+        ],
+        "type": "object"
+      },
+      "GitCommit": {
+        "properties": {
+          "sha": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/GitStatus"
+          }
+        },
+        "required": [
+          "sha",
+          "status"
+        ],
+        "type": "object"
+      },
+      "GitDiff": {
+        "properties": {
+          "limited": {
+            "description": "It was longer than the 8 MB given.",
+            "type": "boolean"
+          },
+          "text": {
+            "description": "A unified diff, without colour.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "limited"
+        ],
+        "type": "object"
+      },
+      "GitFile": {
+        "properties": {
+          "from": {
+            "description": "The path it was renamed or copied from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "From the work tree's root, as git names it.",
+            "type": "string"
+          },
+          "staged": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Change"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unstaged": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Change"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "GitStatus": {
+        "properties": {
+          "ahead": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "behind": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "branch": {
+            "description": "The branch; null when HEAD is detached.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "files": {
+            "description": "Changed, unmerged and untracked files (each untracked file, not its folder).",
+            "items": {
+              "$ref": "#/components/schemas/GitFile"
+            },
+            "type": "array"
+          },
+          "head": {
+            "description": "HEAD's commit; null before the first commit.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limited": {
+            "description": "More files changed than the 5,000 given.",
+            "type": "boolean"
+          },
+          "root": {
+            "description": "The work tree's root.",
+            "type": "string"
+          },
+          "upstream": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "root",
+          "ahead",
+          "behind",
+          "files",
+          "limited"
+        ],
+        "type": "object"
+      },
+      "GitWorktrees": {
+        "properties": {
+          "items": {
+            "description": "The main work tree first.",
+            "items": {
+              "$ref": "#/components/schemas/Worktree"
+            },
+            "type": "array"
+          },
+          "limited": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "limited"
+        ],
+        "type": "object"
+      },
+      "Grant": {
+        "description": "What a person lets the agents in a repository do. Everything else needs none.",
+        "enum": [
+          "git.commit",
+          "git.checkout",
+          "git.worktree.remove"
+        ],
+        "type": "string"
+      },
+      "Grants": {
+        "properties": {
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/Grant"
+            },
+            "type": "array"
+          },
+          "repo": {
+            "description": "The repository the grants are kept for: its common git folder, shared by its worktrees.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "grants"
         ],
         "type": "object"
       },
@@ -1549,6 +1790,46 @@
           "reason",
           "turn",
           "children"
+        ],
+        "type": "object"
+      },
+      "Worktree": {
+        "properties": {
+          "bare": {
+            "type": "boolean"
+          },
+          "branch": {
+            "description": "Its branch; null when detached or bare.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detached": {
+            "type": "boolean"
+          },
+          "head": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "locked": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          },
+          "prunable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "detached",
+          "bare",
+          "locked",
+          "prunable"
         ],
         "type": "object"
       }
@@ -3971,6 +4252,1476 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/DocSetResult"
+        }
+      }
+    },
+    {
+      "description": "A work tree's branch, its upstream and how far apart they are, and its changed and untracked files (at most 5,000).",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "git_failed"
+          },
+          "message": "git_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "git.status",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GitStatus"
+        }
+      }
+    },
+    {
+      "description": "A unified diff of the work tree against the index, or of the index against HEAD (`staged`), at most 8 MB.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "git_failed"
+          },
+          "message": "git_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "git.diff",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Only these paths (default: every tracked change).",
+          "name": "paths",
+          "required": false,
+          "schema": {
+            "default": [],
+            "description": "Only these paths (default: every tracked change).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "The index against HEAD instead of the work tree against the index.",
+          "name": "staged",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "The index against HEAD instead of the work tree against the index.",
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GitDiff"
+        }
+      }
+    },
+    {
+      "description": "Stage these paths as they are in the work tree, deletions too. Paths are literal and stay inside the work tree.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "git_failed"
+          },
+          "message": "git_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "git.stage",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Paths taken as written: no globs, no flags, nothing outside the work tree.",
+          "name": "paths",
+          "required": true,
+          "schema": {
+            "description": "Paths taken as written: no globs, no flags, nothing outside the work tree.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GitStatus"
+        }
+      }
+    },
+    {
+      "description": "Take these paths out of the index; the work tree keeps them.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "git_failed"
+          },
+          "message": "git_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "git.unstage",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Paths taken as written: no globs, no flags, nothing outside the work tree.",
+          "name": "paths",
+          "required": true,
+          "schema": {
+            "description": "Paths taken as written: no globs, no flags, nothing outside the work tree.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GitStatus"
+        }
+      }
+    },
+    {
+      "description": "Put these paths back as the index has them, dropping their changes in the work tree. Cannot be undone; untracked files stay.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "git_failed"
+          },
+          "message": "git_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "git.discard",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Paths taken as written: no globs, no flags, nothing outside the work tree.",
+          "name": "paths",
+          "required": true,
+          "schema": {
+            "description": "Paths taken as written: no globs, no flags, nothing outside the work tree.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GitStatus"
+        }
+      }
+    },
+    {
+      "description": "Commit what is staged (or only `paths`) with this message, hooks included. An agent needs the person's `git.commit` grant for the repository.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "git_failed"
+          },
+          "message": "git_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_grant"
+          },
+          "message": "needs_grant"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "git.commit",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The commit message (comments and surrounding blank lines are stripped).",
+          "name": "message",
+          "required": true,
+          "schema": {
+            "description": "The commit message (comments and surrounding blank lines are stripped).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Commit only these paths, as they are in the work tree (default: what is staged).",
+          "name": "paths",
+          "required": false,
+          "schema": {
+            "default": [],
+            "description": "Commit only these paths, as they are in the work tree (default: what is staged).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GitCommit"
+        }
+      }
+    },
+    {
+      "description": "Switch the work tree to a branch, making it first with `create`. An agent needs the person's `git.checkout` grant.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "git_failed"
+          },
+          "message": "git_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_grant"
+          },
+          "message": "needs_grant"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "git.checkout",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "branch",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Make the branch at HEAD first.",
+          "name": "create",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Make the branch at HEAD first.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GitStatus"
+        }
+      }
+    },
+    {
+      "description": "Local and remote branches with their commit and upstream, and the current one (at most 5,000).",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "git_failed"
+          },
+          "message": "git_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "git.branches",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GitBranches"
+        }
+      }
+    },
+    {
+      "description": "The repository's worktrees, the main one first.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "git_failed"
+          },
+          "message": "git_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "git.worktree.list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GitWorktrees"
+        }
+      }
+    },
+    {
+      "description": "Add a worktree at `path` on a branch (made at HEAD with `create`).",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "git_failed"
+          },
+          "message": "git_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "git.worktree.add",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "branch",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Make the branch at HEAD first.",
+          "name": "create",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Make the branch at HEAD first.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Where the new worktree goes: absolute, or from the work tree's root.",
+          "name": "path",
+          "required": true,
+          "schema": {
+            "description": "Where the new worktree goes: absolute, or from the work tree's root.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GitWorktrees"
+        }
+      }
+    },
+    {
+      "description": "Remove a worktree; one with changes only with `force`. An agent needs the person's `git.worktree.remove` grant.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "git_failed"
+          },
+          "message": "git_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_grant"
+          },
+          "message": "needs_grant"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "git.worktree.remove",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Remove it even with changes or untracked files in it.",
+          "name": "force",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Remove it even with changes or untracked files in it.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The worktree: absolute, or from the work tree's root.",
+          "name": "path",
+          "required": true,
+          "schema": {
+            "description": "The worktree: absolute, or from the work tree's root.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GitWorktrees"
+        }
+      }
+    },
+    {
+      "description": "What the person lets agents do in this repository (shared by its worktrees, kept across restarts).",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "git_failed"
+          },
+          "message": "git_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "grant.get",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Grants"
+        }
+      }
+    },
+    {
+      "description": "Set what agents may do in this repository: `git.commit`, `git.checkout`, `git.worktree.remove`; empty takes all back. Refused from a terminal: only a person grants.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "git_failed"
+          },
+          "message": "git_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "protected"
+          },
+          "message": "protected"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "grant.set",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal). A terminal is an\nagent: it needs the person's grant to commit, check out or remove a worktree.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "A folder in the work tree: absolute, or from the core's folder (with\n`on`, that machine's home). Paths in params and results are from the\nwork tree's root.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Everything agents may do in this repository; empty takes all back.",
+          "name": "grants",
+          "required": true,
+          "schema": {
+            "description": "Everything agents may do in this repository; empty takes all back.",
+            "items": {
+              "$ref": "#/components/schemas/Grant"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Grants"
         }
       }
     },
