@@ -216,7 +216,7 @@ small separate commits, so upstream merges stay easy:
   and certificate root = H"…"`), so macOS asks for folder access once, not after each
   update as with ad-hoc builds. Cores before 0.1.22-qt.4 don't know the certificate: they
   move to the first signed release with the installer
-  (`HC_VERSION=X.Y.Z-qt.N curl -fsSL …/core/install.sh | sh`, terminals kept), whose new
+  (`HC_VERSION=0.1.22-qt.5 curl -fsSL …/core/install.sh | sh`, terminals kept; 0.1.22-qt.4 was a local build only), whose new
   binary checks the signature. The bundle shows as "Quoterm Core" (`CFBundleName`,
   `CFBundleDisplayName`); its folder `Herdr Core.app`, executable and identifier stay.
   Windows builds are unsigned (Herdr's Azure signing only runs for Can).

@@ -1,5 +1,13 @@
 # herdr-core changelog
 
+## [0.1.22-qt.5] - 2026-11-30
+
+### New
+- **Mail between agents and you.** `hc mail send`, `reply`, `ack`, `ls` and `label`: messages kept until read, with threads, that agents answer from their envelope. Quoterm shows them in its Mail window.
+- **macOS asks for folder access once, not after every core update.** Releases are signed with Quoterm's own certificate, which the core checks; the privacy prompts name "Quoterm Core".
+
+<!-- 0.1.22-qt.4 was a local build installed by hand, never released. -->
+
 ## [0.1.22-qt.3] - 2026-11-29
 
 ### New
