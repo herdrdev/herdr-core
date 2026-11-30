@@ -11,8 +11,13 @@ use common::*;
 use serde_json::{Value, json};
 
 /// A repository with one commit on `main`, in its own folder under the session.
+/// The session's root as git reports it: macOS keeps /var/tmp behind a /private symlink.
+fn root(s: &Session) -> std::path::PathBuf {
+    std::fs::canonicalize(&s.root).unwrap()
+}
+
 fn repo(s: &Session, name: &str) -> String {
-    let dir = s.root.join(name);
+    let dir = root(s).join(name);
     std::fs::create_dir_all(&dir).unwrap();
     for args in [
         &["init", "-q", "-b", "main"][..],
@@ -115,7 +120,7 @@ fn worktrees_are_listed_added_and_removed() {
     let s = Session::new();
     s.json(&["server", "status"]);
     let dir = repo(&s, "main");
-    let tree = s.root.join("feature").display().to_string();
+    let tree = root(&s).join("feature").display().to_string();
     let mut c = s.connect();
     let list =
         ok(c.call(1, "git.worktree.add", json!({"folder": dir, "path": tree, "branch": "feature", "create": true})));
@@ -139,7 +144,7 @@ fn an_agent_needs_the_persons_grant_to_commit_switch_or_remove_a_worktree() {
     let s = Session::new();
     s.json(&["server", "status"]);
     let dir = repo(&s, "work");
-    let tree = s.root.join("wt").display().to_string();
+    let tree = root(&s).join("wt").display().to_string();
     let mut c = s.connect();
     std::fs::write(format!("{dir}/b.txt"), "b\n").unwrap();
     let agent = |params: Value| {
@@ -210,7 +215,7 @@ fn git_runs_on_a_machine_with_its_folder_from_that_home() {
     repo(&rohan, "there");
     let mut c = s.connect();
     let st = ok(c.call(1, "git.status", json!({"folder": "there", "on": "rohan"})));
-    assert_eq!(st["root"].as_str(), Some(rohan.root.join("there").display().to_string().as_str()));
+    assert_eq!(st["root"].as_str(), Some(root(&rohan).join("there").display().to_string().as_str()));
     let hello = ok(c.call(2, "hello", json!({})));
     let methods: Vec<_> = hello["methods"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     for m in ["git.status", "git.commit", "git.worktree.remove", "grant.get", "grant.set"] {
