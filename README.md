@@ -206,10 +206,19 @@ small separate commits, so upstream merges stay easy:
   `releases` branch, with `core/latest.json`, `core/<v>/manifest.json` and the installers.
   The archives are GitHub release assets. `HERDR_RELEASES_URL` still points elsewhere.
 - **macOS signature.** From Herdr's own list (`HERDR_RELEASES_URL=https://releases.herdr.dev`)
-  a bundle must carry Herdr's Developer ID, as before. From Quoterm's list, an ad-hoc
-  or any Developer ID signature with identifier `dev.herdr.core` is enough. Releases are
-  ad-hoc signed until the `release` environment has the `APPLE_*` secrets; then
-  `release.yml` signs with a Developer ID and notarizes, with no other change.
+  a bundle must carry Herdr's Developer ID, as before. From Quoterm's list, identifier
+  `dev.herdr.core` with Quoterm's own self-signed certificate ("Quoterm Core Signing",
+  SHA-1 pinned as `macos_bundle::QUOTERM_CERTIFICATE`), an ad-hoc signature, or any
+  Developer ID. `release.yml` signs with a Developer ID and notarizes when the `release`
+  environment has the `APPLE_*` secrets, else with Quoterm's certificate
+  (`QUOTERM_CERTIFICATE_P12`, `QUOTERM_CERTIFICATE_PASSWORD`), else ad-hoc. With the
+  certificate every release has one designated requirement (`identifier "dev.herdr.core"
+  and certificate root = H"…"`), so macOS asks for folder access once, not after each
+  update as with ad-hoc builds. Cores before 0.1.22-qt.4 don't know the certificate: they
+  move to the first signed release with the installer
+  (`HC_VERSION=X.Y.Z-qt.N curl -fsSL …/core/install.sh | sh`, terminals kept), whose new
+  binary checks the signature. The bundle shows as "Quoterm Core" (`CFBundleName`,
+  `CFBundleDisplayName`); its folder `Herdr Core.app`, executable and identifier stay.
   Windows builds are unsigned (Herdr's Azure signing only runs for Can).
 - **Versions.** Quoterm releases are `X.Y.Z-qt.N`: the Nth Quoterm release on top
   of Herdr's X.Y.Z. They sort `0.1.22 < 0.1.22-qt.1 < 0.1.22-qt.2 < 0.1.23`

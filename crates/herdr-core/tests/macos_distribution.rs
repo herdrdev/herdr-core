@@ -21,6 +21,22 @@ fn calendar_and_reminder_descriptions_cover_macos_13_and_14() {
     }
 }
 
+/// What macOS shows (privacy prompts, Login Items) says Quoterm; what
+/// installs, updates and privacy grants key on stays Herdr's.
+#[test]
+fn the_bundle_is_shown_as_quoterm_core_but_keeps_herdrs_identity() {
+    let plist = include_str!("../../../distribution/macos-Info.plist");
+    for kept in [
+        "<key>CFBundleIdentifier</key><string>dev.herdr.core</string>",
+        "<key>CFBundleExecutable</key><string>herdr-core</string>",
+        "<key>CFBundleName</key><string>Quoterm Core</string>",
+        "<key>CFBundleDisplayName</key><string>Quoterm Core</string>",
+    ] {
+        assert!(plist.contains(kept), "{kept}");
+    }
+    assert!(!plist.contains("Herdr"), "a usage description still names Herdr");
+}
+
 struct Scratch {
     root: PathBuf,
 }
@@ -58,7 +74,9 @@ fn script(s: &Scratch, name: &str, args: impl IntoIterator<Item = impl AsRef<OsS
         .env("PATH", format!("{}:{}", s.root.join("tools").display(), std::env::var("PATH").unwrap()))
         .env("CALLS", s.root.join("calls"))
         .env_remove("APPLE_CERTIFICATE_P12")
-        .env_remove("APPLE_CERTIFICATE_PASSWORD");
+        .env_remove("APPLE_CERTIFICATE_PASSWORD")
+        .env_remove("QUOTERM_CERTIFICATE_P12")
+        .env_remove("QUOTERM_CERTIFICATE_PASSWORD");
     cmd
 }
 
@@ -160,6 +178,58 @@ fn production_signing_covers_both_release_targets() {
         }
         assert!(calls.contains("codesign --verify --strict"), "{calls}");
         assert!(calls.contains("security delete-keychain"), "{calls}");
+    }
+}
+
+/// Quoterm's own self-signed certificate signs when there is no Developer ID:
+/// untrusted (found without -v), no Apple timestamp. A Developer ID wins.
+#[test]
+fn quoterm_certificate_signs_without_a_developer_id() {
+    for developer_id in [false, true] {
+        let s = Scratch::new();
+        std::fs::create_dir_all(s.root.join("herdr-core/Contents/MacOS")).unwrap();
+        stub(&s, "codesign", "exit 0");
+        stub(
+            &s,
+            "security",
+            "case $1 in list-keychains) if [ $# = 3 ]; then echo '\"/test/login.keychain-db\"'; fi ;; \
+             find-identity) case $* in *-v*) echo '1) ABCDEF \"Developer ID Application: Test\"' ;; \
+             *) echo '1) 616CD95B \"Quoterm Core Signing\" (CSSMERR_TP_NOT_TRUSTED)' ;; esac ;; esac",
+        );
+        let mut cmd = script(&s, "mac-sign", [s.root.join("herdr-core")]);
+        cmd.env("QUOTERM_CERTIFICATE_P12", "dGVzdA==").env("QUOTERM_CERTIFICATE_PASSWORD", "test-password");
+        if developer_id {
+            cmd.env("APPLE_CERTIFICATE_P12", "dGVzdA==").env("APPLE_CERTIFICATE_PASSWORD", "test-password");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let calls = std::fs::read_to_string(s.root.join("calls")).unwrap();
+        let signs: Vec<_> = calls.lines().filter(|line| line.starts_with("codesign --force")).collect();
+        assert_eq!(signs.len(), 2, "{calls}");
+        for sign in signs {
+            for option in ["--options runtime", "--entitlements", "--identifier dev.herdr.core"] {
+                assert!(sign.contains(option), "{sign}");
+            }
+            if developer_id {
+                assert!(sign.contains("--sign ABCDEF") && sign.contains("--timestamp "), "{sign}");
+            } else {
+                assert!(sign.contains("--sign 616CD95B") && sign.contains("--timestamp=none"), "{sign}");
+            }
+        }
+        assert!(calls.contains("security delete-keychain"), "{calls}");
+    }
+}
+
+#[test]
+fn release_builds_get_quoterms_certificate_only_from_tags() {
+    let workflow = std::fs::read_to_string(format!("{ROOT}/.github/workflows/release.yml")).unwrap();
+    for secret in ["QUOTERM_CERTIFICATE_P12", "QUOTERM_CERTIFICATE_PASSWORD"] {
+        assert!(
+            workflow.contains(&format!(
+                "{secret}: ${{{{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.{secret} || '' }}}}"
+            )),
+            "{secret}"
+        );
     }
 }
 

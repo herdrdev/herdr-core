@@ -109,3 +109,4 @@ With Herdr's release service (`HERDR_RELEASES_URL=https://releases.herdr.dev`), 
 Once hc runs from the bundle, an update will not replace it with a bare executable.
 As root or outside your home folder, they install the plain `herdr-core` executable, checked only by its SHA-256.
 From Quoterm's default list, another `HERDR_RELEASES_URL`, or `hc update --from` a bundle, an ad-hoc or any Developer ID signature with that identifier is enough, so that service or file is trusted as it is.
+Quoterm's releases are signed with Quoterm's own self-signed certificate, pinned by its SHA-1 in the core; another self-signed certificate is not accepted as it.
