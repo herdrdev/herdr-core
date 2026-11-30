@@ -501,8 +501,10 @@ fn losing_the_holder_finishes_everything() {
     let s = Session::new();
     let t = run(&s, &["sh", "-c", r"printf '\033]7501;state=working\033\\'; sleep 100"]);
     wait_until("working", || get(&s, &t)["status"]["state"] == "working");
-    let core = status(&s)["pid"].as_i64().unwrap();
-    let holder = holder_pid(&s);
+    let status = status(&s);
+    let core = status["pid"].as_i64().unwrap();
+    let holder = status["holder"]["pid"].as_i64().unwrap();
+    let instance = status["holder"]["instance"].as_str().unwrap();
     kill9(core);
     kill9(holder);
 
@@ -510,6 +512,13 @@ fn losing_the_holder_finishes_everything() {
     assert_eq!(rec["state"], "finished");
     assert_eq!(rec["reason"], "stopped_by_restart");
     assert_eq!((rec["status"].clone(), rec["turn"].as_u64()), (Value::Null, Some(1)), "ended like any exit: {rec}");
+    let log = std::fs::read_to_string(s.root.join("state/herdr-core/test/core.log")).unwrap();
+    assert!(
+        log.contains(&format!(
+            "holder pid={holder} instance={instance}: stopped_by_restart, live terminals lost=1, unexpected"
+        )),
+        "{log}"
+    );
     assert_eq!(run(&s, &["true"]), "t2");
 }
 
@@ -552,13 +561,18 @@ fn an_update_rolls_new_terminals_onto_a_new_holder_while_the_old_one_drains() {
     s.bin = s.root.join("herdr-core");
     std::fs::copy(BIN, &s.bin).unwrap();
     let old = run(&s, &["sleep", "100"]);
-    let old_holder = holder_pid(&s);
+    let holder = status(&s)["holder"].clone();
+    let old_holder = holder["pid"].as_i64().unwrap();
+    let instance = holder["instance"].as_str().unwrap();
+    let log_path = s.root.join("state/herdr-core/test/core.log");
 
     // Install a new build, then restart the planned way.
     let staged = s.root.join("herdr-core.new");
     write_new_build(&staged);
     std::fs::rename(&staged, &s.bin).unwrap();
     s.json(&["server", "restart"]);
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!log.contains("holder pid="), "{log}");
 
     let new = run(&s, &["sleep", "100"]);
     let new_holder = holder_pid(&s);
@@ -572,6 +586,11 @@ fn an_update_rolls_new_terminals_onto_a_new_holder_while_the_old_one_drains() {
 
     s.json(&["kill", &old]);
     wait_until("old holder drains and exits", || !pid_alive(old_holder));
+    let drain =
+        format!("core: holder pid={old_holder} instance={instance}: EOF, live terminals lost=0, expected drain");
+    wait_until("old holder drain is logged", || {
+        std::fs::read_to_string(&log_path).unwrap().lines().any(|line| line == drain)
+    });
     assert_eq!(get(&s, &new)["state"], "live");
     assert_eq!(status(&s)["holders"].as_array().unwrap().len(), 1);
 }
