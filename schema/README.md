@@ -218,6 +218,35 @@ subscription (including the first connection), are reported locally as `missed`
 to unfiltered and document subscribers, using the local sequence. Refetch documents on all
 watched machines after it.
 
+## Git
+
+The `git.*` methods give an app's changes panel, and agents, one way to read
+and change a work tree here or on a machine (`on`), without a shell:
+`git.status`, `git.diff`, `git.stage`, `git.unstage`, `git.discard`,
+`git.commit`, `git.checkout`, `git.branches`, `git.worktree.list`,
+`git.worktree.add` and `git.worktree.remove`. Each takes `folder`, any folder
+in the work tree; paths in params and results are from the work tree's root.
+
+Git runs like `machine.exec`: contained, at most 16 at once, with a timeout,
+its arguments fixed by core. Paths are taken literally (no globs, no
+`:(magic)`, never a flag) and must stay inside the work tree: no absolute
+path and no `..`. Branch names never start with `-` and must pass
+`git check-ref-format --branch`. Lists stop at 5,000 rows and diffs at 8 MB,
+with `limited: true`. A git that refuses (a dirty worktree, nothing staged)
+fails with kind `git_failed` and git's own words; a folder outside any work
+tree fails with `not_found`. These methods are API-only, with no CLI verb.
+
+A caller that is a terminal (`caller` names one, as hc's CLI does inside a
+terminal) is an agent. An agent may read, stage, unstage, discard and add
+worktrees, but `git.commit`, `git.checkout` and `git.worktree.remove` need the
+person's grant for that repository, else they fail with kind `needs_grant`
+and change nothing. `grant.set {folder, grants}` sets the list (empty takes
+it back) and is refused with `protected` when the caller is a terminal;
+`grant.get {folder}` reads it. Grants belong to the repository, so its
+worktrees share them, and persist in `grants.json` in core state; a missing
+or broken file grants nothing. A grant is a policy that well-behaved clients
+meet, not an access boundary: see [security](../docs/security.md).
+
 ## Status
 
 A terminal's status is whatever its program reported through OSC 7501, the
