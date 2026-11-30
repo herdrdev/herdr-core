@@ -29,6 +29,89 @@
         ],
         "type": "object"
       },
+      "BrowserConnectResult": {
+        "properties": {
+          "channel": {
+            "description": "The stream channel on this connection: NUL-terminated CDP messages both ways, by credit.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "focused": {
+            "description": "A person is looking through another client right now (it sent FOCUS 1).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "channel",
+          "focused"
+        ],
+        "type": "object"
+      },
+      "BrowserInfo": {
+        "properties": {
+          "clients": {
+            "description": "Streams open on it.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "focused": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "pid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "pid",
+          "clients",
+          "focused"
+        ],
+        "type": "object"
+      },
+      "BrowserListResult": {
+        "properties": {
+          "browsers": {
+            "items": {
+              "$ref": "#/components/schemas/BrowserInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "browsers"
+        ],
+        "type": "object"
+      },
+      "BrowserOpenResult": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "pid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "started": {
+            "description": "False: it was running already.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "pid",
+          "started"
+        ],
+        "type": "object"
+      },
       "Children": {
         "enum": [
           "any",
@@ -4254,6 +4337,329 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "description": "Start a headless Chromium (HC_BROWSER, else one found here) for an opaque `id` here or on a machine (`on`), spoken to over its debugging pipe: no port is opened. Already running: returned as it is. At most 8 per core. Not on Windows yet.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "busy"
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unsupported"
+          },
+          "message": "unsupported"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "io"
+          },
+          "message": "io"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "browser.open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal): stamped on its events as an agent.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal): stamped on its events as an agent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The browser's id, opaque to hc (a client's pane address): 1 to 256 characters.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "description": "The browser's id, opaque to hc (a client's pane address): 1 to 256 characters.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The first page: http, https or about:blank (default).",
+          "name": "url",
+          "required": false,
+          "schema": {
+            "description": "The first page: http, https or about:blank (default).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/BrowserOpenResult"
+        }
+      }
+    },
+    {
+      "description": "Open a stream channel on this framed connection to the browser `id`: NUL-terminated CDP messages both ways, by credit, as if this client were the browser's only one (its own browser session; it sees only sessions it opened). FOCUS 1 on it says a person is looking through it. At most 8 clients per browser; one that falls 4 MiB behind is closed.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "busy"
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_framed"
+          },
+          "message": "needs_framed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "browser.connect",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal): stamped on its events as an agent.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal): stamped on its events as an agent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The browser's id, opaque to hc (a client's pane address): 1 to 256 characters.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "description": "The browser's id, opaque to hc (a client's pane address): 1 to 256 characters.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/BrowserConnectResult"
+        }
+      }
+    },
+    {
+      "description": "End the browser `id`, every stream on it, and its profile.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "browser.close",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal): stamped on its events as an agent.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal): stamped on its events as an agent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The browser's id, opaque to hc (a client's pane address): 1 to 256 characters.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "description": "The browser's id, opaque to hc (a client's pane address): 1 to 256 characters.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "description": "Browsers this core (or a machine, `on`) hosts.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "browser.list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/BrowserListResult"
         }
       }
     },
