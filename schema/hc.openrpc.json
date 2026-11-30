@@ -1,6 +1,47 @@
 {
   "components": {
     "schemas": {
+      "Actor": {
+        "description": "Who wrote a document version: an agent in a terminal, or another client.",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "agent",
+                "type": "string"
+              },
+              "terminal": {
+                "description": "Its terminal, as this core names it (`t3`, `rohan/t3`).",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "terminal"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "id": {
+                "description": "The id the client gave, if any.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "client",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "AttachResult": {
         "properties": {
           "automatic_input": {
@@ -96,6 +137,26 @@
       },
       "DocGetResult": {
         "properties": {
+          "actor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Actor"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who wrote this version (absent before the first write)."
+          },
+          "at": {
+            "description": "When this version was written, in milliseconds since the Unix epoch.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "value": true,
           "version": {
             "description": "Zero when never written. Deletions retain their version.",
@@ -3930,6 +3991,19 @@
       "name": "doc.set",
       "paramStructure": "by-name",
       "params": [
+        {
+          "description": "Who is writing (`HC_TERMINAL_ID` inside a terminal, else the client's own id); stamped on the version.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Who is writing (`HC_TERMINAL_ID` inside a terminal, else the client's own id); stamped on the version.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         {
           "name": "name",
           "required": true,
