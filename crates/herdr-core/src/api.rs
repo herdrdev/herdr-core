@@ -37,7 +37,7 @@ mod run;
 mod types;
 use doc::*;
 use net::*;
-pub use net::{NetConnectResult, NetForwardResult, NetPortParams, NetUnforwardParams};
+pub use net::{NetConnectResult, NetForwardParams, NetForwardResult, NetPortParams, NetUnforwardParams};
 use put::*;
 pub use put::{begin_read, forget_puts};
 mod waiting;
@@ -160,7 +160,7 @@ methods! { Ctx<'_>;
     "net.connect" => net_connect, NetPortParams => NetConnectResult,
         "Open a stream channel on this framed connection carrying one TCP connection to `port` on the loopback here or on a machine (`on`): bytes both ways, each side sending at most the credit the other gave. Only loopback ports.",
         errors ["invalid_params", "not_found", "needs_framed", "machine_unknown", "unavailable", "needs_update"];
-    "net.forward" => net_forward, NetPortParams => NetForwardResult,
+    "net.forward" => net_forward, NetForwardParams => NetForwardResult,
         "Listen on 127.0.0.1 here and carry each connection to `port` on the loopback here or on a machine (`on`). Lasts until net.unforward or until this connection closes. At most 64 forwards, 64 connections each.",
         errors ["invalid_params", "needs_framed", "machine_unknown", "unavailable", "needs_update", "busy", "io"];
     "net.unforward" => net_unforward, NetUnforwardParams => Empty,
