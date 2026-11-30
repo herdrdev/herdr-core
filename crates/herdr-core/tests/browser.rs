@@ -126,6 +126,8 @@ fn closing_a_browser_ends_its_streams_and_forgets_its_profile() {
 fn a_browser_on_another_machine_is_reached_through_its_line() {
     let mut rohan = Session::new();
     with_fake_browser(&mut rohan);
+    // Its core starts with its own environment (HC_BROWSER), not the one of the line that reaches it.
+    rohan.json(&["server", "start"]);
     let mut s = Session::new();
     s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
     s.json(&["machine", "add", "can@rohan"]);
