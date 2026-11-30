@@ -187,8 +187,12 @@ impl Core {
     }
 
     /// A browser opened, closed, connected, navigated or was focused (`browser.rs`).
-    pub fn browser_event(&self, st: &mut State, data: Value) {
-        self.deliver_event(st, json!({"type": "browser", "data": data}), Target::Browser);
+    pub fn browser_event(&self, st: &mut State, data: Value, machine: Option<&str>) {
+        let mut params = json!({"type": "browser", "data": data});
+        if let Some(machine) = machine {
+            params["machine"] = machine.into();
+        }
+        self.deliver_event(st, params, Target::Browser);
     }
 
     fn deliver_event(&self, st: &mut State, mut params: Value, target: Target<'_>) {

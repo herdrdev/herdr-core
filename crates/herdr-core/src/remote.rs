@@ -590,6 +590,12 @@ fn mirror_event(core: &Core, m: &Machine, p: Value) {
     let p = localize_in(core, &st, &name, &[], p);
     let (kind, address, data) =
         (p["type"].as_str().unwrap_or_default(), p["terminal"].as_str().unwrap_or_default(), p["data"].clone());
+    if kind == "browser" {
+        if p.get("machine").is_none() {
+            core.browser_event(&mut st, data, Some(&name));
+        }
+        return;
+    }
     if kind == "doc" {
         // Only this machine, not docs it in turn watches on a third core.
         if p.get("machine").is_none() {

@@ -57,7 +57,7 @@ fn event(core: &Core, id: &str, what: &str, actor: Value, more: Value) {
         data.extend(more.clone());
     }
     let mut st = core.lock();
-    core.events.browser_event(&mut st, data);
+    core.browser_event(&mut st, data, None);
 }
 
 fn checked(id: &str, url: Option<&str>) -> Result<(), RpcError> {
