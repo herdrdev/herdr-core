@@ -31,11 +31,13 @@ pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSI
 
 mod doc;
 mod put;
+mod restore;
 mod run;
 mod types;
 use doc::*;
 use put::*;
 pub use put::{begin_read, forget_puts};
+pub use restore::*;
 mod waiting;
 use run::*;
 pub(crate) use run::{child_env, not_stopping, tail, terminal_env, terminal_identity};
@@ -99,6 +101,12 @@ methods! { Ctx<'_>;
         errors ["not_found", "machine_unknown", "live", "unavailable"];
     "terminal.keep" => terminal_keep, KeepParams => Public,
         "Set whether a live terminal restarts as a shell after loss, including death by signal without an exit code. Exit with a code and explicit kill close it. Recovery runs on every OS after a grace delay, except while the core stops/restarts or Windows reports session shutdown. Streams end on loss; reattach after restarted.", errors ["not_found", "invalid_params", "unavailable"];
+    "terminal.snapshots" => terminal_snapshots, Empty => SnapshotsResult,
+        "Terminals that ended because their core or holder stopped (not their program): where they were, what they ran, and whether a saved resume command (OSC 7577) can start them again.",
+        errors [];
+    "terminal.restore" => terminal_restore, RestoreParams => RestoreResult,
+        "Bring such terminals back in place, at the same address and folder: the saved resume command (`run: resumable`) or a shell. All or none. A restored terminal is not kept.",
+        errors ["not_found", "not_restorable", "unavailable"];
     "terminal.label" => terminal_label, LabelParams => Public,
         "Set or remove labels (free-form `key=value`, never interpreted).",
         errors ["not_found", "machine_unknown", "invalid_params", "unavailable"];

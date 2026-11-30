@@ -116,6 +116,10 @@ pub struct Terminal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub(crate) resume: Option<crate::resume::Resume>,
+    /// terminal.restore asked for it: recovered once like a kept terminal, then ordinary again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(skip)]
+    pub restoring: bool,
     #[serde(default)]
     pub seen_ms: Option<u64>,
     /// The template that started it.
@@ -192,6 +196,9 @@ pub fn id_shaped(local: &str) -> bool {
     let Some(rest) = local.strip_prefix('t') else { return false };
     rest.starts_with(|c: char| matches!(c, '1'..='9')) && rest.bytes().all(|b| SYMBOLS.contains(&b))
 }
+
+/// Why a terminal ended when its program did not choose to: terminal.restore may bring it back.
+pub const RESTORABLE: &[&str] = &["holder_lost", "stopped_by_restart", "server_stop", "host_shutdown"];
 
 pub fn parse_id(local: &str) -> Option<u32> {
     if !id_shaped(local) {
@@ -303,6 +310,7 @@ impl Registry {
                 told_parent: false,
                 scope: None,
                 resume: None,
+                restoring: false,
                 printed: 0,
                 full_screen: false,
                 win32_input: false,
@@ -358,9 +366,15 @@ impl Registry {
                 t.schedule_restart(now_ms);
                 t.pid = None;
                 t.holder = None;
+            } else if RESTORABLE.contains(&reason) {
+                // Ended by the core or its holder, not by the program: terminal.restore may bring it back.
+                if let Some(resume) = &mut t.resume {
+                    resume.lost(t.program_started_ms, now_ms, false);
+                }
             } else {
                 t.resume = None;
             }
+            t.restoring = false;
             t.exit_code = code;
             t.signal = signal;
             t.reason = Some(reason.into());
@@ -428,6 +442,7 @@ const PRIVATE: &[&str] = &[
     "told_parent",
     "scope",
     "resume",
+    "restoring",
     "holder",
     "printed",
     "full_screen",
