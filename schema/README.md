@@ -218,6 +218,29 @@ subscription (including the first connection), are reported locally as `missed`
 to unfiltered and document subscribers, using the local sequence. Refetch documents on all
 watched machines after it.
 
+## File watches
+
+`file.watch {path, on?}` asks core to look at a folder or file every second;
+it returns `{watch, path}`. Each time something under it was added, changed
+(size, modification time, file or folder) or removed, subscribers get:
+
+```
+{"jsonrpc":"2.0","method":"event","params":{"seq":51,"type":"file","data":{"watch":"w1","path":"/home/me/app","paths":["src/main.rs"],"limited":false,"at":1764528000000}}}
+```
+
+`paths` are from the watched folder (`""` for a watched file itself), in path
+order, at most 5,000 with `limited: true` beyond. A watch looks at no more
+than 5,000 entries and never inside a `.git` folder; links are not followed.
+A core runs at most 32 watches. Watching a path that is already watched
+returns the same id and holds it once more; `file.unwatch {watch, on?}` lets go
+once and answers `removed: true` when the watch stopped. Watches do not
+survive a restart.
+
+Unfiltered subscribers hear every watch, as with documents; `watches: [id]` in
+`events.subscribe` narrows to those. A watch on another machine (`on`) sends
+its events here with `machine` set. These methods are API-only, with no CLI
+verb.
+
 ## Status
 
 A terminal's status is whatever its program reported through OSC 7501, the
