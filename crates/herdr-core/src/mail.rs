@@ -80,6 +80,15 @@ pub struct Program {
     /// where unknown).
     #[serde(default)]
     pub agent: i32,
+    /// When that process started, on the OS's own clock (0 where unknown): a
+    /// pid used again by another process is another agent.
+    #[serde(default)]
+    pub agent_started: u64,
+}
+
+/// The same process: the same pid, started at the same time where both times are known.
+pub fn same_process((pid, started): (i32, u64), (other, other_started): (i32, u64)) -> bool {
+    pid == other && (started == 0 || other_started == 0 || started == other_started)
 }
 
 impl Program {
@@ -88,10 +97,10 @@ impl Program {
     /// pause) is not yet another agent.
     pub fn replaced(self, into: Option<Program>) -> bool {
         let Some(into) = into else { return true };
-        let other = |now: i32, then: i32| now != 0 && then != 0 && now != then;
+        let (now, then) = ((self.agent, self.agent_started), (into.agent, into.agent_started));
         (self.pid, self.started_ms) != (into.pid, into.started_ms)
             || (self.front != 0 && self.front != into.front)
-            || other(self.agent, into.agent)
+            || (self.agent != 0 && into.agent != 0 && !same_process(now, then))
     }
 }
 
@@ -127,10 +136,10 @@ pub struct Message {
     /// The program it was last typed into.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub into: Option<Program>,
-    /// The message its recipient passed it on in (`send --in`): read, its
-    /// answer still owed until it is answered (or acked).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub passed_on: Option<String>,
+    /// The messages its recipient passed it on in (`send --in`), each time: read,
+    /// its answer still owed until it is answered (or acked).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passed_on: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
@@ -173,6 +182,9 @@ pub struct Seen {
 pub struct Owner {
     pub front: i32,
     pub agent: i32,
+    /// When the agent started (`foreground::started`); 0 if unknown.
+    #[serde(default)]
+    pub started: u64,
 }
 
 impl Seen {
@@ -181,8 +193,8 @@ impl Seen {
         let owner = owner.filter(|_| tracks);
         let program = match (t.pid, t.program_started_ms) {
             (Some(pid), Some(started_ms)) => {
-                let Owner { front, agent } = owner.unwrap_or(Owner { front: 0, agent: 0 });
-                Some(Program { pid, started_ms, front, agent })
+                let Owner { front, agent, started } = owner.unwrap_or(Owner { front: 0, agent: 0, started: 0 });
+                Some(Program { pid, started_ms, front, agent, agent_started: started })
             }
             _ => None,
         };
@@ -201,7 +213,12 @@ impl Seen {
             }
             // A wrapper without job control: its group is in front, its agent is gone (its pause),
             // or not looked at yet since this core started.
-            Some(_) if tracks && owner.is_some_and(|o| o.agent != 0 && o.agent != t.agent) => {
+            Some(_)
+                if tracks
+                    && owner.is_some_and(|o| {
+                        o.agent != 0 && !same_process((o.agent, o.started), (t.agent, t.agent_started))
+                    }) =>
+            {
                 Some("its agent is not in front")
             }
             Some(_) => None,
@@ -319,7 +336,7 @@ impl Book {
             answer: None,
             why: None,
             into: None,
-            passed_on: None,
+            passed_on: Vec::new(),
         }
     }
 
@@ -329,10 +346,11 @@ impl Book {
     /// passed one on in is help for that one, not a question to it.
     pub fn open_for(&self, mailbox: &str) -> Vec<&Message> {
         let mine = |m: &&Message| m.to == mailbox && m.from != NOTICE;
-        let help: HashSet<&str> = self.messages.values().filter(mine).filter_map(|m| m.passed_on.as_deref()).collect();
+        let help: HashSet<&str> =
+            self.messages.values().filter(mine).flat_map(|m| m.passed_on.iter().map(String::as_str)).collect();
         let owed = |m: &&Message| match m.state {
             Stage::Delivered => !m.in_reply_to.as_deref().is_some_and(|r| help.contains(r)),
-            Stage::Read => m.passed_on.is_some(),
+            Stage::Read => !m.passed_on.is_empty(),
             _ => false,
         };
         self.messages.values().filter(mine).filter(owed).collect()
@@ -378,12 +396,12 @@ impl Book {
         change.messages.push(message.clone());
         // Passing your own message on inside its conversation reads it: the answer is still owed.
         if let Some(mut passed) = s.within.and_then(|id| self.message(id)).filter(|m| m.to == s.from).cloned()
-            && (passed.state.open() || passed.state == Stage::Read && passed.passed_on.is_some())
+            && (passed.state.open() || passed.state == Stage::Read && !passed.passed_on.is_empty())
         {
             passed.state = Stage::Read;
             passed.read_ms.get_or_insert(now);
             passed.why = None;
-            passed.passed_on = Some(message.id.clone());
+            passed.passed_on.push(message.id.clone());
             change.messages.push(passed);
         }
         Ok((message, change))
@@ -473,11 +491,11 @@ impl Book {
             }
             let mut m = m.clone();
             // Acked: nothing owed, a message passed on too.
-            if m.state.open() || m.passed_on.is_some() && m.state == Stage::Read {
+            if m.state.open() || !m.passed_on.is_empty() && m.state == Stage::Read {
                 m.state = Stage::Read;
                 m.read_ms.get_or_insert(now);
                 m.why = None;
-                m.passed_on = None;
+                m.passed_on.clear();
                 change.messages.push(m.clone());
             }
             out.push(m);

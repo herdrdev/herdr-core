@@ -602,3 +602,65 @@ fn a_planned_restart_puts_back_mail_waiting_behind_another_send_without_waiting_
     assert_eq!((typed(&s, &t, "m1"), message(&s, "m1")["attempts"].as_u64()), (1, Some(1)));
     assert!(!text(&s, &t).contains("again="));
 }
+
+/// Kills the core outright, as a crash would; the next `hc` starts another.
+fn crash(s: &Session) {
+    let core = s.json(&["server", "status"])["pid"].as_i64().unwrap();
+    unsafe { libc::kill(core as i32, libc::SIGKILL) };
+    wait_until("core gone", || !pid_alive(core));
+}
+
+#[test]
+fn after_a_core_crash_right_after_another_agent_reported_its_mail_goes_to_that_agent() {
+    let mut s = session();
+    let (t, agents) = unjobbed(&mut s);
+    unsafe { libc::kill(agents()[0], libc::SIGKILL) };
+    wait_until_for("the loop's next agent", std::time::Duration::from_secs(20), || agents().len() == 2);
+    // It reports at once; the core dies a moment later.
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    crash(&s);
+    s.json(&["mail", "send", &t, "after the crash"]);
+    wait_state(&s, "m1", "delivered");
+    let m = message(&s, "m1");
+    assert_eq!((m["attempts"].as_u64(), m["into"]["agent"].as_i64()), (Some(1), Some(i64::from(agents()[1]))));
+    assert_eq!(typed(&s, &t, "m1"), 1);
+}
+
+#[test]
+fn after_a_core_crash_right_after_another_agent_reported_under_a_shell_its_mail_goes_to_that_agent() {
+    let mut s = session();
+    s.env.push(("HC_FOREGROUND_MS".into(), "50".into()));
+    let t = looped(&s, "2");
+    let first = front(&s, &t).0;
+    unsafe { libc::kill(first as i32, libc::SIGKILL) };
+    wait_until_for("the loop's next agent in front", std::time::Duration::from_secs(20), || {
+        let (pid, name) = front(&s, &t);
+        pid > 0 && pid != first && name != "sleep"
+    });
+    let next = front(&s, &t).0;
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    crash(&s);
+    s.json(&["mail", "send", &t, "after the crash"]);
+    wait_state(&s, "m1", "delivered");
+    let m = message(&s, "m1");
+    assert_eq!((m["attempts"].as_u64(), m["into"]["front"].as_i64()), (Some(1), Some(next)));
+    assert_eq!(typed(&s, &t, "m1"), 1);
+}
+
+#[test]
+fn an_agent_that_died_while_no_core_ran_is_not_mistaken_for_its_loop_pause() {
+    let mut s = session();
+    let (t, agents) = unjobbed(&mut s);
+    // Who reported is on disk; the agent dies while no core runs, its loop pauses.
+    crash(&s);
+    unsafe { libc::kill(agents()[0], libc::SIGKILL) };
+    s.json(&["mail", "send", &t, "during the pause"]);
+    pause();
+    assert_eq!(agents().len(), 1, "still the pause");
+    let m = message(&s, "m1");
+    assert_eq!((m["state"].as_str(), m["attempts"].as_u64()), (Some("queued"), Some(0)), "nothing into the pause");
+    wait_state(&s, "m1", "delivered");
+    let m = message(&s, "m1");
+    assert_eq!((m["attempts"].as_u64(), m["into"]["agent"].as_i64()), (Some(1), Some(i64::from(agents()[1]))));
+    assert_eq!(typed(&s, &t, "m1"), 1);
+}

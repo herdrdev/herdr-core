@@ -18,7 +18,13 @@ fn seen(id: u32, pid: u32, ready: bool) -> Seen {
         id,
         address: crate::terminals::address(id),
         live: true,
-        program: Some(Program { pid, started_ms: u64::from(pid), front: pid as i32, agent: pid as i32 }),
+        program: Some(Program {
+            pid,
+            started_ms: u64::from(pid),
+            front: pid as i32,
+            agent: pid as i32,
+            agent_started: 0,
+        }),
         not_ready: (!ready).then_some("waiting for an agent that reports status"),
     }
 }
@@ -34,7 +40,7 @@ fn deliver(book: &mut Book, id: &str) {
     let mut m = book.message(id).unwrap().clone();
     m.state = Stage::Delivering;
     book.apply(Change { messages: vec![m], ..Default::default() });
-    let change = book.typed(id, Program { pid: 1, started_ms: 1, front: 1, agent: 1 }, 3);
+    let change = book.typed(id, Program { pid: 1, started_ms: 1, front: 1, agent: 1, agent_started: 0 }, 3);
     book.apply(change);
 }
 
@@ -296,7 +302,7 @@ fn another_agent_starting_in_the_same_program_takes_mail_back_until_it_is_read()
     let typed = plan(&mut book, &[seen(1, 10, true)]);
     book.apply(book.typed("m1", typed[0].2, 4));
     let agent = |front, ready| Seen {
-        program: Some(Program { pid: 10, started_ms: 10, front, agent: front }),
+        program: Some(Program { pid: 10, started_ms: 10, front, agent: front, agent_started: 0 }),
         ..seen(1, 10, ready)
     };
     assert!(plan(&mut book, &[agent(0, false)]).is_empty(), "its agent left, the shell is in front: wait");
@@ -322,11 +328,11 @@ fn only_the_agent_that_reported_status_and_is_in_front_is_ready() {
         // Looked at: the leader of its own group reads the terminal.
         Terminal { agent: front_pid as i32, ..t }
     };
-    let owner = |front, agent| Some(Owner { front, agent });
+    let owner = |front, agent| Some(Owner { front, agent, started: 0 });
     let agent = Seen::of(&terminal("claude", 11, true, 2), owner(11, 11));
     assert_eq!(
         (agent.not_ready, agent.program),
-        (None, Some(Program { pid: 10, started_ms: 5, front: 11, agent: 11 }))
+        (None, Some(Program { pid: 10, started_ms: 5, front: 11, agent: 11, agent_started: 0 }))
     );
     // Its agent just ended: the last status may still say idle, but the shell would get the text.
     assert_eq!(
@@ -346,6 +352,11 @@ fn only_the_agent_that_reported_status_and_is_in_front_is_ready() {
     assert_eq!(Seen::of(&wrapped(13), owner(10, 12)).not_ready, Some("its agent is not in front"));
     // Not looked at yet (a core just started): nothing goes in until it is.
     assert_eq!(Seen::of(&wrapped(0), owner(10, 12)).not_ready, Some("its agent is not in front"));
+    // Its pid used again by another process (started later): not the agent that reported.
+    let reported = Some(Owner { front: 10, agent: 12, started: 500 });
+    let again = |started| Terminal { agent_started: started, ..wrapped(12) };
+    assert_eq!(Seen::of(&again(500), reported).not_ready, None);
+    assert_eq!(Seen::of(&again(900), reported).not_ready, Some("its agent is not in front"));
     // A shell where no agent ever ran.
     assert_eq!(
         Seen::of(&terminal("zsh", 10, false, 0), None).not_ready,
@@ -371,9 +382,9 @@ fn another_agent_reporting_in_the_same_shell_takes_mail_back_though_the_shell_ne
 
 #[test]
 fn no_agent_in_front_yet_is_not_another_agent() {
-    let typed = Program { pid: 10, started_ms: 5, front: 11, agent: 11 };
+    let typed = Program { pid: 10, started_ms: 5, front: 11, agent: 11, agent_started: 0 };
     let into = Some(typed);
-    let now = |front| Program { pid: 10, started_ms: 5, front, agent: front };
+    let now = |front| Program { pid: 10, started_ms: 5, front, agent: front, agent_started: 0 };
     assert!(!now(11).replaced(into));
     assert!(!now(0).replaced(into), "its shell or a pause in front: wait for the next agent");
     assert!(now(12).replaced(into));
@@ -383,6 +394,29 @@ fn no_agent_in_front_yet_is_not_another_agent() {
     assert!(Program { agent: 12, ..now(11) }.replaced(into), "another agent in the same group");
     assert!(!Program { agent: 0, ..now(11) }.replaced(into), "unknown is not another");
     assert!(!now(11).replaced(Some(Program { agent: 0, ..typed })), "mail typed before agents were known");
+    // The same pid, started at another time: another process that got the pid again.
+    let started = |at| Program { agent_started: at, ..now(11) };
+    assert!(!started(500).replaced(Some(started(500))));
+    assert!(started(900).replaced(Some(started(500))), "a pid used again");
+    assert!(!started(900).replaced(Some(started(0))), "a start not known then is no proof");
+}
+
+#[test]
+fn a_message_passed_on_twice_takes_help_from_both() {
+    let mut book = Book::default();
+    let q = send(&mut book, OWNER, "t1", "review x.rs and y.rs", None);
+    deliver(&mut book, &q.id);
+    let to_t2 = send(&mut book, "t1", "t2", "x.rs please", Some(&q.id));
+    let to_t3 = send(&mut book, "t1", "t3", "y.rs please", Some(&q.id));
+    assert_eq!(book.message(&q.id).unwrap().passed_on, [to_t2.id.clone(), to_t3.id.clone()]);
+    for (helper, asked) in [("t2", &to_t2), ("t3", &to_t3)] {
+        let (help, _) = reply(&mut book, helper, Some(&asked.id), "fine");
+        deliver(&mut book, &help.id);
+    }
+    let owed: Vec<&str> = book.open_for("t1").iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(owed, [q.id.as_str()], "both answers are help for q");
+    let (answer, _) = reply(&mut book, "t1", None, "both reviewed");
+    assert_eq!(answer.in_reply_to.as_deref(), Some(q.id.as_str()));
 }
 
 #[test]

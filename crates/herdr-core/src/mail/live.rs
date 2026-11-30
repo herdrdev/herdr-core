@@ -111,10 +111,15 @@ async fn ask_owner(core: Arc<Core>, id: u32) {
     let mut st = core.lock();
     let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else { return };
     let shell = |f: &crate::foreground::Foreground| Some(f.pid as u32) == t.pid && crate::foreground::shell_root(f);
-    let owner = front.filter(|f| t.status.is_some() && !shell(f)).map(|f| Owner { front: f.pid, agent: reader });
+    let owner = front.filter(|f| t.status.is_some() && !shell(f)).map(|f| Owner {
+        front: f.pid,
+        agent: reader.0,
+        started: reader.1,
+    });
+    // Saved at once: a core that dies right after must not wake up to the agent before.
     if std::mem::replace(&mut t.reporter, owner) != owner {
+        core.save(&st);
         drop(st);
-        core.save_soon();
         core.changed.notify_waiters();
     }
 }
@@ -138,7 +143,7 @@ fn round(core: &Arc<Core>) {
     if core.mail.stopping.load(Ordering::SeqCst) {
         return;
     }
-    let (seen, guessed) = {
+    let seen = {
         let mut st = core.lock();
         let mut guessed = false;
         let seen: Vec<Seen> = st
@@ -154,17 +159,17 @@ fn round(core: &Arc<Core>) {
                     && !super::shell_in_front(t)
                     && let Some(f) = &t.foreground
                 {
-                    t.reporter = Some(Owner { front: f.pid, agent: t.agent });
+                    t.reporter = Some(Owner { front: f.pid, agent: t.agent, started: t.agent_started });
                     guessed = true;
                 }
                 Seen::of(t, t.reporter)
             })
             .collect();
-        (seen, guessed)
+        if guessed {
+            core.save(&st);
+        }
+        seen
     };
-    if guessed {
-        core.save_soon();
-    }
     let typing = lock(&core.mail.typing).clone();
     let planned = core.mail.change(core, |book| {
         let plan = book.plan(&seen, &typing, now_ms());
@@ -230,11 +235,13 @@ async fn in_front(core: &Core, id: u32, program: Program) -> bool {
         return true;
     }
     let front = core.foreground(id).await;
-    front == program.front && (program.agent == 0 || crate::foreground::agent(front) == program.agent)
+    front == program.front
+        && (program.agent == 0
+            || super::same_process(crate::foreground::agent(front), (program.agent, program.agent_started)))
 }
 
 fn same_agent(t: &Terminal, planned: Program) -> Result<(), RpcError> {
-    let owner = Owner { front: planned.front, agent: planned.agent };
+    let owner = Owner { front: planned.front, agent: planned.agent, started: planned.agent_started };
     let now = Seen::of(t, Some(owner).filter(|o| o.front != 0));
     match (now.not_ready, now.program) {
         (None, Some(p)) if p == planned => Ok(()),

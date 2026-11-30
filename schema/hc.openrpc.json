@@ -795,11 +795,11 @@
             "description": "The program it was last typed into."
           },
           "passed_on": {
-            "description": "The message its recipient passed it on in (`send --in`): read, its\nanswer still owed until it is answered (or acked).",
-            "type": [
-              "string",
-              "null"
-            ]
+            "description": "The messages its recipient passed it on in (`send --in`), each time: read,\nits answer still owed until it is answered (or acked).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "read_ms": {
             "format": "uint64",
@@ -851,6 +851,13 @@
             "default": 0,
             "description": "The process in that group that reads the terminal: the group's leader,\nor the agent a wrapper without job control runs in its own group (0\nwhere unknown).",
             "format": "int32",
+            "type": "integer"
+          },
+          "agent_started": {
+            "default": 0,
+            "description": "When that process started, on the OS's own clock (0 where unknown): a\npid used again by another process is another agent.",
+            "format": "uint64",
+            "minimum": 0,
             "type": "integer"
           },
           "front": {

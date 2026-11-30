@@ -84,8 +84,14 @@ Enter too: only a crash can leave one half typed, to be typed `again`.
   opens) counts as the agent while it runs: mail waits for it to close, and
   mail typed before it is typed `again` if the agent reported status while it
   was open.
-- Who reported status last is kept across core restarts and crashes. Only
-  an agent that last reported to a core older than this one is unknown: the
+- Who reported status last (the process, with when it started, so a pid
+  used again is not taken for it) is saved as soon as it changes and kept
+  across core restarts and crashes. If that agent is gone when a core starts,
+  mail waits for the next report rather than guess: whoever reads the
+  terminal then may be a wrapper's `sleep`. A crash in the instant between a
+  new agent's first report and that save leaves mail waiting for the agent's
+  next report.
+- An agent that last reported to a core older than this one is unknown: the
   first core of this version takes whoever reads the terminal when it first
   looks. If its agent had just died with a stale status and a wrapper's
   `sleep` reads the terminal then, mail can be typed into that `sleep`

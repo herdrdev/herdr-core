@@ -142,6 +142,9 @@ pub struct Terminal {
     /// none. Mail's own: neither saved nor shown.
     #[serde(skip)]
     pub agent: i32,
+    /// When that process started (`foreground::started`); 0 if unknown.
+    #[serde(skip)]
+    pub agent_started: u64,
     /// Who reported status last, seen right after it: the agent mail goes to,
     /// known again after a core restart or crash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,6 +324,7 @@ impl Registry {
                 paste_gap_ms: new.template.as_ref().and_then(|t| t.paste_gap_ms),
                 foreground: None,
                 agent: 0,
+                agent_started: 0,
                 reporter: None,
                 afar: Default::default(),
                 template: new.template.map(|t| t.name),
@@ -377,7 +381,7 @@ impl Registry {
             t.reason = Some(reason.into());
             t.finished_ms = (!pending).then_some(now_ms);
             t.foreground = None;
-            t.agent = 0;
+            (t.agent, t.agent_started) = (0, 0);
             t.reporter = None;
         }
     }

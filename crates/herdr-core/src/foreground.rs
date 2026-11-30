@@ -108,11 +108,35 @@ pub fn about(pid: i32) -> Option<Foreground> {
 /// do claude; done`) the agent shares its wrapper's group, and this tells one
 /// agent from the next. An agent's own helpers (MCP servers, tool shells) read
 /// pipes, so they never count; a program it runs on the terminal (an editor) does.
-pub fn agent(pgid: i32) -> i32 {
+/// Returns it with when it started (`started`), so a pid used again later is
+/// not taken for it.
+pub fn agent(pgid: i32) -> (i32, u64) {
     if pgid <= 0 {
-        return pgid;
+        return (pgid, 0);
     }
-    readers(pgid).into_iter().filter(|(pid, _)| *pid != pgid).min_by_key(|(_, start)| *start).map_or(pgid, |r| r.0)
+    let oldest = readers(pgid).into_iter().filter(|(pid, _)| *pid != pgid).min_by_key(|&(_, at)| (at == 0, at));
+    oldest.unwrap_or_else(|| (pgid, started(pgid)))
+}
+
+/// When process `pid` started, on a clock of the OS's own: only compared with
+/// itself. 0 when unknown (or gone).
+#[cfg(target_os = "linux")]
+pub fn started(pid: i32) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    // starttime is field 22: the 20th after the command's closing parenthesis.
+    stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(19)?.parse().ok()).unwrap_or(0)
+}
+
+#[cfg(target_os = "macos")]
+pub fn started(pid: i32) -> u64 {
+    let mut usage: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
+    let read = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, (&raw mut usage).cast()) };
+    if read == 0 { usage.ri_proc_start_abstime } else { 0 }
+}
+
+#[cfg(windows)]
+pub fn started(_pid: i32) -> u64 {
+    0 // mail compares it only where the OS has process groups to look into
 }
 
 /// (pid, start) of each process in group `pgid` whose stdin is its terminal.
@@ -137,7 +161,7 @@ fn readers(pgid: i32) -> Vec<(i32, u64)> {
         let tty = fields.get(3).copied().unwrap_or(0);
         let stdin = std::fs::metadata(format!("/proc/{pid}/fd/0")).map(|m| tty_nr(m.rdev()));
         if tty != 0 && stdin.is_ok_and(|dev| dev == tty) {
-            out.push((pid, fields.get(18).copied().unwrap_or(u64::MAX)));
+            out.push((pid, fields.get(18).copied().unwrap_or(0)));
         }
         for task in std::fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
             let children = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
@@ -185,9 +209,7 @@ fn readers(pgid: i32) -> Vec<(i32, u64)> {
                 && info.e_tdev != u32::MAX
                 && u32::from(stat.vst_mode) & u32::from(libc::S_IFMT) == u32::from(libc::S_IFCHR)
                 && stat.vst_rdev == info.e_tdev;
-            let mut usage: libc::rusage_info_v0 = unsafe { zeroed() };
-            let started = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, (&raw mut usage).cast()) } == 0;
-            on_tty.then_some((pid, if started { usage.ri_proc_start_abstime } else { u64::MAX }))
+            on_tty.then(|| (pid, started(pid)))
         })
         .collect()
 }
@@ -277,7 +299,7 @@ impl Core {
                 self.reconcile_resume(id);
                 let pgid = self.foreground(id).await;
                 let now = (pgid > 0).then(|| about(pgid)).flatten();
-                let agent = if now.is_some() { agent(pgid) } else { 0 };
+                let (agent, agent_started) = if now.is_some() { agent(pgid) } else { (0, 0) };
                 let mut st = self.lock();
                 let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else {
                     continue;
@@ -293,7 +315,7 @@ impl Core {
                     t.last_cwd = Some(f.cwd.clone());
                 }
                 t.foreground = now.clone();
-                t.agent = agent;
+                (t.agent, t.agent_started) = (agent, agent_started);
                 if change.is_some() || foreground_changed {
                     self.save_soon();
                 }
