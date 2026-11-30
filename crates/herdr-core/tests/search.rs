@@ -46,7 +46,10 @@ fn search_matches_letters_in_order_and_skips_what_git_ignores() {
     let mut c = s.connect();
     let search = |c: &mut Conn, query: &str| c.call(1, "file.search", json!({"query": query, "folder": folder}));
 
-    assert_eq!(found(&search(&mut c, "APP")), [row("src/app", "app", "dir"), row("src/app/main.rs", "main.rs", "file")]);
+    assert_eq!(
+        found(&search(&mut c, "APP")),
+        [row("src/app", "app", "dir"), row("src/app/main.rs", "main.rs", "file")]
+    );
     assert_eq!(found(&search(&mut c, "srcmain")), [row("src/app/main.rs", "main.rs", "file")]);
     assert_eq!(found(&search(&mut c, "link")), [row("link", "link", "link")]);
     assert_eq!(found(&search(&mut c, "out.bin")), [], "ignored by git");
