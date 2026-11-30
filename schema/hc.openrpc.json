@@ -4341,7 +4341,7 @@
       }
     },
     {
-      "description": "Start a headless Chromium (HC_BROWSER, else one found here) for an opaque `id` here or on a machine (`on`), spoken to over its debugging pipe: no port is opened. Already running: returned as it is. At most 8 per core. Not on Windows yet.",
+      "description": "Start a headless Chromium (HC_BROWSER, else one found here) for an opaque `id` here or on a machine (`on`), spoken to over its debugging pipe: no port is opened. It belongs to the caller (its terminal, else any client of the core): others are refused until it shares it. Already running: returned as it is. At most 8 per core. Not on Windows yet.",
       "errors": [
         {
           "code": -32602,
@@ -4370,6 +4370,13 @@
             "kind": "io"
           },
           "message": "io"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_shared"
+          },
+          "message": "not_shared"
         },
         {
           "code": -32000,
@@ -4450,7 +4457,7 @@
       }
     },
     {
-      "description": "Open a stream channel on this framed connection to the browser `id`: NUL-terminated CDP messages both ways, by credit, as if this client were the browser's only one (its own browser session; it sees only sessions it opened). FOCUS 1 on it says a person is looking through it. At most 8 clients per browser; one that falls 4 MiB behind is closed.",
+      "description": "Open a stream channel on this framed connection to the browser `id`: NUL-terminated CDP messages both ways, by credit, as if this client were the browser's only one: its own browser session, only calls scoped to pages (no Browser.*, Storage.*, SystemInfo or new browser contexts), and targets another client created never shown to it. FOCUS 1 on it says a person is looking through it. Only the opener, unless shared. At most 8 clients per browser; one that falls 4 MiB behind is closed.",
       "errors": [
         {
           "code": -32000,
@@ -4465,6 +4472,13 @@
             "kind": "busy"
           },
           "message": "busy"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_shared"
+          },
+          "message": "not_shared"
         },
         {
           "code": -32000,
@@ -4536,6 +4550,89 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/BrowserConnectResult"
+        }
+      }
+    },
+    {
+      "description": "Let every client of the core open and connect to the browser `id`. Only its opener may.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_shared"
+          },
+          "message": "not_shared"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "browser.share",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal): stamped on its events as an agent.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "description": "Who is calling (`HC_TERMINAL_ID` inside a terminal): stamped on its events as an agent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The browser's id, opaque to hc (a client's pane address): 1 to 256 characters.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "description": "The browser's id, opaque to hc (a client's pane address): 1 to 256 characters.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
         }
       }
     },
