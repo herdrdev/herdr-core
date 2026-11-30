@@ -485,9 +485,9 @@ mod tests {
 cd "{root}"
 kc="$PWD/test.keychain-db"; pw=test-password
 searched=(); while IFS= read -r e; do searched+=("$e"); done < <(security list-keychains -d user | sed 's/^[[:space:]]*"//; s/"[[:space:]]*$//')
-trap 'security list-keychains -d user -s "${{searched[@]}}" >/dev/null 2>&1 || true; security delete-keychain "$kc" >/dev/null 2>&1 || true' EXIT
+trap 'security list-keychains -d user -s ${{searched[@]+"${{searched[@]}}"}} >/dev/null 2>&1 || true; security delete-keychain "$kc" >/dev/null 2>&1 || true' EXIT
 security create-keychain -p "$pw" "$kc" >/dev/null; security unlock-keychain -p "$pw" "$kc"
-security list-keychains -d user -s "$kc" "${{searched[@]}}"
+security list-keychains -d user -s "$kc" ${{searched[@]+"${{searched[@]}}"}}
 printf '[req]
 distinguished_name=dn
 prompt=no

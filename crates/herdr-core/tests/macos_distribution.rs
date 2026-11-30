@@ -70,7 +70,8 @@ fn stub(s: &Scratch, name: &str, body: &str) {
 }
 
 fn script(s: &Scratch, name: &str, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
-    let mut cmd = Command::new("bash");
+    // As the scripts run: their shebang, /bin/bash (3.2 on macOS).
+    let mut cmd = Command::new("/bin/bash");
     cmd.arg(format!("{ROOT}/scripts/{name}"))
         .args(args)
         .env("PATH", format!("{}:{}", s.root.join("tools").display(), std::env::var("PATH").unwrap()))
@@ -187,16 +188,20 @@ fn production_signing_covers_both_release_targets() {
 /// untrusted (found without -v), no Apple timestamp. A Developer ID wins.
 #[test]
 fn quoterm_certificate_signs_without_a_developer_id() {
-    for developer_id in [false, true] {
+    // A user with no keychain searched yet (a fresh account, an isolated HOME) too.
+    for (developer_id, searched) in [(false, true), (true, true), (false, false)] {
         let s = Scratch::new();
         std::fs::create_dir_all(s.root.join("herdr-core/Contents/MacOS")).unwrap();
         stub(&s, "codesign", "exit 0");
+        let listed = if searched { "echo '\"/test/login.keychain-db\"'" } else { ":" };
         stub(
             &s,
             "security",
-            "case $1 in list-keychains) if [ $# = 3 ]; then echo '\"/test/login.keychain-db\"'; fi ;; \
+            &format!(
+                "case $1 in list-keychains) if [ $# = 3 ]; then {listed}; fi ;; \
              find-identity) case $* in *-v*) echo '1) ABCDEF \"Developer ID Application: Test\"' ;; \
-             *) echo '1) 616CD95B \"Quoterm Core Signing\" (CSSMERR_TP_NOT_TRUSTED)' ;; esac ;; esac",
+             *) echo '1) 616CD95B \"Quoterm Core Signing\" (CSSMERR_TP_NOT_TRUSTED)' ;; esac ;; esac"
+            ),
         );
         let mut cmd = script(&s, "mac-sign", [s.root.join("herdr-core")]);
         cmd.env("QUOTERM_CERTIFICATE_P12", "dGVzdA==").env("QUOTERM_CERTIFICATE_PASSWORD", "test-password");
