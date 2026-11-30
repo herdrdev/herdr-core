@@ -859,6 +859,9 @@ pub const API_ONLY: &[&str] = &[
     "terminal.put_chunk",
     "terminal.put_finish",
     "terminal.put_abort",
+    "net.connect",
+    "net.forward",
+    "net.unforward",
 ];
 
 #[cfg(test)]

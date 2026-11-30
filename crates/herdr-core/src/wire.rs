@@ -28,7 +28,7 @@ pub const WINDOW: usize = 256 * 1024;
 pub const MAX_PENDING: usize = 4 << 20;
 /// Replies kept for a client that stopped reading; past it, it is dropped.
 pub const MAX_CONTROL: usize = 64 << 20;
-const CHUNK: usize = 16 * 1024;
+pub const CHUNK: usize = 16 * 1024;
 
 pub fn encode(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER + payload.len());
@@ -118,6 +118,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
 pub struct Conn {
     outbox: std::sync::Mutex<Outbox>,
     pub wake: tokio::sync::Notify,
+    /// The writer sent what it could: a byte stream waiting for room may read on.
+    pub sent: tokio::sync::Notify,
     /// It fell too far behind (`MAX_CONTROL`): the connection must end.
     pub overflowed: tokio::sync::Notify,
     next_channel: std::sync::atomic::AtomicU32,

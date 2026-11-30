@@ -30,9 +30,11 @@ struct Stream {
 /// A pending reply, its stream sink and whether resize support is required.
 type Waiting = (oneshot::Sender<Value>, Option<(Sink, bool)>);
 
+mod pipes;
 mod put;
 mod run;
 mod viewers;
+pub use pipes::{Piped, carries, pipe};
 use run::forward_once;
 #[cfg(test)]
 use viewers::automatic_input;
@@ -446,9 +448,10 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                     conn.with(|out| out.ordered_resize(*here, &payload));
                 }
             }
+            (there, wire::CREDIT) if payload.len() == 4 => pipes::credit(core, &line, there, &payload),
             (there, wire::CLOSE) => {
                 if let Some(Stream { sink: (conn, here), .. }) = lock(&line.streams).remove(&there) {
-                    core.lock().relayed.remove(&(conn_key(&conn), here));
+                    pipes::ended(core, &conn, here);
                     conn.with(|out| out.finish(here, &payload));
                 }
             }
@@ -471,6 +474,9 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     // running there, and the viewers get them back with the line.
     let streams = std::mem::take(&mut *lock(&line.streams));
     for Stream { sink: (conn, here), remote_cols } in streams.into_values() {
+        if pipes::lost(core, &conn, here, &m.name) {
+            continue;
+        }
         let cols = remote_cols
             .map(u64::from)
             .or_else(|| {
@@ -874,7 +880,14 @@ pub fn route(core: &Core, method: &str, params: &Value) -> Result<Option<(To, Va
     let mut params = params.clone();
     let to = if matches!(
         method,
-        "terminal.run" | "machine.exec" | "file.read" | "file.write" | "file.edit" | "doc.get" | "doc.set"
+        "terminal.run"
+            | "machine.exec"
+            | "file.read"
+            | "file.write"
+            | "file.edit"
+            | "doc.get"
+            | "doc.set"
+            | "net.connect"
     ) {
         let Some(on) = params["on"].as_str().map(String::from) else { return Ok(None) };
         params.as_object_mut().map(|p| p.remove("on"));

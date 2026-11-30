@@ -24,16 +24,20 @@ pub const FEATURES: &[&str] = &[
     "automatic_input",
     "restart_environment",
     "put_chunks",
+    "net",
 ];
 pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
 pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM"];
 
 mod doc;
+mod net;
 mod put;
 mod run;
 mod types;
 use doc::*;
+use net::*;
+pub use net::{NetConnectResult, NetForwardResult, NetPortParams, NetUnforwardParams};
 use put::*;
 pub use put::{begin_read, forget_puts};
 mod waiting;
@@ -153,6 +157,15 @@ methods! { Ctx<'_>;
     "doc.set" => doc_set, DocSetParams => DocSetResult,
         "Write an opaque JSON document (at most 1 MiB) if its version still matches. Null deletes the value but retains its version. Persists atomically and emits a doc event.",
         errors ["invalid_params", "conflict", "internal", "machine_unknown", "unavailable", "needs_update"];
+    "net.connect" => net_connect, NetPortParams => NetConnectResult,
+        "Open a stream channel on this framed connection carrying one TCP connection to `port` on the loopback here or on a machine (`on`): bytes both ways, each side sending at most the credit the other gave. Only loopback ports.",
+        errors ["invalid_params", "not_found", "needs_framed", "machine_unknown", "unavailable", "needs_update"];
+    "net.forward" => net_forward, NetPortParams => NetForwardResult,
+        "Listen on 127.0.0.1 here and carry each connection to `port` on the loopback here or on a machine (`on`). Lasts until net.unforward or until this connection closes. At most 64 forwards, 64 connections each.",
+        errors ["invalid_params", "needs_framed", "machine_unknown", "unavailable", "needs_update", "busy", "io"];
+    "net.unforward" => net_unforward, NetUnforwardParams => Empty,
+        "Stop a forward and the connections it carries.",
+        errors ["not_found"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
         "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
         errors ["not_found", "machine_unknown"];
