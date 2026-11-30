@@ -179,12 +179,13 @@ pub struct DocSetParams {
     /// Current version from doc.get; zero for a name never written.
     pub version: u64,
     pub on: Option<String>,
-    /// Who is writing (`HC_TERMINAL_ID` inside a terminal, else the client's own id); stamped on the version.
+    /// Who says it is writing (`HC_TERMINAL_ID` inside a terminal, else the client's own id); stamped on the version as its claimed actor. Not checked: never proof of who wrote it.
     #[serde(default)]
     pub caller: Option<String>,
 }
 
-/// Who wrote a document version: an agent in a terminal, or another client.
+/// The claimed actor of a document version: who its caller said it was (an agent in a terminal,
+/// or another client). Not verified; core makes no permission decision from it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Actor {
@@ -216,7 +217,7 @@ pub struct DocGetResult {
     pub value: serde_json::Value,
     /// Zero when never written. Deletions retain their version.
     pub version: u64,
-    /// Who wrote this version (absent before the first write).
+    /// The claimed actor: who the writer of this version said it was, not proof (absent before the first write).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<Actor>,
     /// When this version was written, in milliseconds since the Unix epoch.
