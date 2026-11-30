@@ -204,10 +204,7 @@ pub(super) async fn git_worktree_add(core: Ctx<'_>, p: GitWorktreeAddParams) -> 
     worktrees(core, &repo).await
 }
 
-pub(super) async fn git_worktree_remove(
-    core: Ctx<'_>,
-    p: GitWorktreeRemoveParams,
-) -> Result<GitWorktrees, RpcError> {
+pub(super) async fn git_worktree_remove(core: Ctx<'_>, p: GitWorktreeRemoveParams) -> Result<GitWorktrees, RpcError> {
     let repo = repo(core, &p.at).await?;
     granted(core, &repo, Grant::WorktreeRemove, p.at.caller.as_deref()).await?;
     let path = from_root(&repo, &p.path);

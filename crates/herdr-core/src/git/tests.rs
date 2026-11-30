@@ -56,15 +56,17 @@ fn branches_and_worktrees_read_their_porcelain() {
     assert_eq!(names, [("main", false, Some("origin/main")), ("origin/main", true, None)]);
     assert_eq!(current.as_deref(), Some("main"));
 
-    let out = b"worktree /r\0HEAD aaa\0branch refs/heads/main\0\0worktree /w\0HEAD bbb\0detached\0locked why\0prunable\0\0";
+    let out =
+        b"worktree /r\0HEAD aaa\0branch refs/heads/main\0\0worktree /w\0HEAD bbb\0detached\0locked why\0prunable\0\0";
     let (rows, _) = worktrees(out);
-    assert_eq!(rows[0], Worktree {
-        path: "/r".into(),
-        head: Some("aaa".into()),
-        branch: Some("main".into()),
-        ..Worktree::default()
-    });
-    assert_eq!((rows[1].detached, rows[1].locked, rows[1].prunable, rows[1].branch.as_deref()), (true, true, true, None));
+    assert_eq!(
+        rows[0],
+        Worktree { path: "/r".into(), head: Some("aaa".into()), branch: Some("main".into()), ..Worktree::default() }
+    );
+    assert_eq!(
+        (rows[1].detached, rows[1].locked, rows[1].prunable, rows[1].branch.as_deref()),
+        (true, true, true, None)
+    );
 }
 
 #[test]

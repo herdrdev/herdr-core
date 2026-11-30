@@ -43,7 +43,8 @@ fn files(status: &Value) -> Vec<(String, String, String)> {
         .unwrap()
         .iter()
         .map(|f| {
-            (f["path"].as_str().unwrap().into(), f["staged"].as_str().unwrap().into(), f["unstaged"].as_str().unwrap().into())
+            let change = |k: &str| f[k].as_str().unwrap_or("").to_string();
+            (f["path"].as_str().unwrap().into(), change("staged"), change("unstaged"))
         })
         .collect();
     rows.sort();
@@ -64,11 +65,11 @@ fn a_person_reads_stages_commits_and_switches_branches() {
     assert_eq!((st["branch"].as_str(), st["root"].as_str()), (Some("main"), Some(dir.as_str())));
     assert_eq!(
         files(&st),
-        [("*".into(), "".into(), "untracked".into()), ("-rf".into(), "".into(), "untracked".into()), (
-            "a.txt".into(),
-            "".into(),
-            "modified".into()
-        )]
+        [
+            ("*".into(), "".into(), "untracked".into()),
+            ("-rf".into(), "".into(), "untracked".into()),
+            ("a.txt".into(), "".into(), "modified".into())
+        ]
     );
 
     let diff = ok(c.call(2, "git.diff", json!({"folder": dir, "paths": ["a.txt"]})));
@@ -78,7 +79,10 @@ fn a_person_reads_stages_commits_and_switches_branches() {
     // Names are literal: `-rf` is no flag and `*` stages only the file called `*`.
     let st = ok(c.call(3, "git.stage", json!({"folder": dir, "paths": ["a.txt", "-rf", "*"]})));
     let staged: Vec<_> = files(&st).into_iter().map(|(p, staged, _)| (p, staged)).collect();
-    assert_eq!(staged, [("*".into(), "added".into()), ("-rf".into(), "added".into()), ("a.txt".into(), "modified".into())]);
+    assert_eq!(
+        staged,
+        [("*".into(), "added".into()), ("-rf".into(), "added".into()), ("a.txt".into(), "modified".into())]
+    );
     let staged_diff = ok(c.call(4, "git.diff", json!({"folder": dir, "staged": true, "paths": ["a.txt"]})));
     assert!(staged_diff["text"].as_str().unwrap().contains("+two"));
 
@@ -113,7 +117,8 @@ fn worktrees_are_listed_added_and_removed() {
     let dir = repo(&s, "main");
     let tree = s.root.join("feature").display().to_string();
     let mut c = s.connect();
-    let list = ok(c.call(1, "git.worktree.add", json!({"folder": dir, "path": tree, "branch": "feature", "create": true})));
+    let list =
+        ok(c.call(1, "git.worktree.add", json!({"folder": dir, "path": tree, "branch": "feature", "create": true})));
     let rows: Vec<_> =
         list["items"].as_array().unwrap().iter().map(|w| (w["path"].as_str().unwrap(), w["branch"].as_str())).collect();
     assert_eq!(rows, [(dir.as_str(), Some("main")), (tree.as_str(), Some("feature"))]);
@@ -181,7 +186,8 @@ fn paths_stay_inside_the_work_tree_and_names_are_never_flags() {
     let outside = s.root.join("outside.txt");
     std::fs::write(&outside, "secret\n").unwrap();
     let mut c = s.connect();
-    for (id, path) in [(1, outside.display().to_string()), (2, "../outside.txt".into()), (3, "sub/../../outside.txt".into())]
+    for (id, path) in
+        [(1, outside.display().to_string()), (2, "../outside.txt".into()), (3, "sub/../../outside.txt".into())]
     {
         assert_eq!(kind(&c.call(id, "git.stage", json!({"folder": dir, "paths": [path]}))), "invalid_params", "{path}");
     }
