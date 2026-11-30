@@ -239,3 +239,23 @@ fn a_terminal_writing_a_document_on_a_machine_is_named_as_it_is_seen_from_each_s
     let terminal = there["actor"]["terminal"].as_str().unwrap().to_string();
     assert!(terminal.ends_with("/t1") && terminal != "t1", "rohan's own t1 did not write it: {there}");
 }
+
+#[test]
+fn a_claimed_actor_decides_nothing() {
+    let s = Session::new();
+    s.json(&["server", "status"]);
+    let mut c = s.connect();
+    c.call(1, "doc.set", json!({"name": "app", "value": 1, "version": 0}));
+    // Claiming to be an agent, with an actor of its own choosing, wins no write the version refuses.
+    let forged = json!({"kind": "agent", "terminal": "t1"});
+    let stale = c.call(2, "doc.set", json!({"name": "app", "value": 2, "version": 0, "caller": "t1", "actor": forged}));
+    assert_eq!(stale["error"]["data"]["kind"], "conflict", "{stale}");
+    let kept = c.call(3, "doc.get", json!({"name": "app"}))["result"].clone();
+    assert_eq!((&kept["value"], &kept["actor"]), (&json!(1), &json!({"kind": "client"})));
+    // The stamp is made from `caller` alone; an `actor` param is not taken as given.
+    c.call(4, "doc.set", json!({"name": "app", "value": 3, "version": 1, "caller": "app-1", "actor": forged}));
+    assert_eq!(
+        c.call(5, "doc.get", json!({"name": "app"}))["result"]["actor"],
+        json!({"kind": "client", "id": "app-1"})
+    );
+}
