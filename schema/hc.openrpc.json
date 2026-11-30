@@ -710,21 +710,31 @@
             "type": "integer"
           },
           "port": {
-            "description": "The port listening on this machine's loopback.",
             "format": "uint16",
             "maximum": 65535,
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "socket": {
+            "description": "The private socket the forward listens on (with `socket`).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "url": {
-            "description": "`http://127.0.0.1:<port>`: the forward, listening here.",
-            "type": "string"
+            "description": "`http://127.0.0.1:<port>`: the forward on this machine's loopback (none with `socket`).",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "id",
-          "url",
-          "port"
+          "id"
         ],
         "type": "object"
       },
@@ -4077,11 +4087,11 @@
           }
         },
         {
-          "description": "The port on that machine's loopback (127.0.0.1, then ::1).",
+          "description": "The port on that machine's loopback (127.0.0.1, then ::1); it must be in that machine's forward_ports.",
           "name": "port",
           "required": true,
           "schema": {
-            "description": "The port on that machine's loopback (127.0.0.1, then ::1).",
+            "description": "The port on that machine's loopback (127.0.0.1, then ::1); it must be in that machine's forward_ports.",
             "format": "uint16",
             "maximum": 65535,
             "minimum": 0,
@@ -4153,6 +4163,18 @@
       "paramStructure": "by-name",
       "params": [
         {
+          "description": "Who is asking (`HC_TERMINAL_ID` inside a terminal), for the log.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "description": "Who is asking (`HC_TERMINAL_ID` inside a terminal), for the log.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
           "description": "On another machine (see `hc machine ls`).",
           "name": "on",
           "required": false,
@@ -4165,15 +4187,35 @@
           }
         },
         {
-          "description": "The port on that machine's loopback (127.0.0.1, then ::1).",
+          "description": "The port on that machine's loopback (127.0.0.1, then ::1); it must be in that machine's forward_ports.",
           "name": "port",
           "required": true,
           "schema": {
-            "description": "The port on that machine's loopback (127.0.0.1, then ::1).",
+            "description": "The port on that machine's loopback (127.0.0.1, then ::1); it must be in that machine's forward_ports.",
             "format": "uint16",
             "maximum": 65535,
             "minimum": 0,
             "type": "integer"
+          }
+        },
+        {
+          "description": "Refuse a 127.0.0.1 listener on a machine whose config sets shared_host.",
+          "name": "private",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Refuse a 127.0.0.1 listener on a machine whose config sets shared_host.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Listen on a socket only this account can open (mode 0600) instead of 127.0.0.1.",
+          "name": "socket",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Listen on a socket only this account can open (mode 0600) instead of 127.0.0.1.",
+            "type": "boolean"
           }
         }
       ],

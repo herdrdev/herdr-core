@@ -459,11 +459,13 @@ Serve a port on a machine's loopback here until interrupted: prints its local UR
 Usage: hc net forward [OPTIONS] <PORT>
 
 Arguments:
-  <PORT>  The port on that machine's loopback (127.0.0.1, then ::1)
+  <PORT>  The port on that machine's loopback (127.0.0.1, then ::1); it must be in that machine's forward_ports
 
 Options:
       --json          JSON output even in a terminal
       --on <MACHINE>  On another machine (see `hc machine ls`)
+      --socket        Listen on a socket only this account can open (mode 0600) instead of 127.0.0.1
+      --private       Refuse a 127.0.0.1 listener on a machine whose config sets shared_host
   -h, --help          Print help
 ```
 
