@@ -1,5 +1,14 @@
 # herdr-core changelog
 
+## [0.1.22-qt.6] - 2026-11-30
+
+### New
+- **Mail says how to pass a message on.** Next to `reply=`, each message an agent gets shows `forward="hc mail send AGENT TEXT --in m42"`, so the helper's answer comes back in the same conversation. Passing your own message on marks it read (✓✓) while its answer is still owed: `hc mail reply` without an id and the reminder on `hc mail send owner` keep pointing to it until it is answered. (#5)
+
+### Fixed
+- **`hc server restart` no longer types a message twice into an agent.** A message being typed is finished, Enter included, before the core restarts, and mail waiting behind another `hc send` no longer holds the restart up. (#5)
+- **An agent restarted in a loop without job control (`sh loop.sh` running `while :; do claude; done`) gets its unread mail again**, and nothing is typed into the loop's pause between two agents, also after a core restart or crash. (#5)
+
 ## [0.1.22-qt.5] - 2026-11-30
 
 ### New
