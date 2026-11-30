@@ -505,7 +505,8 @@ fn an_agent_restarted_by_a_loop_without_job_control_gets_it_once_more_and_nothin
     wait_until("agent reports", || get(&s, &t)["status"]["state"] == "idle");
     let agents = || std::fs::read_to_string(&pids).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>();
     let root = get(&s, &t)["pid"].as_i64().unwrap();
-    assert_eq!(front(&s, &t).0, root, "the loop leads the group the agent runs in");
+    // The loop leads the group the agent runs in.
+    wait_until("the loop in front", || front(&s, &t).0 == root);
     s.json(&["mail", "send", &t, "loop mail"]);
     wait_state(&s, "m1", "delivered");
     assert_eq!(typed(&s, &t, "m1"), 1);
