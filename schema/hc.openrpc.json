@@ -770,6 +770,35 @@
         ],
         "type": "object"
       },
+      "RestoreResult": {
+        "properties": {
+          "items": {
+            "description": "Each terminal, live again and waiting for its program; a `restarted` event follows once it runs.",
+            "items": {
+              "$ref": "#/components/schemas/Terminal"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "RestoreRun": {
+        "oneOf": [
+          {
+            "const": "resumable",
+            "description": "Start the saved resume command where there is one, else a shell.",
+            "type": "string"
+          },
+          {
+            "const": "none",
+            "description": "A shell in its folder, always.",
+            "type": "string"
+          }
+        ]
+      },
       "RunResult": {
         "properties": {
           "address": {
@@ -1055,6 +1084,69 @@
         },
         "required": [
           "turn"
+        ],
+        "type": "object"
+      },
+      "Snapshot": {
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "command": {
+            "description": "What it ran.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ended_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "folder": {
+            "description": "The folder its program was last in.",
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "holder_lost, stopped_by_restart, server_stop or host_shutdown.",
+            "type": "string"
+          },
+          "resumable": {
+            "description": "Its program saved a resume command (OSC 7577): a restore starts that instead of a shell.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "address",
+          "folder",
+          "command",
+          "reason",
+          "resumable"
+        ],
+        "type": "object"
+      },
+      "SnapshotsResult": {
+        "properties": {
+          "items": {
+            "description": "Oldest end first.",
+            "items": {
+              "$ref": "#/components/schemas/Snapshot"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -2282,6 +2374,74 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/Terminal"
+        }
+      }
+    },
+    {
+      "description": "Terminals that ended because their core or holder stopped (not their program): where they were, what they ran, and whether a saved resume command (OSC 7577) can start them again.",
+      "errors": [],
+      "name": "terminal.snapshots",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SnapshotsResult"
+        }
+      }
+    },
+    {
+      "description": "Bring such terminals back in place, at the same address and folder: the saved resume command (`run: resumable`) or a shell. All or none. A restored terminal is not kept.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_restorable"
+          },
+          "message": "not_restorable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.restore",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "run",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/RestoreRun"
+          }
+        },
+        {
+          "description": "Addresses from terminal.snapshots; all are restored or none.",
+          "name": "terminals",
+          "required": true,
+          "schema": {
+            "description": "Addresses from terminal.snapshots; all are restored or none.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RestoreResult"
         }
       }
     },
