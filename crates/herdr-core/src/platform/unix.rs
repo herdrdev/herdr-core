@@ -796,7 +796,8 @@ pub fn spawn_cdp_pipe(
             return Err(io::Error::last_os_error());
         }
         // SAFETY: pipe() just returned two fds this process owns and nothing else holds.
-        let (read, write) = unsafe { (std::os::fd::OwnedFd::from_raw_fd(fds[0]), std::os::fd::OwnedFd::from_raw_fd(fds[1])) };
+        let (read, write) =
+            unsafe { (std::os::fd::OwnedFd::from_raw_fd(fds[0]), std::os::fd::OwnedFd::from_raw_fd(fds[1])) };
         for fd in [&read, &write] {
             unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
         }

@@ -73,7 +73,10 @@ impl Mux {
         };
         let id = message["id"].clone();
         if !id.is_u64() && !id.is_i64() {
-            return vec![Out::To(client, json!({"id": id, "error": {"code": -32600, "message": "a command needs a numeric id"}}))];
+            return vec![Out::To(
+                client,
+                json!({"id": id, "error": {"code": -32600, "message": "a command needs a numeric id"}}),
+            )];
         }
         match message["sessionId"].as_str() {
             None => message["sessionId"] = root.into(),
@@ -140,7 +143,8 @@ impl Mux {
 
 /// The client's own session is its whole connection: it never sees that id.
 fn unroot(message: &mut Value, root: Option<&str>) {
-    if root.is_some() && message["sessionId"].as_str() == root
+    if root.is_some()
+        && message["sessionId"].as_str() == root
         && let Some(m) = message.as_object_mut()
     {
         m.remove("sessionId");

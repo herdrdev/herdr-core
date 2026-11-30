@@ -61,9 +61,12 @@ pub fn connect(
     caller: Option<&str>,
 ) -> Result<crate::api::BrowserConnectResult, RpcError> {
     let mut st = core.lock();
-    let b = st.browsers.open.get(id).cloned().ok_or_else(|| {
-        RpcError::new("not_found", format!("no browser {id:?} here"), "browser.open starts it")
-    })?;
+    let b = st
+        .browsers
+        .open
+        .get(id)
+        .cloned()
+        .ok_or_else(|| RpcError::new("not_found", format!("no browser {id:?} here"), "browser.open starts it"))?;
     let mut j = lock(&b.state);
     if j.clients.len() >= MAX_CLIENTS {
         return Err(RpcError::new("busy", format!("{MAX_CLIENTS} clients are on {id:?}"), "close one first"));

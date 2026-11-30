@@ -538,10 +538,14 @@ async fn handle(
                 "send hello with framed: true first, or use `hc attach`",
             )),
         },
-        Ok(Some((crate::remote::To::Machine(machine), params))) if matches!(method, "net.connect" | "browser.connect") => match conn {
-            Some(conn) => crate::remote::pipe(core, conn, &machine, method, params).await,
-            None => Err(crate::net::needs_framed()),
-        },
+        Ok(Some((crate::remote::To::Machine(machine), params)))
+            if matches!(method, "net.connect" | "browser.connect") =>
+        {
+            match conn {
+                Some(conn) => crate::remote::pipe(core, conn, &machine, method, params).await,
+                None => Err(crate::net::needs_framed()),
+            }
+        }
         Ok(Some((to, params))) => crate::remote::forward_to(core, &to, method, params).await,
         Ok(None) => api::dispatch(&call, method, params).await,
         Err(e) => Err(e),
