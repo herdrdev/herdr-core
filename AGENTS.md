@@ -69,6 +69,17 @@ layout or a workspace to return to, it does not belong here.
   `just lint` is fmt, clippy, and clippy for Windows from Linux. `just check`
   is lint plus the whole suite. Run it before proposing a commit.
 
+## CI
+
+- GitHub CI runs lint, Linux, Windows and upgrade; `ci-ok` needs those.
+  macOS is checked locally: `scripts/ci-local.sh` on a Mac runs what ci.yml
+  runs for macOS (lint, the macOS test set, upgrade), logs to
+  `target/ci-local/<sha>.log` and ends with one `ci-local: …` line.
+- Before reporting a PR done, run it on the PR's head commit and put that
+  line in the PR description or a comment.
+- Don't rerun GitHub CI for macOS. A manual run (`workflow_dispatch`,
+  `macos: true`) exists for when it's really needed.
+
 ## Contributing
 
 Work on a branch and open a pull request to `master`. CI must pass and Can
