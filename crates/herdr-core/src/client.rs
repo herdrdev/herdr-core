@@ -50,6 +50,8 @@ fn manager_of(path: &std::path::Path) -> Option<&'static str> {
         Some("nix")
     } else if has(&["mise", "installs"]) {
         Some("mise")
+    } else if has(&["scoop", "apps"]) {
+        Some("scoop")
     } else {
         None
     }
@@ -85,6 +87,7 @@ fn the_package_manager_is_read_from_the_path() {
             Some("mise")
         );
         assert_eq!(manager_of(Path::new(r"\\?\C:\Mise\installs\herdr-core\0.2.0\herdr-core.exe")), Some("mise"));
+        assert_eq!(manager_of(Path::new(r"C:\Users\Alice\scoop\apps\herdr-core\0.1.22\herdr-core.exe")), Some("scoop"));
         assert_eq!(manager_of(Path::new(r"C:\Users\Alice\.local\bin\herdr-core.exe")), None);
     }
 }
