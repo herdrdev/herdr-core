@@ -100,11 +100,19 @@ fn a_person_reads_stages_commits_and_switches_branches() {
     assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), format!("{sha} second"));
     assert_eq!(files(&done["status"]), [("-rf".into(), "".into(), "untracked".into())], "* and a.txt committed");
 
-    // Discard puts back what the index has; untracked files stay.
+    // Discard puts back what the index has; untracked files stay. What it dropped is kept under
+    // the ref it answers with, so a misclick is undone with `git restore --source=<ref>`.
     std::fs::write(format!("{dir}/a.txt"), "changed\n").unwrap();
-    let st = ok(c.call(7, "git.discard", json!({"folder": dir, "paths": ["a.txt"]})));
+    let discarded = ok(c.call(7, "git.discard", json!({"folder": dir, "paths": ["a.txt"]})));
     assert_eq!(std::fs::read_to_string(format!("{dir}/a.txt")).unwrap(), "one\ntwo\n");
-    assert_eq!(files(&st), [("-rf".into(), "".into(), "untracked".into())]);
+    assert_eq!(files(&discarded["status"]), [("-rf".into(), "".into(), "untracked".into())]);
+    let saved = discarded["saved"].as_str().unwrap().to_string();
+    assert!(saved.starts_with("refs/herdr/discarded/"), "{saved}");
+    let restore = s.program("git").current_dir(&dir).args(["restore", "--source", &saved, "--", "a.txt"]).status();
+    assert!(restore.unwrap().success());
+    assert_eq!(std::fs::read_to_string(format!("{dir}/a.txt")).unwrap(), "changed\n", "restored from {saved}");
+    let index = s.program("git").current_dir(&dir).args(["diff", "--cached", "--name-only"]).output().unwrap();
+    assert!(index.stdout.is_empty(), "the backup never touched the index");
 
     let st = ok(c.call(8, "git.checkout", json!({"folder": dir, "branch": "topic", "create": true})));
     assert_eq!(st["branch"], "topic");
@@ -159,6 +167,7 @@ fn an_agent_needs_the_persons_grant_to_commit_switch_or_remove_a_worktree() {
         (3, "git.commit", json!({"folder": dir, "message": "by an agent"})),
         (4, "git.checkout", json!({"folder": dir, "branch": "wt2", "create": true})),
         (5, "git.worktree.remove", json!({"folder": dir, "path": tree})),
+        (16, "git.discard", json!({"folder": dir, "paths": ["a.txt"]})),
     ] {
         let refused = c.call(id, method, agent(params));
         assert_eq!(kind(&refused), "needs_grant", "{method}: {refused}");
@@ -166,6 +175,7 @@ fn an_agent_needs_the_persons_grant_to_commit_switch_or_remove_a_worktree() {
     assert_eq!(ok(c.call(6, "git.status", json!({"folder": dir})))["branch"], "main", "nothing switched");
 
     // Only a person grants: an agent asking for itself is refused.
+    std::fs::write(format!("{dir}/a.txt"), "agent's edit\n").unwrap();
     let grant = json!({"folder": dir, "grants": ["git.commit", "git.worktree.remove"]});
     assert_eq!(kind(&c.call(7, "grant.set", agent(grant.clone()))), "protected");
     assert_eq!(kind(&c.call(8, "grant.set", json!({"folder": dir, "grants": ["git.push"]}))), "invalid_params");
@@ -178,6 +188,10 @@ fn an_agent_needs_the_persons_grant_to_commit_switch_or_remove_a_worktree() {
     assert!(ok(c.call(11, "git.commit", agent(json!({"folder": dir, "message": "by an agent"}))))["sha"].is_string());
     ok(c.call(12, "git.worktree.remove", agent(json!({"folder": dir, "path": tree}))));
     assert_eq!(kind(&c.call(13, "git.checkout", agent(json!({"folder": dir, "branch": "wt"})))), "needs_grant");
+    assert_eq!(kind(&c.call(17, "git.discard", agent(json!({"folder": dir, "paths": ["a.txt"]})))), "needs_grant");
+    assert_eq!(std::fs::read_to_string(format!("{dir}/a.txt")).unwrap(), "agent's edit\n", "nothing dropped");
+    ok(c.call(18, "grant.set", json!({"folder": dir, "grants": ["git.discard"]})));
+    assert!(ok(c.call(19, "git.discard", agent(json!({"folder": dir, "paths": ["a.txt"]}))))["saved"].is_string());
     // Taking it back: an empty list.
     ok(c.call(14, "grant.set", json!({"folder": dir, "grants": []})));
     assert_eq!(kind(&c.call(15, "git.commit", agent(json!({"folder": dir, "message": "x"})))), "needs_grant");
