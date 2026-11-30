@@ -495,7 +495,9 @@ fn plist(cmd: &Command, log: &Path, label: &str, socket: &Path, mask: libc::mode
     ] {
         result.push_str(&pair(key, value)?);
     }
-    result.push_str(&format!("<key>RunAtLoad</key><false/><key>KeepAlive</key><false/><key>AbandonProcessGroup</key><true/><key>Umask</key><integer>{mask}</integer></dict></plist>"));
+    // Without this, launchd's default makes cloud-only (dataless) files fail with
+    // EDEADLK in the core and every program it starts, instead of downloading.
+    result.push_str(&format!("<key>RunAtLoad</key><false/><key>KeepAlive</key><false/><key>AbandonProcessGroup</key><true/><key>MaterializeDatalessFiles</key><true/><key>Umask</key><integer>{mask}</integer></dict></plist>"));
     Ok(result)
 }
 
@@ -600,6 +602,7 @@ mod tests {
         assert!(!job.contains("<key>HOME</key>"));
         assert!(job.contains("<key>KeepAlive</key><false/>"));
         assert!(job.contains("<key>AbandonProcessGroup</key><true/>"));
+        assert!(job.contains("<key>MaterializeDatalessFiles</key><true/>"));
         assert!(job.contains("<key>Umask</key><integer>23</integer>"));
         assert!(job.contains("<key>StandardErrorPath</key><string>/state/core.log</string>"));
     }
