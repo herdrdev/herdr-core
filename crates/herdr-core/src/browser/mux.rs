@@ -148,7 +148,9 @@ impl Mux {
                 }
                 "Target.getTargets" => {
                     let owned = &self.owned;
-                    if let Some(list) = message["result"]["targetInfos"].as_array_mut() {
+                    if let Some(list) =
+                        message.get_mut("result").and_then(|r| r.get_mut("targetInfos")).and_then(Value::as_array_mut)
+                    {
                         list.retain(|t| {
                             t["targetId"].as_str().is_none_or(|t| owned.get(t).is_none_or(|o| *o == client))
                         });
