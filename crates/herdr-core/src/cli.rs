@@ -849,8 +849,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("machine rename", "machine.rename"),
     ("machine rm", "machine.rm"),
 ];
-/// Methods without a command: handshake, opaque document storage, and the
-/// pieces of a put between cores.
+/// Methods without a command: handshake, opaque document storage, the
+/// pieces of a put between cores, and git for apps' change panels.
 pub const API_ONLY: &[&str] = &[
     "hello",
     "doc.get",
@@ -859,6 +859,19 @@ pub const API_ONLY: &[&str] = &[
     "terminal.put_chunk",
     "terminal.put_finish",
     "terminal.put_abort",
+    "git.status",
+    "git.diff",
+    "git.stage",
+    "git.unstage",
+    "git.discard",
+    "git.commit",
+    "git.checkout",
+    "git.branches",
+    "git.worktree.list",
+    "git.worktree.add",
+    "git.worktree.remove",
+    "grant.get",
+    "grant.set",
 ];
 
 #[cfg(test)]

@@ -875,7 +875,9 @@ pub fn route(core: &Core, method: &str, params: &Value) -> Result<Option<(To, Va
     let to = if matches!(
         method,
         "terminal.run" | "machine.exec" | "file.read" | "file.write" | "file.edit" | "doc.get" | "doc.set"
-    ) {
+    ) || method.starts_with("git.")
+        || method.starts_with("grant.")
+    {
         let Some(on) = params["on"].as_str().map(String::from) else { return Ok(None) };
         params.as_object_mut().map(|p| p.remove("on"));
         match named(core, &st, &on)? {

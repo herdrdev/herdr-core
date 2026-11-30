@@ -31,10 +31,12 @@ pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSI
 
 mod doc;
 mod put;
+mod repo;
 mod run;
 mod types;
 use doc::*;
 use put::*;
+use repo::*;
 pub use put::{begin_read, forget_puts};
 mod waiting;
 use run::*;
@@ -153,6 +155,45 @@ methods! { Ctx<'_>;
     "doc.set" => doc_set, DocSetParams => DocSetResult,
         "Write an opaque JSON document (at most 1 MiB) if its version still matches. Null deletes the value but retains its version. Persists atomically and emits a doc event.",
         errors ["invalid_params", "conflict", "internal", "machine_unknown", "unavailable", "needs_update"];
+    "git.status" => git_status, GitAt => GitStatus,
+        "A work tree's branch, its upstream and how far apart they are, and its changed and untracked files (at most 5,000).",
+        errors ["invalid_params", "not_found", "git_failed", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
+    "git.diff" => git_diff, GitDiffParams => GitDiff,
+        "A unified diff of the work tree against the index, or of the index against HEAD (`staged`), at most 8 MB.",
+        errors ["invalid_params", "not_found", "git_failed", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
+    "git.stage" => git_stage, GitPathsParams => GitStatus,
+        "Stage these paths as they are in the work tree, deletions too. Paths are literal and stay inside the work tree.",
+        errors ["invalid_params", "not_found", "git_failed", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
+    "git.unstage" => git_unstage, GitPathsParams => GitStatus,
+        "Take these paths out of the index; the work tree keeps them.",
+        errors ["invalid_params", "not_found", "git_failed", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
+    "git.discard" => git_discard, GitPathsParams => GitStatus,
+        "Put these paths back as the index has them, dropping their changes in the work tree. Cannot be undone; untracked files stay.",
+        errors ["invalid_params", "not_found", "git_failed", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
+    "git.commit" => git_commit, GitCommitParams => GitCommit,
+        "Commit what is staged (or only `paths`) with this message, hooks included. An agent needs the person's `git.commit` grant for the repository.",
+        errors ["invalid_params", "not_found", "git_failed", "needs_grant", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
+    "git.checkout" => git_checkout, GitCheckoutParams => GitStatus,
+        "Switch the work tree to a branch, making it first with `create`. An agent needs the person's `git.checkout` grant.",
+        errors ["invalid_params", "not_found", "git_failed", "needs_grant", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
+    "git.branches" => git_branches, GitAt => GitBranches,
+        "Local and remote branches with their commit and upstream, and the current one (at most 5,000).",
+        errors ["invalid_params", "not_found", "git_failed", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
+    "git.worktree.list" => git_worktree_list, GitAt => GitWorktrees,
+        "The repository's worktrees, the main one first.",
+        errors ["invalid_params", "not_found", "git_failed", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
+    "git.worktree.add" => git_worktree_add, GitWorktreeAddParams => GitWorktrees,
+        "Add a worktree at `path` on a branch (made at HEAD with `create`).",
+        errors ["invalid_params", "not_found", "git_failed", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
+    "git.worktree.remove" => git_worktree_remove, GitWorktreeRemoveParams => GitWorktrees,
+        "Remove a worktree; one with changes only with `force`. An agent needs the person's `git.worktree.remove` grant.",
+        errors ["invalid_params", "not_found", "git_failed", "needs_grant", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
+    "grant.get" => grant_get, GitAt => Grants,
+        "What the person lets agents do in this repository (shared by its worktrees, kept across restarts).",
+        errors ["invalid_params", "not_found", "git_failed", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
+    "grant.set" => grant_set, GrantSetParams => Grants,
+        "Set what agents may do in this repository: `git.commit`, `git.checkout`, `git.worktree.remove`; empty takes all back. Refused from a terminal: only a person grants.",
+        errors ["invalid_params", "not_found", "git_failed", "protected", "internal", "machine_unknown", "unavailable", "needs_update"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
         "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
         errors ["not_found", "machine_unknown"];
