@@ -369,3 +369,5 @@ paths start at your current folder. Prefer explicit paths for remote work.
   3 not_found, 7 needs_target, 9 blocked, 10 status_mismatch, 11 finished.
 - Codex must run with `--no-daemon` (including templates), or its commands
   execute outside hc.
+- Vibe reports OSC 7501 status, so a template needs no `ready: quiet`; wait on
+  its status like any reporting agent.
