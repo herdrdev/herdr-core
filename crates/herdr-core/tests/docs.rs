@@ -44,7 +44,10 @@ fn documents_are_versioned_persisted_and_evented() {
     );
     let event = next_event(&mut events, |m| m["params"]["type"] == "doc");
     let data = &event["params"]["data"];
-    assert_eq!((&data["name"], &data["version"], &data["actor"]), (&json!("app"), &json!(1), &json!({"kind": "client"})));
+    assert_eq!(
+        (&data["name"], &data["version"], &data["actor"]),
+        (&json!("app"), &json!(1), &json!({"kind": "client"}))
+    );
     assert!(event["params"].get("terminal").is_none());
     let stale = c.call(3, "doc.set", json!({"name": "app", "value": "stale", "version": 0}));
     assert_eq!(stale["error"]["data"]["kind"], "conflict");
@@ -198,8 +201,15 @@ fn every_version_names_who_wrote_it_and_when() {
     assert_eq!((&event["params"]["data"]["actor"], &event["params"]["data"]["at"]), (&got["actor"], &got["at"]));
 
     c.call(4, "doc.set", json!({"name": "app", "value": 2, "version": 1, "caller": "desktop-7f3"}));
-    assert_eq!(c.call(5, "doc.get", json!({"name": "app"}))["result"]["actor"], json!({"kind": "client", "id": "desktop-7f3"}));
-    assert_eq!(c.call(6, "doc.get", json!({"name": "never"}))["result"], json!({"value": null, "version": 0}), "no actor yet");
+    assert_eq!(
+        c.call(5, "doc.get", json!({"name": "app"}))["result"]["actor"],
+        json!({"kind": "client", "id": "desktop-7f3"})
+    );
+    assert_eq!(
+        c.call(6, "doc.get", json!({"name": "never"}))["result"],
+        json!({"value": null, "version": 0}),
+        "no actor yet"
+    );
     s.hc(&["server", "restart"]);
     let mut c = s.connect();
     assert_eq!(c.call(7, "doc.get", json!({"name": "app"}))["result"]["actor"]["id"], "desktop-7f3", "kept");

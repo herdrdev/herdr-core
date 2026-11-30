@@ -203,7 +203,9 @@ impl Actor {
     /// A caller that names a terminal is an agent; anything else is a client.
     pub fn of(caller: Option<String>) -> Actor {
         match caller {
-            Some(c) if c.rsplit('/').next().and_then(crate::terminals::parse_id).is_some() => Actor::Agent { terminal: c },
+            Some(c) if c.rsplit('/').next().and_then(crate::terminals::parse_id).is_some() => {
+                Actor::Agent { terminal: c }
+            }
             id => Actor::Client { id },
         }
     }
