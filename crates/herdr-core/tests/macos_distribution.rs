@@ -21,6 +21,24 @@ fn calendar_and_reminder_descriptions_cover_macos_13_and_14() {
     }
 }
 
+/// What macOS shows (privacy prompts, Login Items) says Quoterm; what
+/// installs, updates and privacy grants key on stays Herdr's.
+#[test]
+fn the_bundle_is_shown_as_quoterm_core_but_keeps_herdrs_identity() {
+    let plist = include_str!("../../../distribution/macos-Info.plist");
+    for kept in [
+        "<key>CFBundleIdentifier</key><string>dev.herdr.core</string>",
+        "<key>CFBundleExecutable</key><string>herdr-core</string>",
+        "<key>CFBundleName</key><string>Quoterm Core</string>",
+        "<key>CFBundleDisplayName</key><string>Quoterm Core</string>",
+    ] {
+        assert!(plist.contains(kept), "{kept}");
+    }
+    assert!(!plist.contains("Herdr"), "a usage description still names Herdr");
+    let skill = include_str!("../src/SKILL.md");
+    assert!(skill.contains("privacy requests from terminal programs belong to Quoterm Core"), "SKILL.md");
+}
+
 struct Scratch {
     root: PathBuf,
 }
@@ -52,13 +70,16 @@ fn stub(s: &Scratch, name: &str, body: &str) {
 }
 
 fn script(s: &Scratch, name: &str, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
-    let mut cmd = Command::new("bash");
+    // As the scripts run: their shebang, /bin/bash (3.2 on macOS).
+    let mut cmd = Command::new("/bin/bash");
     cmd.arg(format!("{ROOT}/scripts/{name}"))
         .args(args)
         .env("PATH", format!("{}:{}", s.root.join("tools").display(), std::env::var("PATH").unwrap()))
         .env("CALLS", s.root.join("calls"))
         .env_remove("APPLE_CERTIFICATE_P12")
-        .env_remove("APPLE_CERTIFICATE_PASSWORD");
+        .env_remove("APPLE_CERTIFICATE_PASSWORD")
+        .env_remove("QUOTERM_CERTIFICATE_P12")
+        .env_remove("QUOTERM_CERTIFICATE_PASSWORD");
     cmd
 }
 
@@ -160,6 +181,125 @@ fn production_signing_covers_both_release_targets() {
         }
         assert!(calls.contains("codesign --verify --strict"), "{calls}");
         assert!(calls.contains("security delete-keychain"), "{calls}");
+    }
+}
+
+/// Quoterm's own self-signed certificate signs when there is no Developer ID:
+/// untrusted (found without -v), no Apple timestamp. A Developer ID wins.
+#[test]
+fn quoterm_certificate_signs_without_a_developer_id() {
+    // A user with no keychain searched yet (a fresh account, an isolated HOME) too.
+    for (developer_id, searched) in [(false, true), (true, true), (false, false)] {
+        let s = Scratch::new();
+        std::fs::create_dir_all(s.root.join("herdr-core/Contents/MacOS")).unwrap();
+        stub(&s, "codesign", "exit 0");
+        let listed = if searched { "echo '\"/test/login.keychain-db\"'" } else { ":" };
+        stub(
+            &s,
+            "security",
+            &format!(
+                "case $1 in list-keychains) if [ $# = 3 ]; then {listed}; fi ;; \
+             find-identity) case $* in *-v*) echo '1) ABCDEF \"Developer ID Application: Test\"' ;; \
+             *) echo '1) 616CD95B \"Quoterm Core Signing\" (CSSMERR_TP_NOT_TRUSTED)' ;; esac ;; esac"
+            ),
+        );
+        let mut cmd = script(&s, "mac-sign", [s.root.join("herdr-core")]);
+        cmd.env("QUOTERM_CERTIFICATE_P12", "dGVzdA==").env("QUOTERM_CERTIFICATE_PASSWORD", "test-password");
+        if developer_id {
+            cmd.env("APPLE_CERTIFICATE_P12", "dGVzdA==").env("APPLE_CERTIFICATE_PASSWORD", "test-password");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let calls = std::fs::read_to_string(s.root.join("calls")).unwrap();
+        let signs: Vec<_> = calls.lines().filter(|line| line.starts_with("codesign --force")).collect();
+        assert_eq!(signs.len(), 2, "{calls}");
+        for sign in signs {
+            for option in ["--options runtime", "--entitlements", "--identifier dev.herdr.core"] {
+                assert!(sign.contains(option), "{sign}");
+            }
+            if developer_id {
+                assert!(sign.contains("--sign ABCDEF") && sign.contains("--timestamp "), "{sign}");
+            } else {
+                assert!(sign.contains("--sign 616CD95B") && sign.contains("--timestamp=none"), "{sign}");
+            }
+        }
+        assert!(calls.contains("security delete-keychain"), "{calls}");
+    }
+}
+
+#[test]
+fn release_builds_get_quoterms_certificate_only_from_tags() {
+    let workflow = std::fs::read_to_string(format!("{ROOT}/.github/workflows/release.yml")).unwrap();
+    for secret in ["QUOTERM_CERTIFICATE_P12", "QUOTERM_CERTIFICATE_PASSWORD"] {
+        assert!(
+            workflow.contains(&format!(
+                "{secret}: ${{{{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.{secret} || '' }}}}"
+            )),
+            "{secret}"
+        );
+    }
+}
+
+/// The tag's check reads the pin from the code; an ad-hoc build, or one
+/// signed by another certificate, fails it.
+#[test]
+fn a_tag_fails_unless_signed_as_meant() {
+    let workflow = std::fs::read_to_string(format!("{ROOT}/.github/workflows/release.yml")).unwrap();
+    for target in ["Herdr Core.app", "herdr-core"] {
+        assert!(
+            workflow
+                .contains(&format!("scripts/mac-check-signature 'target/${{{{ matrix.target }}}}/release/{target}'")),
+            "{target}"
+        );
+    }
+    let source = std::fs::read_to_string(format!("{ROOT}/crates/herdr-core/src/platform/macos_bundle.rs")).unwrap();
+    let pin = Command::new(format!("{ROOT}/scripts/mac-check-signature")).arg("--pin").output().unwrap();
+    let pin = String::from_utf8(pin.stdout).unwrap();
+    assert_eq!(pin.trim().len(), 40);
+    assert!(source.contains(&format!("pub const QUOTERM_CERTIFICATE: &str = \"{}\";", pin.trim())), "{pin}");
+    let requirement = |developer_id: bool| {
+        let mut cmd = Command::new(format!("{ROOT}/scripts/mac-check-signature"));
+        cmd.arg("--requirement").env_remove("APPLE_CERTIFICATE_P12");
+        if developer_id {
+            cmd.env("APPLE_CERTIFICATE_P12", "set");
+        }
+        String::from_utf8(cmd.output().unwrap().stdout).unwrap().trim().to_owned()
+    };
+    assert_eq!(
+        requirement(true),
+        "=identifier \"dev.herdr.core\" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13]",
+        "a Developer ID Application certificate, not any Apple one (Apple Development)"
+    );
+    assert_eq!(
+        requirement(false),
+        format!("=identifier \"dev.herdr.core\" and certificate leaf = H\"{}\"", pin.trim())
+    );
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    for developer_id in [false, true] {
+        let text = requirement(developer_id);
+        let compiled = Command::new("/usr/bin/csreq")
+            .args([format!("-r={}", text.trim_start_matches('=')), "-t".into()])
+            .output()
+            .unwrap();
+        assert!(compiled.status.success(), "{compiled:?}");
+    }
+    let s = Scratch::new();
+    let bin = s.root.join("herdr-core");
+    std::fs::copy("/bin/ls", &bin).unwrap();
+    let signed =
+        Command::new("codesign").args(["--force", "--sign", "-", "--identifier", "dev.herdr.core"]).arg(&bin).status();
+    assert!(signed.unwrap().success());
+    for developer_id in [false, true] {
+        let mut check = Command::new(format!("{ROOT}/scripts/mac-check-signature"));
+        check.arg(&bin).env_remove("APPLE_CERTIFICATE_P12");
+        if developer_id {
+            check.env("APPLE_CERTIFICATE_P12", "set");
+        }
+        let out = check.output().unwrap();
+        assert!(!out.status.success(), "an ad-hoc build passed (developer id: {developer_id})");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not signed as a Quoterm release"), "{out:?}");
     }
 }
 

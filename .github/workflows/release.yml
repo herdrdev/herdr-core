@@ -77,17 +77,33 @@ jobs:
         if: runner.os == 'macOS'
         run: sh scripts/mac-bundle target/${{ matrix.target }}/release/herdr-core 'target/${{ matrix.target }}/release/Herdr Core.app'
       # Quoterm: a Developer ID in the release environment (APPLE_* secrets)
-      # signs and notarizes; without one the builds are ad-hoc signed, which
-      # the core takes from Quoterm's feed (identifier dev.herdr.core).
+      # signs and notarizes; else Quoterm's own self-signed certificate
+      # (QUOTERM_CERTIFICATE_* secrets, pinned in the core: privacy grants
+      # survive updates); else ad-hoc. The core takes all three from Quoterm's
+      # feed (identifier dev.herdr.core).
       - name: Sign macOS bundle and standalone executable
         if: runner.os == 'macOS'
         env:
           APPLE_CERTIFICATE_P12: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.APPLE_CERTIFICATE_P12 || '' }}
           APPLE_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          QUOTERM_CERTIFICATE_P12: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.QUOTERM_CERTIFICATE_P12 || '' }}
+          QUOTERM_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.QUOTERM_CERTIFICATE_PASSWORD || '' }}
         run: |
-          [ -n "$APPLE_CERTIFICATE_P12" ] || echo "::notice::no Developer ID certificate: ad-hoc signed, not notarized"
+          if [ -n "$APPLE_CERTIFICATE_P12" ]; then :
+          elif [ -n "$QUOTERM_CERTIFICATE_P12" ]; then echo "::notice::signed with Quoterm's own certificate, not notarized"
+          else echo "::notice::no certificate: ad-hoc signed, not notarized"; fi
           scripts/mac-sign 'target/${{ matrix.target }}/release/Herdr Core.app'
           scripts/mac-sign 'target/${{ matrix.target }}/release/herdr-core'
+      # A tag never ships a build signed otherwise than meant (a silent ad-hoc
+      # one when a secret is missing, another certificate): the core would
+      # refuse it, or macOS would ask for privacy access again.
+      - name: Check the release signature
+        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+        run: |
+          scripts/mac-check-signature 'target/${{ matrix.target }}/release/Herdr Core.app'
+          scripts/mac-check-signature 'target/${{ matrix.target }}/release/herdr-core'
       - name: Notarize macOS bundle and standalone executable
         if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag'
         env:

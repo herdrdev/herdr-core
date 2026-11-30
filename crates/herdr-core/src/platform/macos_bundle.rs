@@ -9,6 +9,11 @@ const REQUIREMENT: &str =
     "=identifier \"dev.herdr.core\" and anchor apple generic and certificate leaf[subject.OU] = \"2W9652Q7QR\"";
 /// Quoterm's releases: a Developer ID signature with the core's identifier.
 const QUOTERM_REQUIREMENT: &str = "=identifier \"dev.herdr.core\" and anchor apple generic";
+/// SHA-1 of Quoterm's own self-signed code signing certificate ("Quoterm
+/// Core Signing", its key only in q0tik/quoterm-core's release secrets).
+/// Signed with it, every release has the same designated requirement, so
+/// macOS keeps privacy grants across updates (ad-hoc ones change each build).
+pub const QUOTERM_CERTIFICATE: &str = "616cd95b6e297321dfffffe4cc2402807ed853c5";
 const LSREGISTER: &str =
     "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 
@@ -27,6 +32,11 @@ fn checked(program: &str, args: &[&std::ffi::OsStr]) -> io::Result<()> {
 }
 
 pub fn verify(path: &Path, local: bool) -> io::Result<()> {
+    verify_with(path, local, QUOTERM_CERTIFICATE)
+}
+
+/// `verify` with Quoterm's certificate pinned to `certificate` (its SHA-1).
+fn verify_with(path: &Path, local: bool, certificate: &str) -> io::Result<()> {
     let verify = |requirement: &str| {
         checked(
             "/usr/bin/codesign",
@@ -36,9 +46,13 @@ pub fn verify(path: &Path, local: bool) -> io::Result<()> {
     if verify(REQUIREMENT).is_ok() {
         return Ok(());
     }
-    // Local builds and Quoterm's releases can be ad-hoc or carry Quoterm's
-    // Developer ID once it has one. Either way the core's identifier.
+    // Local builds and Quoterm's releases: ad-hoc, Quoterm's own certificate
+    // (that exact one: another self-signed certificate is anyone's), or a
+    // Developer ID once Quoterm has one. Always the core's identifier.
     if local {
+        if verify(&format!("=identifier \"dev.herdr.core\" and certificate leaf = H\"{certificate}\"")).is_ok() {
+            return Ok(());
+        }
         let out = Command::new("/usr/bin/codesign").arg("-dv").arg(path).output()?;
         if String::from_utf8_lossy(&out.stderr).lines().any(|line| line == "Signature=adhoc") {
             return verify("=identifier \"dev.herdr.core\"");
@@ -450,6 +464,66 @@ mod tests {
         let other = sign("other", "dev.example.other");
         assert!(verify(&other, true).is_err(), "another identifier is never the core");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Two throwaway self-signed code signing certificates, in a keychain of
+    /// their own that is on the search list only while this runs.
+    #[test]
+    fn quoterms_own_certificate_is_taken_and_any_other_self_signed_one_refused() {
+        /// Throwaway signing keys: gone when the test ends, failed or not.
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!("hc-cert-{}", super::super::random_hex())));
+        let root = &scratch.0;
+        std::fs::create_dir_all(root).unwrap();
+        let script = format!(
+            r#"set -euo pipefail
+cd "{root}"
+kc="$PWD/test.keychain-db"; pw=test-password
+searched=(); while IFS= read -r e; do searched+=("$e"); done < <(security list-keychains -d user | sed 's/^[[:space:]]*"//; s/"[[:space:]]*$//')
+trap 'security list-keychains -d user -s ${{searched[@]+"${{searched[@]}}"}} >/dev/null 2>&1 || true; security delete-keychain "$kc" >/dev/null 2>&1 || true' EXIT
+security create-keychain -p "$pw" "$kc" >/dev/null; security unlock-keychain -p "$pw" "$kc"
+security list-keychains -d user -s "$kc" ${{searched[@]+"${{searched[@]}}"}}
+printf '[req]
+distinguished_name=dn
+prompt=no
+x509_extensions=ext
+[dn]
+CN=hc test signing
+[ext]
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=critical,codeSigning
+' > cert.cnf
+for name in ours theirs; do
+  /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -keyout "$name.key" -out "$name.pem" -days 2 -config cert.cnf 2>/dev/null
+  /usr/bin/openssl pkcs12 -export -inkey "$name.key" -in "$name.pem" -name "$name" -out "$name.p12" -passout pass:p 2>/dev/null
+  security import "$name.p12" -k "$kc" -P p -T /usr/bin/codesign >/dev/null
+  /usr/bin/openssl x509 -in "$name.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr A-F a-f > "$name.sha1"
+done
+security set-key-partition-list -S apple-tool:,apple: -s -k "$pw" "$kc" >/dev/null
+for name in ours theirs; do
+  cp /bin/ls "$name"
+  codesign --force --sign "$(tr a-f A-F < "$name.sha1")" --keychain "$kc" --identifier dev.herdr.core --timestamp=none "$name"
+done
+"#,
+            root = root.display()
+        );
+        let out = Command::new("/bin/bash").arg("-c").arg(&script).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let pin = std::fs::read_to_string(root.join("ours.sha1")).unwrap().trim().to_owned();
+        assert!(verify_with(&root.join("ours"), true, &pin).is_ok(), "Quoterm's certificate, from Quoterm's feed");
+        assert!(verify_with(&root.join("theirs"), true, &pin).is_err(), "another self-signed certificate");
+        assert!(verify_with(&root.join("ours"), false, &pin).is_err(), "Herdr's feed wants Herdr's Developer ID");
+    }
+
+    #[test]
+    fn quoterms_certificate_pin_is_a_sha1() {
+        assert!(QUOTERM_CERTIFICATE.len() == 40 && QUOTERM_CERTIFICATE.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
     #[test]
