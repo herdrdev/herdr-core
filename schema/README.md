@@ -220,7 +220,9 @@ watched machines after it.
 
 ## File watches
 
-`file.watch {path, on?}` asks core to look at a folder or file every second;
+`file.watch {path, on?}` asks core to look at a folder or file every second
+(backing off to every 5 seconds while nothing changes or the folder is too big
+to see whole, and back to every second after a change);
 it returns `{watch, path}`. Each time something under it was added, changed
 (size, modification time, file or folder) or removed, subscribers get:
 

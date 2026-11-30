@@ -16,6 +16,8 @@ use std::time::{Duration, SystemTime};
 pub const MAX_WATCHES: usize = 32;
 pub const MAX_PATHS: usize = 5000;
 const EVERY: Duration = Duration::from_secs(1);
+/// The longest a watch waits between looks while nothing changes or its folder is too big to see whole.
+const SLOWEST: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize, JsonSchema)]
 pub struct FileWatchParams {
@@ -63,6 +65,8 @@ struct Watch {
     /// file.watch calls on this path not yet answered by file.unwatch.
     held: u32,
     seen: Scan,
+    every: Duration,
+    due: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -76,6 +80,15 @@ static WATCHES: Mutex<Watches> = Mutex::new(Watches { next: 0, by_id: BTreeMap::
 
 fn watches() -> std::sync::MutexGuard<'static, Watches> {
     WATCHES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How long to wait before the next look: at once again after a change, else
+/// twice as long, up to `SLOWEST` (a look that hit `MAX_PATHS` also slows down).
+pub fn next_every(every: Duration, changed: bool, capped: bool) -> Duration {
+    match changed && !capped {
+        true => EVERY,
+        false => (every * 2).min(SLOWEST),
+    }
 }
 
 /// Paths added, removed or changed between two looks, in path order, at most `MAX_PATHS`.
@@ -144,7 +157,8 @@ pub async fn watch(core: &Arc<Core>, p: FileWatchParams, from_afar: bool) -> Res
     }
     all.next += 1;
     let id = format!("w{}", all.next);
-    all.by_id.insert(id.clone(), Watch { root, held: 1, seen: first });
+    let due = std::time::Instant::now() + EVERY;
+    all.by_id.insert(id.clone(), Watch { root, held: 1, seen: first, every: EVERY, due });
     if !all.polling {
         all.polling = true;
         tokio::spawn(poll(core.clone()));
@@ -165,7 +179,7 @@ pub fn unwatch(p: FileUnwatchParams) -> Result<FileUnwatchResult, RpcError> {
     Ok(FileUnwatchResult { watch: p.watch, removed })
 }
 
-/// Looks at every watch each second while there is one and the core runs.
+/// Looks at each watch when it is due, while there is one and the core runs.
 async fn poll(core: Arc<Core>) {
     loop {
         tokio::time::sleep(EVERY).await;
@@ -175,14 +189,18 @@ async fn poll(core: Arc<Core>) {
                 all.polling = false;
                 return;
             }
-            all.by_id.iter().map(|(id, w)| (id.clone(), w.root.clone())).collect()
+            let now = std::time::Instant::now();
+            all.by_id.iter().filter(|(_, w)| w.due <= now).map(|(id, w)| (id.clone(), w.root.clone())).collect()
         };
         for (id, root) in roots {
             let Ok(now) = tokio::task::spawn_blocking(move || scan(&root)).await else { continue };
             let (paths, limited, root) = {
                 let mut all = watches();
                 let Some(w) = all.by_id.get_mut(&id) else { continue };
+                let capped = now.len() >= MAX_PATHS;
                 let (paths, limited) = changed(&w.seen, &now);
+                w.every = next_every(w.every, !paths.is_empty(), capped);
+                w.due = std::time::Instant::now() + w.every;
                 w.seen = now;
                 (paths, limited, w.root.display().to_string())
             };
@@ -211,6 +229,17 @@ mod tests {
         let many: Scan = (0..=MAX_PATHS).map(|i| (format!("f{i:05}"), stamp(0))).collect();
         let (paths, limited) = changed(&Scan::new(), &many);
         assert_eq!((paths.len(), limited), (MAX_PATHS, true));
+    }
+
+    #[test]
+    fn quiet_or_too_big_watches_slow_down_and_a_change_speeds_them_up() {
+        let slower: Vec<u64> = std::iter::successors(Some(EVERY), |e| Some(next_every(*e, false, false)))
+            .take(5)
+            .map(|e| e.as_millis() as u64)
+            .collect();
+        assert_eq!(slower, [1000, 2000, 4000, 5000, 5000]);
+        assert_eq!(next_every(SLOWEST, true, false), EVERY, "a change: look again soon");
+        assert_eq!(next_every(EVERY, true, true), Duration::from_secs(2), "too big to see whole: slow down anyway");
     }
 
     #[test]
