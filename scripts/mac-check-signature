@@ -6,7 +6,8 @@
 # Never a silent ad-hoc build or another certificate.
 #
 #   scripts/mac-check-signature <Herdr Core.app or herdr-core>
-#   scripts/mac-check-signature --pin      (prints the pin it checks)
+#   scripts/mac-check-signature --pin          (prints the pin it checks)
+#   scripts/mac-check-signature --requirement  (prints the requirement)
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 pin=$(sed -n 's/^pub const QUOTERM_CERTIFICATE: &str = "\([0-9a-f]\{40\}\)";$/\1/p' "$root/crates/herdr-core/src/platform/macos_bundle.rs")
@@ -17,9 +18,15 @@ if [[ $target == --pin ]]; then
   exit 0
 fi
 if [[ -n ${APPLE_CERTIFICATE_P12:-} ]]; then
-  requirement='=identifier "dev.herdr.core" and anchor apple generic'
+  # A Developer ID Application certificate (its marker OID), not any
+  # certificate under Apple's root: Apple Development ones are too.
+  requirement='=identifier "dev.herdr.core" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13]'
 else
   requirement="=identifier \"dev.herdr.core\" and certificate leaf = H\"$pin\""
+fi
+if [[ $target == --requirement ]]; then
+  echo "$requirement"
+  exit 0
 fi
 codesign --verify --strict -R "$requirement" "$target" || {
   echo "mac-check-signature: $target is not signed as a Quoterm release ($requirement)" >&2

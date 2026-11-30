@@ -252,8 +252,33 @@ fn a_tag_fails_unless_signed_as_meant() {
     let pin = String::from_utf8(pin.stdout).unwrap();
     assert_eq!(pin.trim().len(), 40);
     assert!(source.contains(&format!("pub const QUOTERM_CERTIFICATE: &str = \"{}\";", pin.trim())), "{pin}");
+    let requirement = |developer_id: bool| {
+        let mut cmd = Command::new(format!("{ROOT}/scripts/mac-check-signature"));
+        cmd.arg("--requirement").env_remove("APPLE_CERTIFICATE_P12");
+        if developer_id {
+            cmd.env("APPLE_CERTIFICATE_P12", "set");
+        }
+        String::from_utf8(cmd.output().unwrap().stdout).unwrap().trim().to_owned()
+    };
+    assert_eq!(
+        requirement(true),
+        "=identifier \"dev.herdr.core\" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13]",
+        "a Developer ID Application certificate, not any Apple one (Apple Development)"
+    );
+    assert_eq!(
+        requirement(false),
+        format!("=identifier \"dev.herdr.core\" and certificate leaf = H\"{}\"", pin.trim())
+    );
     if !cfg!(target_os = "macos") {
         return;
+    }
+    for developer_id in [false, true] {
+        let text = requirement(developer_id);
+        let compiled = Command::new("/usr/bin/csreq")
+            .args([format!("-r={}", text.trim_start_matches('=')), "-t".into()])
+            .output()
+            .unwrap();
+        assert!(compiled.status.success(), "{compiled:?}");
     }
     let s = Scratch::new();
     let bin = s.root.join("herdr-core");
