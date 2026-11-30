@@ -2,7 +2,9 @@
 //! machine and spoken to over `--remote-debugging-pipe`, so no port is ever
 //! open. Clients reach it with `browser.connect`: a stream of NUL-terminated
 //! CDP messages, one browser-target session each (`browser/mux.rs`). The id
-//! is opaque to hc (a client's pane address); hc keeps no layout.
+//! is opaque to hc (a client's pane address); hc keeps no layout. A browser
+//! belongs to the actor that opened it: nobody else opens or connects to it
+//! until that actor shares it (`browser.share`).
 
 use crate::rpc::RpcError;
 use crate::runtime::Core;
@@ -14,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 mod clients;
+mod guard;
 pub mod mux;
 pub use clients::{conn_gone, connect, input};
 
@@ -37,6 +40,23 @@ pub struct Browser {
     pipe: mpsc::UnboundedSender<(Vec<u8>, Option<clients::Credit>)>,
     state: Mutex<clients::Joined>,
     kill: tokio::sync::Notify,
+    /// Who opened it, and whether it shared it with every client of the core.
+    owner: Value,
+    shared: std::sync::atomic::AtomicBool,
+}
+
+impl Browser {
+    /// Refuses `who` unless it opened this browser or the browser is shared.
+    fn admits(&self, who: &Value) -> Result<(), RpcError> {
+        if *who == self.owner || self.shared.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        Err(RpcError::new(
+            "not_shared",
+            format!("browser {:?} belongs to whoever opened it", self.id),
+            "its opener shares it with browser.share",
+        ))
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -80,7 +100,8 @@ pub async fn open(
     caller: Option<&str>,
 ) -> Result<crate::api::BrowserOpenResult, RpcError> {
     checked(id, url)?;
-    if let Some(b) = core.lock().browsers.open.get(id) {
+    if let Some(b) = core.lock().browsers.open.get(id).cloned() {
+        b.admits(&actor(caller))?;
         return Ok(crate::api::BrowserOpenResult { id: b.id.clone(), pid: b.pid, started: false });
     }
     if core.lock().browsers.open.len() >= MAX_BROWSERS {
@@ -95,7 +116,7 @@ pub async fn open(
         std::io::ErrorKind::Unsupported => RpcError::new("unsupported", e.to_string(), "use a Linux or macOS machine"),
         _ => RpcError::new("io", e.to_string(), ""),
     };
-    std::fs::create_dir_all(&profile).map_err(io)?;
+    crate::platform::private_dir(&profile).map_err(io)?;
     let args = vec![
         "--headless=new".into(),
         "--remote-debugging-pipe".into(),
@@ -114,6 +135,8 @@ pub async fn open(
         pipe,
         state: Mutex::default(),
         kill: tokio::sync::Notify::new(),
+        owner: actor(caller),
+        shared: false.into(),
     });
     core.lock().browsers.open.insert(id.into(), browser.clone());
     event(core, id, "opened", actor(caller), json!({"pid": pid}));
@@ -164,6 +187,18 @@ fn ended(core: &Arc<Core>, b: &Arc<Browser>) {
     clients::close_all(b, "the browser ended");
     let _ = std::fs::remove_dir_all(&b.profile);
     event(core, &b.id, "closed", Value::Null, json!({}));
+}
+
+/// `browser.share`: its opener lets every client of the core open and connect to it.
+pub fn share(core: &Core, id: &str, caller: Option<&str>) -> Result<(), RpcError> {
+    let b = core.lock().browsers.open.get(id).cloned();
+    let b = b.ok_or_else(|| RpcError::new("not_found", format!("no browser {id:?} here"), "browser.open starts it"))?;
+    if actor(caller) != b.owner {
+        return Err(RpcError::new("not_shared", format!("only the opener of {id:?} shares it"), ""));
+    }
+    b.shared.store(true, std::sync::atomic::Ordering::Relaxed);
+    event(core, id, "shared", actor(caller), json!({}));
+    Ok(())
 }
 
 /// `browser.close`: ends the browser and every client stream on it.

@@ -905,6 +905,7 @@ pub fn route(core: &Core, method: &str, params: &Value) -> Result<Option<(To, Va
             | "browser.open"
             | "browser.connect"
             | "browser.close"
+            | "browser.share"
             | "browser.list"
     ) {
         let Some(on) = params["on"].as_str().map(String::from) else { return Ok(None) };

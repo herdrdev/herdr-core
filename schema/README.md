@@ -265,14 +265,27 @@ the machine that owns the work, for every client that should see the same page.
 `browser.open {id, url?, on?}` starts the browser for `id` (`HC_BROWSER`,
 else Chromium or Chrome found on that machine) unless it runs, returning
 `{id, pid, started}`. The core speaks to it only over its debugging pipe: no
-port is opened. Its profile lives in the core's state and goes with it.
+port is opened, ever. Its profile is a 0700 folder in the core's state,
+removed when the browser ends. A browser belongs to the actor that opened it
+(the `caller` terminal, else any client of the core without one): another
+actor's `browser.open` or `browser.connect` is refused with kind
+`not_shared` until the opener calls `browser.share {id}`.
 
 `browser.connect {id, on?, caller?}` (framed) returns `{channel, focused}`.
 On the channel, both ways, are CDP messages, each ended by a NUL byte, with
 credit as on a port stream. Each client gets a browser session of its own and
 the core rewrites ids and session ids, so a client sees the browser as if it
 were its only client: it never sees another client's replies or sessions, and
-cannot address them. A client that falls 4 MiB behind is closed with
+cannot address them. Sessions alone are not the boundary: only calls scoped
+to pages pass (`Browser.getVersion` and the page domains; never other
+`Browser.*`, `Storage.*`, `SystemInfo`, new browser contexts, or
+`Target.setAutoAttach` on the browser session), and a target a client created
+(or a popup opened from one) is that client's alone: other clients do not see
+it in `Target.getTargets` or target events, and cannot attach to, activate or
+close it. Targets nobody created through hc, such as the page the browser
+opened with, are shared by the clients it admits. A refused call is answered
+with a CDP error and never reaches the browser. A client's own targets close
+when it leaves. A client that falls 4 MiB behind is closed with
 `{"reason":"fell behind"}`: a CDP stream cannot skip messages. FOCUS 1 on a
 stream says a person is looking through it, FOCUS 0 that they left; `focused`
 tells a client arriving that someone is.
@@ -288,7 +301,7 @@ Unfiltered subscribers receive `browser` events:
 {"jsonrpc":"2.0","method":"event","params":{"seq":51,"type":"browser","data":{"id":"local/tb1/p2","event":"navigated","actor":{"kind":"agent","terminal":"t9"},"url":"http://localhost:3000/"}}}
 ```
 
-`event` is `opened`, `closed`, `connected`, `disconnected`, `navigated` (a
+`event` is `opened`, `shared`, `closed`, `connected`, `disconnected`, `navigated` (a
 client sent `Page.navigate`; with `url`) or `focus` (with `focused`). `actor`
 is `{kind:"agent", terminal}` when the client passed `caller`, else
 `{kind:"client"}`. Events from an added machine carry `machine`. The browser

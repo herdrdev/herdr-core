@@ -171,11 +171,14 @@ methods! { Ctx<'_>;
         "Stop a forward and the connections it carries.",
         errors ["not_found"];
     "browser.open" => browser_open, BrowserOpenParams => BrowserOpenResult,
-        "Start a headless Chromium (HC_BROWSER, else one found here) for an opaque `id` here or on a machine (`on`), spoken to over its debugging pipe: no port is opened. Already running: returned as it is. At most 8 per core. Not on Windows yet.",
-        errors ["invalid_params", "busy", "unsupported", "io", "machine_unknown", "unavailable", "needs_update"];
+        "Start a headless Chromium (HC_BROWSER, else one found here) for an opaque `id` here or on a machine (`on`), spoken to over its debugging pipe: no port is opened. It belongs to the caller (its terminal, else any client of the core): others are refused until it shares it. Already running: returned as it is. At most 8 per core. Not on Windows yet.",
+        errors ["invalid_params", "busy", "unsupported", "io", "not_shared", "machine_unknown", "unavailable", "needs_update"];
     "browser.connect" => browser_connect, BrowserParams => BrowserConnectResult,
-        "Open a stream channel on this framed connection to the browser `id`: NUL-terminated CDP messages both ways, by credit, as if this client were the browser's only one (its own browser session; it sees only sessions it opened). FOCUS 1 on it says a person is looking through it. At most 8 clients per browser; one that falls 4 MiB behind is closed.",
-        errors ["not_found", "busy", "needs_framed", "machine_unknown", "unavailable", "needs_update"];
+        "Open a stream channel on this framed connection to the browser `id`: NUL-terminated CDP messages both ways, by credit, as if this client were the browser's only one: its own browser session, only calls scoped to pages (no Browser.*, Storage.*, SystemInfo or new browser contexts), and targets another client created never shown to it. FOCUS 1 on it says a person is looking through it. Only the opener, unless shared. At most 8 clients per browser; one that falls 4 MiB behind is closed.",
+        errors ["not_found", "busy", "not_shared", "needs_framed", "machine_unknown", "unavailable", "needs_update"];
+    "browser.share" => browser_share, BrowserParams => Empty,
+        "Let every client of the core open and connect to the browser `id`. Only its opener may.",
+        errors ["not_found", "not_shared", "machine_unknown", "unavailable", "needs_update"];
     "browser.close" => browser_close, BrowserParams => Empty,
         "End the browser `id`, every stream on it, and its profile.",
         errors ["not_found", "machine_unknown", "unavailable", "needs_update"];

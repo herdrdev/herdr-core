@@ -876,6 +876,7 @@ pub const API_ONLY: &[&str] = &[
     "browser.open",
     "browser.connect",
     "browser.close",
+    "browser.share",
     "browser.list",
 ];
 

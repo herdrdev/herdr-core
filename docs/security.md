@@ -66,10 +66,12 @@ that asked for them, or with the line to their machine, and each is logged with 
 machine, the port and how long it lasted.
 
 A hosted browser (`browser.open`) opens no debugging port: the core holds its
-pipe, so only the core's clients reach it. Its clients see each other's pages,
-as people sharing one browser do; they do not see each other's CDP sessions.
-Its profile (cookies, storage) is kept in core state while it runs and
-removed when it ends.
+pipe, so only the core's clients reach it, and only the actor that opened it
+until that actor shares it. Clients it admits share the page it opened with,
+as people sharing one browser do, but each gets only page-scoped calls: no
+browser-wide `Browser.*`, `Storage.*` or `SystemInfo` call, no new browser
+context, and no target another client created. Its profile (cookies,
+storage) is a 0700 folder in core state while it runs, removed when it ends.
 
 ## State and endpoints
 

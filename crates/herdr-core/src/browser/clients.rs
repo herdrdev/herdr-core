@@ -67,6 +67,7 @@ pub fn connect(
         .get(id)
         .cloned()
         .ok_or_else(|| RpcError::new("not_found", format!("no browser {id:?} here"), "browser.open starts it"))?;
+    b.admits(&actor(caller))?;
     let mut j = lock(&b.state);
     if j.clients.len() >= MAX_CLIENTS {
         return Err(RpcError::new("busy", format!("{MAX_CLIENTS} clients are on {id:?}"), "close one first"));

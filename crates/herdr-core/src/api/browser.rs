@@ -71,6 +71,11 @@ pub(super) async fn browser_connect(call: Ctx<'_>, p: BrowserParams) -> Result<B
     crate::browser::connect(call.core, conn, &p.id, p.caller.as_deref())
 }
 
+pub(super) async fn browser_share(call: Ctx<'_>, p: BrowserParams) -> Result<Empty, RpcError> {
+    crate::browser::share(call.core, &p.id, p.caller.as_deref())?;
+    Ok(Empty {})
+}
+
 pub(super) async fn browser_close(call: Ctx<'_>, p: BrowserParams) -> Result<Empty, RpcError> {
     crate::browser::close(call.core, &p.id)?;
     Ok(Empty {})

@@ -85,6 +85,11 @@ fn navigation_and_focus_are_stamped_with_who_did_them() {
     let mut f = Framed::open(&s);
     let events = channel(&f.call("events.subscribe", json!({})));
     f.call("browser.open", json!({"id": "pane"}));
+    let refused = f.call("browser.connect", json!({"id": "pane", "caller": "t9"}));
+    assert_eq!(refused["error"]["data"]["kind"], "not_shared", "an agent waits for the opener: {refused}");
+    let not_mine = f.call("browser.share", json!({"id": "pane", "caller": "t9"}));
+    assert_eq!(not_mine["error"]["data"]["kind"], "not_shared", "only the opener shares: {not_mine}");
+    assert!(f.call("browser.share", json!({"id": "pane"})).get("error").is_none());
     let agent = channel(&f.call("browser.connect", json!({"id": "pane", "caller": "t9"})));
     let person = channel(&f.call("browser.connect", json!({"id": "pane"})));
     cdp(&mut f, agent, json!({"id": 4, "method": "Page.navigate", "params": {"url": "http://example.test/"}}));
@@ -100,10 +105,19 @@ fn navigation_and_focus_are_stamped_with_who_did_them() {
 
 #[test]
 fn closing_a_browser_ends_its_streams_and_forgets_its_profile() {
+    use std::os::unix::fs::PermissionsExt;
     let mut s = Session::new();
     with_fake_browser(&mut s);
+    let args = s.root.join("browser-args.json");
+    s.env.push(("FAKE_BROWSER_ARGS".into(), args.display().to_string()));
     let mut f = Framed::open(&s);
     f.call("browser.open", json!({"id": "pane"}));
+    wait_until("the browser starts", || std::fs::read(&args).is_ok_and(|a| !a.is_empty()));
+    let argv: Vec<String> = serde_json::from_slice(&std::fs::read(&args).unwrap()).unwrap();
+    assert!(argv.contains(&"--remote-debugging-pipe".to_string()), "{argv:?}");
+    assert!(!argv.iter().any(|a| a.contains("remote-debugging-port")), "never a debugging port: {argv:?}");
+    let profile = argv.iter().find_map(|a| a.strip_prefix("--user-data-dir=")).unwrap().to_string();
+    assert_eq!(std::fs::metadata(&profile).unwrap().permissions().mode() & 0o777, 0o700);
     let a = channel(&f.call("browser.connect", json!({"id": "pane"})));
     assert!(f.call("browser.close", json!({"id": "pane"})).get("error").is_none());
     loop {
@@ -118,6 +132,7 @@ fn closing_a_browser_ends_its_streams_and_forgets_its_profile() {
         profiles.flat_map(|d| d.path().join("browsers").read_dir().into_iter().flatten()).next().is_none(),
         "the profile went with it"
     );
+    assert!(!std::path::Path::new(&profile).exists(), "the profile is gone");
     let missing = f.call("browser.connect", json!({"id": "pane"}));
     assert_eq!(missing["error"]["data"]["kind"], "not_found");
 }
