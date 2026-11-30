@@ -904,6 +904,10 @@ pub fn route(core: &Core, method: &str, params: &Value) -> Result<Option<(To, Va
             | "doc.get"
             | "doc.set"
             | "net.connect"
+            | "browser.open"
+            | "browser.connect"
+            | "browser.close"
+            | "browser.list"
     ) {
         let Some(on) = params["on"].as_str().map(String::from) else { return Ok(None) };
         params.as_object_mut().map(|p| p.remove("on"));

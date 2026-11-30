@@ -25,18 +25,22 @@ pub const FEATURES: &[&str] = &[
     "restart_environment",
     "put_chunks",
     "net",
+    "browser",
 ];
 pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
 pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM"];
 
+mod browser;
 mod doc;
 mod net;
 mod put;
 mod run;
 mod types;
+use browser::*;
 use doc::*;
 use net::*;
+pub use browser::{BrowserConnectResult, BrowserInfo, BrowserListResult, BrowserOpenResult};
 pub use net::{NetConnectResult, NetForwardParams, NetForwardResult, NetPortParams, NetUnforwardParams};
 use put::*;
 pub use put::{begin_read, forget_puts};
@@ -166,6 +170,18 @@ methods! { Ctx<'_>;
     "net.unforward" => net_unforward, NetUnforwardParams => Empty,
         "Stop a forward and the connections it carries.",
         errors ["not_found"];
+    "browser.open" => browser_open, BrowserOpenParams => BrowserOpenResult,
+        "Start a headless Chromium (HC_BROWSER, else one found here) for an opaque `id` here or on a machine (`on`), spoken to over its debugging pipe: no port is opened. Already running: returned as it is. At most 8 per core. Not on Windows yet.",
+        errors ["invalid_params", "busy", "unsupported", "io", "machine_unknown", "unavailable", "needs_update"];
+    "browser.connect" => browser_connect, BrowserParams => BrowserConnectResult,
+        "Open a stream channel on this framed connection to the browser `id`: NUL-terminated CDP messages both ways, by credit, as if this client were the browser's only one (its own browser session; it sees only sessions it opened). FOCUS 1 on it says a person is looking through it. At most 8 clients per browser; one that falls 4 MiB behind is closed.",
+        errors ["not_found", "busy", "needs_framed", "machine_unknown", "unavailable", "needs_update"];
+    "browser.close" => browser_close, BrowserParams => Empty,
+        "End the browser `id`, every stream on it, and its profile.",
+        errors ["not_found", "machine_unknown", "unavailable", "needs_update"];
+    "browser.list" => browser_list, BrowserListParams => BrowserListResult,
+        "Browsers this core (or a machine, `on`) hosts.",
+        errors ["machine_unknown", "unavailable", "needs_update"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
         "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
         errors ["not_found", "machine_unknown"];

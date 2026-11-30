@@ -171,7 +171,7 @@ async fn carry_one(core: Arc<Core>, mut stream: Box<dyn Duplex>, port: u16, ther
     };
     // A connection of our own: the line relays the stream there to it as to any client.
     let conn = Arc::new(Conn::default());
-    if let Ok(reply) = crate::remote::pipe(&core, &conn, &m, json!({"port": port})).await {
+    if let Ok(reply) = crate::remote::pipe(&core, &conn, &m, "net.connect", json!({"port": port})).await {
         let here = reply["channel"].as_u64().unwrap_or_default() as u32;
         conn.with(|out| out.resume(here));
         relay(&core, &conn, here, stream).await;

@@ -528,3 +528,35 @@ pub mod signal {
 #[cfg(test)]
 #[path = "environment_tests.rs"]
 mod environment_tests;
+
+/// A browser's CDP replies and the commands sent to it (`spawn_cdp_pipe`).
+pub type CdpReplies = std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>;
+pub type CdpCommands = std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>;
+
+/// Windows has no fds 3 and 4 to hand a browser; the browser host is Unix-only for now.
+#[cfg(windows)]
+pub fn spawn_cdp_pipe(
+    _program: &std::path::Path,
+    _args: &[String],
+) -> std::io::Result<(tokio::process::Child, CdpReplies, CdpCommands)> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "the browser host does not run on Windows yet"))
+}
+
+/// The browser hc hosts: `HC_BROWSER`, else Chromium or Chrome where this OS keeps them.
+pub fn browser_program() -> Option<std::path::PathBuf> {
+    if let Some(program) = std::env::var_os("HC_BROWSER") {
+        return Some(program.into());
+    }
+    #[cfg(target_os = "macos")]
+    for app in [
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ] {
+        if std::path::Path::new(app).is_file() {
+            return Some(app.into());
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    let names = ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"];
+    names.iter().flat_map(|name| std::env::split_paths(&path).map(move |dir| dir.join(name))).find(|p| p.is_file())
+}

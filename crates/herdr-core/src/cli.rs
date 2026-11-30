@@ -873,6 +873,10 @@ pub const API_ONLY: &[&str] = &[
     "terminal.put_abort",
     "net.connect",
     "net.unforward",
+    "browser.open",
+    "browser.connect",
+    "browser.close",
+    "browser.list",
 ];
 
 #[cfg(test)]

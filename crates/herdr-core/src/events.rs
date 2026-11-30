@@ -85,6 +85,8 @@ pub(crate) enum Target<'a> {
     Doc {
         name: &'a str,
     },
+    /// A browser this core hosts: heard by subscribers that filter nothing.
+    Browser,
 }
 
 fn record(t: &Terminal) -> Value {
@@ -184,6 +186,11 @@ impl Core {
         self.deliver_event(st, params, Target::Doc { name });
     }
 
+    /// A browser opened, closed, connected, navigated or was focused (`browser.rs`).
+    pub fn browser_event(&self, st: &mut State, data: Value) {
+        self.deliver_event(st, json!({"type": "browser", "data": data}), Target::Browser);
+    }
+
     fn deliver_event(&self, st: &mut State, mut params: Value, target: Target<'_>) {
         st.events.seq += 1;
         params["seq"] = st.events.seq.into();
@@ -205,6 +212,7 @@ impl Core {
                     (was.is_some() && sub.filter.wants_terminals() && sub.filter.matches(record)).then_some(record),
                 ),
                 Target::Doc { name } => (sub.filter.wants_doc(name), false, None),
+                Target::Browser => (sub.filter.docs.is_empty() && sub.filter.all_terminals(), false, None),
             };
             if !now && !before {
                 return true;

@@ -264,6 +264,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     core.detach(&conn, None);
     crate::remote::conn_gone(&core, &conn);
     crate::net::conn_gone(&core, &conn);
+    crate::browser::conn_gone(&core, &conn);
     crate::remote::peer_left(&core, &conn);
     conn.gone.store(true, std::sync::atomic::Ordering::SeqCst);
     let key = crate::remote::conn_key(&conn);
@@ -374,7 +375,8 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
     while let Some((channel, kind, payload)) = wire::read_frame(read).await? {
         if channel != 0
             && (crate::remote::relay_in(core, conn, channel, kind, &payload)
-                || crate::net::input(core, conn, channel, kind, &payload))
+                || crate::net::input(core, conn, channel, kind, &payload)
+                || crate::browser::input(core, conn, channel, kind, &payload))
         {
             continue;
         }
@@ -536,8 +538,8 @@ async fn handle(
                 "send hello with framed: true first, or use `hc attach`",
             )),
         },
-        Ok(Some((crate::remote::To::Machine(machine), params))) if method == "net.connect" => match conn {
-            Some(conn) => crate::remote::pipe(core, conn, &machine, params).await,
+        Ok(Some((crate::remote::To::Machine(machine), params))) if matches!(method, "net.connect" | "browser.connect") => match conn {
+            Some(conn) => crate::remote::pipe(core, conn, &machine, method, params).await,
             None => Err(crate::net::needs_framed()),
         },
         Ok(Some((to, params))) => crate::remote::forward_to(core, &to, method, params).await,

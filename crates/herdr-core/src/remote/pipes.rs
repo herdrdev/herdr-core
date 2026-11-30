@@ -25,14 +25,15 @@ fn needs(line: &Line, m: &Machine, feature: &str) -> Result<(), RpcError> {
     ))
 }
 
-/// Opens `net.connect` there and relays its channel to a new channel on `conn`.
-pub async fn pipe(core: &Core, conn: &Arc<Conn>, m: &Machine, params: Value) -> Result<Value, RpcError> {
+/// Opens a byte stream there (`net.connect`, `browser.connect`) and relays
+/// its channel to a new channel on `conn`.
+pub async fn pipe(core: &Core, conn: &Arc<Conn>, m: &Machine, method: &str, params: Value) -> Result<Value, RpcError> {
     let line = line(core, m).await?;
-    needs(&line, m, "net")?;
+    needs(&line, m, method.split('.').next().unwrap_or_default())?;
     let here = conn.new_channel();
     conn.with(|out| out.open_paused(here));
-    let deadline = deadline_for(core, "net.connect", &params);
-    match line.call_into(&m.name, "net.connect", params, Some(((conn.clone(), here), false)), deadline).await {
+    let deadline = deadline_for(core, method, &params);
+    match line.call_into(&m.name, method, params, Some(((conn.clone(), here), false)), deadline).await {
         Ok(mut r) => {
             let there = r["channel"].as_u64().unwrap_or_default() as u32;
             conn.outbox().set_relayed(here, true);
