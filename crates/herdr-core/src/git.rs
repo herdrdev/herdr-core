@@ -32,6 +32,8 @@ pub enum Grant {
     Checkout,
     #[serde(rename = "git.worktree.remove")]
     WorktreeRemove,
+    #[serde(rename = "git.discard")]
+    Discard,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]

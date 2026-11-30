@@ -58,6 +58,14 @@ pub struct GitPathsParams {
     pub paths: Vec<String>,
 }
 
+#[derive(Serialize, JsonSchema)]
+pub struct GitDiscard {
+    /// A ref keeping what was dropped (`refs/herdr/discarded/<utc>-<id>`):
+    /// `git restore --source=<saved> -- <path>` brings a file back.
+    pub saved: String,
+    pub status: GitStatus,
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct GitCommitParams {
     #[serde(flatten)]

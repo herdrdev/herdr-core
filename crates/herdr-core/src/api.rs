@@ -167,9 +167,9 @@ methods! { Ctx<'_>;
     "git.unstage" => git_unstage, GitPathsParams => GitStatus,
         "Take these paths out of the index; the work tree keeps them.",
         errors ["invalid_params", "not_found", "git_failed", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
-    "git.discard" => git_discard, GitPathsParams => GitStatus,
-        "Put these paths back as the index has them, dropping their changes in the work tree. Cannot be undone; untracked files stay.",
-        errors ["invalid_params", "not_found", "git_failed", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
+    "git.discard" => git_discard, GitPathsParams => GitDiscard,
+        "Put these paths back as the index has them, dropping their changes in the work tree; untracked files stay. What was dropped is first kept under the ref the answer names (`saved`). An agent needs the person's `git.discard` grant.",
+        errors ["invalid_params", "not_found", "git_failed", "needs_grant", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
     "git.commit" => git_commit, GitCommitParams => GitCommit,
         "Commit what is staged (or only `paths`) with this message, hooks included. An agent needs the person's `git.commit` grant for the repository.",
         errors ["invalid_params", "not_found", "git_failed", "needs_grant", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
@@ -192,7 +192,7 @@ methods! { Ctx<'_>;
         "What the person lets agents do in this repository (shared by its worktrees, kept across restarts).",
         errors ["invalid_params", "not_found", "git_failed", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
     "grant.set" => grant_set, GrantSetParams => Grants,
-        "Set what agents may do in this repository: `git.commit`, `git.checkout`, `git.worktree.remove`; empty takes all back. Refused from a terminal: only a person grants.",
+        "Set what agents may do in this repository: `git.commit`, `git.checkout`, `git.worktree.remove`, `git.discard`; empty takes all back. Refused from a terminal: only a person grants.",
         errors ["invalid_params", "not_found", "git_failed", "protected", "internal", "machine_unknown", "unavailable", "needs_update"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
         "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",

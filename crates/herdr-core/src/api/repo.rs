@@ -6,6 +6,7 @@ use super::*;
 use crate::git::{self as decide, Grant};
 use std::path::Path;
 
+mod discard;
 mod grants;
 mod types;
 pub use types::*;
@@ -34,9 +35,32 @@ struct Out {
 }
 
 async fn git(core: Ctx<'_>, cwd: &str, args: &[&str], input: Option<&[u8]>, secs: f64) -> Result<Out, RpcError> {
+    run_git(core, cwd, args, &[], input, secs).await
+}
+
+/// Git with more environment (a scratch index, an identity), as a write.
+async fn git_in(
+    core: Ctx<'_>,
+    cwd: &str,
+    args: &[&str],
+    extra: &[(String, String)],
+    input: Option<&[u8]>,
+) -> Result<Out, RpcError> {
+    run_git(core, cwd, args, extra, input, WRITE_S).await
+}
+
+async fn run_git(
+    core: Ctx<'_>,
+    cwd: &str,
+    args: &[&str],
+    extra: &[(String, String)],
+    input: Option<&[u8]>,
+    secs: f64,
+) -> Result<Out, RpcError> {
     let fixed = ["git", "--no-pager", "-c", "core.quotepath=off", "-c", "color.ui=false"];
     let argv = fixed.iter().chain(args).map(|a| a.to_string()).collect();
-    let env = ENV.iter().map(|(k, v)| Label(k.to_string(), v.to_string())).collect();
+    let own = ENV.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+    let env = own.chain(extra.iter().cloned()).map(|(k, v)| Label(k, v)).collect();
     let p = ExecParams {
         argv,
         line: None,
@@ -147,8 +171,14 @@ pub(super) async fn git_unstage(core: Ctx<'_>, p: GitPathsParams) -> Result<GitS
     on_paths(core, &p, &["reset", "-q"]).await
 }
 
-pub(super) async fn git_discard(core: Ctx<'_>, p: GitPathsParams) -> Result<GitStatus, RpcError> {
-    on_paths(core, &p, &["restore", "--worktree"]).await
+pub(super) async fn git_discard(core: Ctx<'_>, p: GitPathsParams) -> Result<GitDiscard, RpcError> {
+    let paths = decide::paths(&p.paths)?;
+    let repo = repo(core, &p.at).await?;
+    granted(core, &repo, Grant::Discard, p.at.caller.as_deref()).await?;
+    let saved = discard::save(core, &repo, &paths).await?;
+    let argv: Vec<&str> = ["restore", "--worktree", "--"].into_iter().chain(paths).collect();
+    git(core, &repo.root, &argv, None, WRITE_S).await?;
+    Ok(GitDiscard { saved, status: status(core, &repo).await? })
 }
 
 pub(super) async fn git_commit(core: Ctx<'_>, p: GitCommitParams) -> Result<GitCommit, RpcError> {

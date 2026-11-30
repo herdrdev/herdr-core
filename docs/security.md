@@ -14,7 +14,7 @@ Templates are shell commands and opening instructions, not isolation rules.
 
 Do not run core as root or as an administrator unless you intend to give its clients that access.
 A status of blocked can prevent a normal send, but it is not an access boundary against another client.
-The same holds for git grants: core refuses an agent's commit, checkout or worktree removal without the person's grant,
+The same holds for git grants: core refuses an agent's commit, checkout, discard or worktree removal without the person's grant,
 but the caller names itself, and any client can run git through `machine.exec`.
 A grant keeps well-behaved agents and apps to the person's choice; it does not contain a hostile one.
 

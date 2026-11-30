@@ -236,10 +236,15 @@ with `limited: true`. A git that refuses (a dirty worktree, nothing staged)
 fails with kind `git_failed` and git's own words; a folder outside any work
 tree fails with `not_found`. These methods are API-only, with no CLI verb.
 
+Before any discard, from anyone, core commits what the named paths hold in
+the work tree, with a scratch index (the person's index is untouched) and
+HEAD as parent, under `refs/herdr/discarded/<utc time>-<id>`, and answers
+`{saved, status}`. To undo a discard: `git restore --source=<saved> -- <path>`.
+These refs are kept until someone deletes them (`git update-ref -d <saved>`).
+
 A caller that is a terminal (`caller` names one, as hc's CLI does inside a
-terminal) is an agent. An agent may read, stage, unstage, discard and add
-worktrees, but `git.commit`, `git.checkout` and `git.worktree.remove` need the
-person's grant for that repository, else they fail with kind `needs_grant`
+terminal) is an agent. An agent may read, stage, unstage and add worktrees, but `git.commit`, `git.checkout`, `git.worktree.remove` and
+`git.discard` need the person's grant for that repository, else they fail with kind `needs_grant`
 and change nothing. `grant.set {folder, grants}` sets the list (empty takes
 it back) and is refused with `protected` when the caller is a terminal;
 `grant.get {folder}` reads it. Grants belong to the repository, so its
