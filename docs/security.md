@@ -65,6 +65,12 @@ refuses a `private` forward on 127.0.0.1. Forwards end with `net.unforward`, wit
 that asked for them, or with the line to their machine, and each is logged with who asked, the
 machine, the port and how long it lasted.
 
+A hosted browser (`browser.open`) opens no debugging port: the core holds its
+pipe, so only the core's clients reach it. Its clients see each other's pages,
+as people sharing one browser do; they do not see each other's CDP sessions.
+Its profile (cookies, storage) is kept in core state while it runs and
+removed when it ends.
+
 ## State and endpoints
 
 | Item | Default |

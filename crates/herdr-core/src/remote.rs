@@ -38,7 +38,7 @@ pub use pipes::{Piped, carries, pipe};
 use run::forward_once;
 #[cfg(test)]
 use viewers::automatic_input;
-use viewers::{RESIZE_LOST, negotiate_resize, reattach};
+use viewers::{RESIZE_LOST, lost_notice, negotiate_resize, reattach};
 pub use viewers::{Relayed, attach, conn_gone, relay_in};
 
 #[cfg(test)]
@@ -511,14 +511,6 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     // Killed, not waited for: a Mac core once never heard the old ssh had
     // died and stayed "connecting" for good. It is reaped in the background.
     let _ = d.child.start_kill();
-}
-
-/// CAN first: the line may have dropped mid-sequence, which would swallow this.
-fn lost_notice(machine: &str, cols: u64) -> String {
-    // Machine names are ASCII, so each byte of the notice takes one cell.
-    let full = format!("[line to {machine} lost; reconnecting...]");
-    let text = [full.as_str(), "[line lost]", "lost"].into_iter().find(|s| s.len() as u64 <= cols).unwrap_or("!");
-    format!("\x18\r\x1b[0m\x1b[2K{text}")
 }
 
 /// A machine's terminals now (after a connect, or after it says we missed

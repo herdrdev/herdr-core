@@ -256,6 +256,44 @@ whose hc lacks `net` answers `needs_update`. `hc net forward PORT --on
 MACHINE` holds one forward open until it is interrupted; the other two are
 API-only.
 
+## Browsers
+
+Cores that advertise `browser` in `hello.features` host headless Chromium
+browsers by an opaque `id` (a client's pane address; hc keeps no layout), on
+the machine that owns the work, for every client that should see the same page.
+
+`browser.open {id, url?, on?}` starts the browser for `id` (`HC_BROWSER`,
+else Chromium or Chrome found on that machine) unless it runs, returning
+`{id, pid, started}`. The core speaks to it only over its debugging pipe: no
+port is opened. Its profile lives in the core's state and goes with it.
+
+`browser.connect {id, on?, caller?}` (framed) returns `{channel, focused}`.
+On the channel, both ways, are CDP messages, each ended by a NUL byte, with
+credit as on a port stream. Each client gets a browser session of its own and
+the core rewrites ids and session ids, so a client sees the browser as if it
+were its only client: it never sees another client's replies or sessions, and
+cannot address them. A client that falls 4 MiB behind is closed with
+`{"reason":"fell behind"}`: a CDP stream cannot skip messages. FOCUS 1 on a
+stream says a person is looking through it, FOCUS 0 that they left; `focused`
+tells a client arriving that someone is.
+
+`browser.close {id}` ends the browser and every stream on it
+(`{"reason":"the browser ended"}`); `browser.list {on?}` lists them.
+A core runs at most 8 browsers, each with at most 8 clients, and takes one CDP
+message of at most 16 MiB.
+
+Unfiltered subscribers receive `browser` events:
+
+```
+{"jsonrpc":"2.0","method":"event","params":{"seq":51,"type":"browser","data":{"id":"local/tb1/p2","event":"navigated","actor":{"kind":"agent","terminal":"t9"},"url":"http://localhost:3000/"}}}
+```
+
+`event` is `opened`, `closed`, `connected`, `disconnected`, `navigated` (a
+client sent `Page.navigate`; with `url`) or `focus` (with `focused`). `actor`
+is `{kind:"agent", terminal}` when the client passed `caller`, else
+`{kind:"client"}`. Events from an added machine carry `machine`. The browser
+host does not run on Windows yet (`unsupported`).
+
 ## Status
 
 A terminal's status is whatever its program reported through OSC 7501, the
