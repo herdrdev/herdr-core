@@ -470,8 +470,16 @@ mod tests {
     /// their own that is on the search list only while this runs.
     #[test]
     fn quoterms_own_certificate_is_taken_and_any_other_self_signed_one_refused() {
-        let root = std::env::temp_dir().join(format!("hc-cert-{}", super::super::random_hex()));
-        std::fs::create_dir_all(&root).unwrap();
+        /// Throwaway signing keys: gone when the test ends, failed or not.
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!("hc-cert-{}", super::super::random_hex())));
+        let root = &scratch.0;
+        std::fs::create_dir_all(root).unwrap();
         let script = format!(
             r#"set -euo pipefail
 cd "{root}"
@@ -511,7 +519,6 @@ done
         assert!(verify_with(&root.join("ours"), true, &pin).is_ok(), "Quoterm's certificate, from Quoterm's feed");
         assert!(verify_with(&root.join("theirs"), true, &pin).is_err(), "another self-signed certificate");
         assert!(verify_with(&root.join("ours"), false, &pin).is_err(), "Herdr's feed wants Herdr's Developer ID");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

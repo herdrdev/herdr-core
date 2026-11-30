@@ -35,6 +35,8 @@ fn the_bundle_is_shown_as_quoterm_core_but_keeps_herdrs_identity() {
         assert!(plist.contains(kept), "{kept}");
     }
     assert!(!plist.contains("Herdr"), "a usage description still names Herdr");
+    let skill = include_str!("../src/SKILL.md");
+    assert!(skill.contains("privacy requests from terminal programs belong to Quoterm Core"), "SKILL.md");
 }
 
 struct Scratch {
@@ -230,6 +232,44 @@ fn release_builds_get_quoterms_certificate_only_from_tags() {
             )),
             "{secret}"
         );
+    }
+}
+
+/// The tag's check reads the pin from the code; an ad-hoc build, or one
+/// signed by another certificate, fails it.
+#[test]
+fn a_tag_fails_unless_signed_as_meant() {
+    let workflow = std::fs::read_to_string(format!("{ROOT}/.github/workflows/release.yml")).unwrap();
+    for target in ["Herdr Core.app", "herdr-core"] {
+        assert!(
+            workflow
+                .contains(&format!("scripts/mac-check-signature 'target/${{{{ matrix.target }}}}/release/{target}'")),
+            "{target}"
+        );
+    }
+    let source = std::fs::read_to_string(format!("{ROOT}/crates/herdr-core/src/platform/macos_bundle.rs")).unwrap();
+    let pin = Command::new(format!("{ROOT}/scripts/mac-check-signature")).arg("--pin").output().unwrap();
+    let pin = String::from_utf8(pin.stdout).unwrap();
+    assert_eq!(pin.trim().len(), 40);
+    assert!(source.contains(&format!("pub const QUOTERM_CERTIFICATE: &str = \"{}\";", pin.trim())), "{pin}");
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let s = Scratch::new();
+    let bin = s.root.join("herdr-core");
+    std::fs::copy("/bin/ls", &bin).unwrap();
+    let signed =
+        Command::new("codesign").args(["--force", "--sign", "-", "--identifier", "dev.herdr.core"]).arg(&bin).status();
+    assert!(signed.unwrap().success());
+    for developer_id in [false, true] {
+        let mut check = Command::new(format!("{ROOT}/scripts/mac-check-signature"));
+        check.arg(&bin).env_remove("APPLE_CERTIFICATE_P12");
+        if developer_id {
+            check.env("APPLE_CERTIFICATE_P12", "set");
+        }
+        let out = check.output().unwrap();
+        assert!(!out.status.success(), "an ad-hoc build passed (developer id: {developer_id})");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not signed as a Quoterm release"), "{out:?}");
     }
 }
 

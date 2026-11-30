@@ -1,0 +1,27 @@
+#!/bin/bash
+# A tagged macOS release must carry the signature it is meant to: a Developer
+# ID when the release environment has one (APPLE_CERTIFICATE_P12), else
+# Quoterm's own certificate, exactly the one the core pins
+# (macos_bundle::QUOTERM_CERTIFICATE, read from the code, never a copy).
+# Never a silent ad-hoc build or another certificate.
+#
+#   scripts/mac-check-signature <Herdr Core.app or herdr-core>
+#   scripts/mac-check-signature --pin      (prints the pin it checks)
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+pin=$(sed -n 's/^pub const QUOTERM_CERTIFICATE: &str = "\([0-9a-f]\{40\}\)";$/\1/p' "$root/crates/herdr-core/src/platform/macos_bundle.rs")
+[[ ${#pin} == 40 ]] || { echo "mac-check-signature: no QUOTERM_CERTIFICATE in macos_bundle.rs" >&2; exit 1; }
+target=${1:?usage: mac-check-signature <Herdr Core.app or herdr-core> | --pin}
+if [[ $target == --pin ]]; then
+  echo "$pin"
+  exit 0
+fi
+if [[ -n ${APPLE_CERTIFICATE_P12:-} ]]; then
+  requirement='=identifier "dev.herdr.core" and anchor apple generic'
+else
+  requirement="=identifier \"dev.herdr.core\" and certificate leaf = H\"$pin\""
+fi
+codesign --verify --strict -R "$requirement" "$target" || {
+  echo "mac-check-signature: $target is not signed as a Quoterm release ($requirement)" >&2
+  exit 1
+}

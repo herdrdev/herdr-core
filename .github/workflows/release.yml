@@ -94,6 +94,16 @@ jobs:
           else echo "::notice::no certificate: ad-hoc signed, not notarized"; fi
           scripts/mac-sign 'target/${{ matrix.target }}/release/Herdr Core.app'
           scripts/mac-sign 'target/${{ matrix.target }}/release/herdr-core'
+      # A tag never ships a build signed otherwise than meant (a silent ad-hoc
+      # one when a secret is missing, another certificate): the core would
+      # refuse it, or macOS would ask for privacy access again.
+      - name: Check the release signature
+        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+        run: |
+          scripts/mac-check-signature 'target/${{ matrix.target }}/release/Herdr Core.app'
+          scripts/mac-check-signature 'target/${{ matrix.target }}/release/herdr-core'
       - name: Notarize macOS bundle and standalone executable
         if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag'
         env:
