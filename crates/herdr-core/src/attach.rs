@@ -338,7 +338,7 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
     })
 }
 
-fn read_frame(r: &mut impl Read) -> Option<(u32, u8, Vec<u8>)> {
+pub(crate) fn read_frame(r: &mut impl Read) -> Option<(u32, u8, Vec<u8>)> {
     let mut header = [0u8; wire::HEADER];
     r.read_exact(&mut header).ok()?;
     let (channel, kind, len) = wire::decode_header(&header).ok()?;

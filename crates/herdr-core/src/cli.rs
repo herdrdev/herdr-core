@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use std::io::{IsTerminal, Read};
 
 mod file;
-mod net;
 mod machine;
+mod net;
 mod output;
 mod run;
 mod server;

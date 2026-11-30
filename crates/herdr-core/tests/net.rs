@@ -37,7 +37,7 @@ fn take(f: &mut Framed, channel: u32, want: usize) -> Vec<u8> {
     let mut got = Vec::new();
     while got.len() < want {
         let (ch, kind, payload) = f.read(Duration::from_secs(10)).expect("stream bytes");
-        if ch != channel {
+        if ch != channel || kind == wire::CREDIT {
             continue;
         }
         assert_eq!(kind, wire::DATA, "the stream ended after {} of {want} bytes", got.len());

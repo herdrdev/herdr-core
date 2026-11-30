@@ -9,7 +9,8 @@ pub type Piped = HashMap<(usize, u32), (Arc<Line>, u32)>;
 
 /// Fails unless the core at the end of `m`'s line carries `feature`.
 pub async fn carries(core: &Core, m: &Machine, feature: &str) -> Result<(), RpcError> {
-    needs(&line(core, m).await?, m, feature)
+    let line = line(core, m).await?;
+    needs(&line, m, feature)
 }
 
 fn needs(line: &Line, m: &Machine, feature: &str) -> Result<(), RpcError> {

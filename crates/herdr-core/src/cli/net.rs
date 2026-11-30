@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::api::NetPortParams;
+use crate::wire;
 use std::io::{BufRead, BufReader, Write};
 
 #[derive(Subcommand)]
@@ -17,7 +18,9 @@ pub(super) fn net(paths: &Paths, action: NetCmd) -> Result<(), RpcError> {
     let lost = |e: std::io::Error| RpcError::new("unavailable", format!("lost the core: {e}"), "");
     let mut reader = BufReader::new(stream.try_clone().map_err(lost)?);
     let mut writer = stream;
-    writer.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n").map_err(lost)?;
+    writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n")
+        .map_err(lost)?;
     reader.read_line(&mut String::new()).map_err(lost)?;
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "net.forward", "params": p});
     writer.write_all(&wire::encode(0, wire::DATA, req.to_string().as_bytes())).map_err(lost)?;

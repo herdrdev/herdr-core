@@ -434,6 +434,38 @@ Options:
   -h, --help  Print help
 ```
 
+## hc net
+
+```text
+Carry a port on a machine's loopback here
+
+Usage: hc net [OPTIONS] <COMMAND>
+
+Commands:
+  forward  Serve a port on a machine's loopback here until interrupted: prints its local URL
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc net forward
+
+```text
+Serve a port on a machine's loopback here until interrupted: prints its local URL
+
+Usage: hc net forward [OPTIONS] <PORT>
+
+Arguments:
+  <PORT>  The port on that machine's loopback (127.0.0.1, then ::1)
+
+Options:
+      --json          JSON output even in a terminal
+      --on <MACHINE>  On another machine (see `hc machine ls`)
+  -h, --help          Print help
+```
+
 ## hc put
 
 ```text

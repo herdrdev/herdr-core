@@ -108,7 +108,9 @@ async fn relay(core: &Core, conn: &Arc<Conn>, here: u32, tcp: TcpStream) {
             let woken = conn.wake.notified();
             tokio::pin!(woken);
             woken.as_mut().enable();
-            while let Some(frame) = conn.outbox().next_frame() {
+            loop {
+                let next = conn.outbox().next_frame();
+                let Some(frame) = next else { break };
                 let (_, kind, len) = wire::decode_header(frame[..wire::HEADER].try_into().unwrap()).unwrap_or_default();
                 let payload = &frame[wire::HEADER..wire::HEADER + len];
                 match kind {
