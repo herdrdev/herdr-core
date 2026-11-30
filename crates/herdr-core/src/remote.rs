@@ -878,6 +878,12 @@ pub fn route(core: &Core, method: &str, params: &Value) -> Result<Option<(To, Va
     ) {
         let Some(on) = params["on"].as_str().map(String::from) else { return Ok(None) };
         params.as_object_mut().map(|p| p.remove("on"));
+        // A document writer stamped there must not be mistaken for that core's own terminal.
+        if let Some(caller) =
+            params["caller"].as_str().filter(|c| method == "doc.set" && crate::terminals::parse_id(c).is_some())
+        {
+            params["caller"] = format!("{}/{caller}", core.info.id).into();
+        }
         match named(core, &st, &on)? {
             Some(To::Peer { name, .. }) => return Err(crate::machines::unknown(&st.machines, &name)),
             to => to,

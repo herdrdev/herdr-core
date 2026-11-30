@@ -179,6 +179,34 @@ pub struct DocSetParams {
     /// Current version from doc.get; zero for a name never written.
     pub version: u64,
     pub on: Option<String>,
+    /// Who is writing (`HC_TERMINAL_ID` inside a terminal, else the client's own id); stamped on the version.
+    #[serde(default)]
+    pub caller: Option<String>,
+}
+
+/// Who wrote a document version: an agent in a terminal, or another client.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Actor {
+    Agent {
+        /// Its terminal, as this core names it (`t3`, `rohan/t3`).
+        terminal: String,
+    },
+    Client {
+        /// The id the client gave, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+}
+
+impl Actor {
+    /// A caller that names a terminal is an agent; anything else is a client.
+    pub fn of(caller: Option<String>) -> Actor {
+        match caller {
+            Some(c) if c.rsplit('/').next().and_then(crate::terminals::parse_id).is_some() => Actor::Agent { terminal: c },
+            id => Actor::Client { id },
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -186,6 +214,12 @@ pub struct DocGetResult {
     pub value: serde_json::Value,
     /// Zero when never written. Deletions retain their version.
     pub version: u64,
+    /// Who wrote this version (absent before the first write).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<Actor>,
+    /// When this version was written, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
 }
 
 #[derive(Serialize, JsonSchema)]

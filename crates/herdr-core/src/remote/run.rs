@@ -103,6 +103,16 @@ pub(super) async fn forward_once(core: &Core, m: &Machine, method: &str, mut par
         ),
         _ => e,
     })?;
-    // Document contents are opaque: address-shaped keys belong to the client.
-    Ok(if method.starts_with("doc.") { reply } else { localize(core, &m.name, &[], reply) })
+    // Document contents are opaque: address-shaped keys belong to the client. Only
+    // who wrote it is core's, so only that is named as it is seen from here.
+    Ok(match method.starts_with("doc.") {
+        true => {
+            let mut reply = reply;
+            if let Some(actor) = reply.get_mut("actor") {
+                *actor = localize(core, &m.name, &[], actor.take());
+            }
+            reply
+        }
+        false => localize(core, &m.name, &[], reply),
+    })
 }
