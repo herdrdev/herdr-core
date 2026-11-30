@@ -945,6 +945,36 @@ fn the_folder_a_shell_moves_to_is_seen_and_a_lost_kept_shell_returns_there() {
 }
 
 #[test]
+fn nested_and_wow64_shells_report_live_foreground_metadata() {
+    let s = Session::new();
+    let dir = s.root.join("wow64 target");
+    std::fs::create_dir(&dir).unwrap();
+    let dir_str = dir.display().to_string();
+    let expected = std::fs::canonicalize(&dir).unwrap();
+    let cwd =
+        |t: &str| std::fs::canonicalize(s.json(&["get", t])["foreground"]["cwd"].as_str().unwrap_or_default()).ok();
+
+    let nested = s.bg(&["cmd.exe", "/d", "/c", "cmd.exe", "/d", "/q"]);
+    let outer_pid = s.json(&["get", &nested])["pid"].as_u64().unwrap();
+    s.out(&["send", &nested, &format!("cd /d \"{dir_str}\"")]);
+    wait_until("nested cmd folder", || cwd(&nested).as_ref() == Some(&expected));
+    let fg = s.json(&["get", &nested])["foreground"].clone();
+    assert_ne!(fg["pid"].as_u64(), Some(outer_pid), "inner shell should replace outer launcher: {fg}");
+    assert!(fg["argv"].as_array().is_some_and(|a| a.iter().any(|v| v == "/q")), "{fg}");
+
+    let syswow64 =
+        Path::new(&std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"SysWOW64\cmd.exe");
+    if syswow64.is_file() {
+        let wow = s.bg(&[syswow64.to_str().unwrap(), "/d", "/q"]);
+        s.out(&["send", &wow, &format!("cd /d \"{dir_str}\"")]);
+        wait_until("wow64 cmd folder", || cwd(&wow).as_ref() == Some(&expected));
+        let fg = s.json(&["get", &wow])["foreground"].clone();
+        assert_eq!(fg["name"].as_str().unwrap_or_default().to_ascii_lowercase(), "cmd.exe", "{fg}");
+        assert!(fg["argv"].as_array().is_some_and(|a| a.iter().any(|v| v == "/q")), "{fg}");
+    }
+}
+
+#[test]
 fn programs_get_the_cores_answers_to_their_questions() {
     let conpty = Path::new(BIN).parent().unwrap().join(r"conpty\conpty.dll");
     assert!(
