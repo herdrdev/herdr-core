@@ -404,6 +404,22 @@
         ],
         "type": "object"
       },
+      "GitDiscard": {
+        "properties": {
+          "saved": {
+            "description": "A ref keeping what was dropped (`refs/herdr/discarded/<utc>-<id>`):\n`git restore --source=<saved> -- <path>` brings a file back.",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/GitStatus"
+          }
+        },
+        "required": [
+          "saved",
+          "status"
+        ],
+        "type": "object"
+      },
       "GitFile": {
         "properties": {
           "from": {
@@ -524,7 +540,8 @@
         "enum": [
           "git.commit",
           "git.checkout",
-          "git.worktree.remove"
+          "git.worktree.remove",
+          "git.discard"
         ],
         "type": "string"
       },
@@ -4699,7 +4716,7 @@
       }
     },
     {
-      "description": "Put these paths back as the index has them, dropping their changes in the work tree. Cannot be undone; untracked files stay.",
+      "description": "Put these paths back as the index has them, dropping their changes in the work tree; untracked files stay. What was dropped is first kept under the ref the answer names (`saved`). An agent needs the person's `git.discard` grant.",
       "errors": [
         {
           "code": -32602,
@@ -4721,6 +4738,13 @@
             "kind": "git_failed"
           },
           "message": "git_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_grant"
+          },
+          "message": "needs_grant"
         },
         {
           "code": -32000,
@@ -4805,7 +4829,7 @@
       "result": {
         "name": "result",
         "schema": {
-          "$ref": "#/components/schemas/GitStatus"
+          "$ref": "#/components/schemas/GitDiscard"
         }
       }
     },
@@ -5608,7 +5632,7 @@
       }
     },
     {
-      "description": "Set what agents may do in this repository: `git.commit`, `git.checkout`, `git.worktree.remove`; empty takes all back. Refused from a terminal: only a person grants.",
+      "description": "Set what agents may do in this repository: `git.commit`, `git.checkout`, `git.worktree.remove`, `git.discard`; empty takes all back. Refused from a terminal: only a person grants.",
       "errors": [
         {
           "code": -32602,
