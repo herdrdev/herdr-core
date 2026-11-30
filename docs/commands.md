@@ -40,6 +40,7 @@ No terminal
   file read|write|edit [--on m] <path>
                               a file here or there: print it, write what is piped
                               in, or replace exact text (--old X --new Y)
+  net forward <port> [--on m] a port on m's loopback, here on 127.0.0.1 until ctrl+c
 
 More
   templates                   list templates
