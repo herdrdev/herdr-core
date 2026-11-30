@@ -18,7 +18,7 @@ fn seen(id: u32, pid: u32, ready: bool) -> Seen {
         id,
         address: crate::terminals::address(id),
         live: true,
-        program: Some(Program { pid, started_ms: u64::from(pid), front: pid as i32 }),
+        program: Some(Program { pid, started_ms: u64::from(pid), front: pid as i32, agent: pid as i32 }),
         not_ready: (!ready).then_some("waiting for an agent that reports status"),
     }
 }
@@ -34,7 +34,7 @@ fn deliver(book: &mut Book, id: &str) {
     let mut m = book.message(id).unwrap().clone();
     m.state = Stage::Delivering;
     book.apply(Change { messages: vec![m], ..Default::default() });
-    let change = book.typed(id, Program { pid: 1, started_ms: 1, front: 1 }, 3);
+    let change = book.typed(id, Program { pid: 1, started_ms: 1, front: 1, agent: 1 }, 3);
     book.apply(change);
 }
 
@@ -295,7 +295,10 @@ fn another_agent_starting_in_the_same_program_takes_mail_back_until_it_is_read()
     send(&mut book, OWNER, "t1", "a", None);
     let typed = plan(&mut book, &[seen(1, 10, true)]);
     book.apply(book.typed("m1", typed[0].2, 4));
-    let agent = |front, ready| Seen { program: Some(Program { pid: 10, started_ms: 10, front }), ..seen(1, 10, ready) };
+    let agent = |front, ready| Seen {
+        program: Some(Program { pid: 10, started_ms: 10, front, agent: front }),
+        ..seen(1, 10, ready)
+    };
     assert!(plan(&mut book, &[agent(0, false)]).is_empty(), "its agent left, the shell is in front: wait");
     assert_eq!(state(&book, "m1"), Stage::Delivered);
     assert!(plan(&mut book, &[agent(20, true)]).is_empty());
@@ -317,19 +320,28 @@ fn only_the_agent_that_reported_status_and_is_in_front_is_ready() {
         }))
         .unwrap()
     };
-    let agent = Seen::of(&terminal("claude", 11, true, 2), Some(11));
-    assert_eq!((agent.not_ready, agent.program), (None, Some(Program { pid: 10, started_ms: 5, front: 11 })));
+    let owner = |front, agent| Some(Owner { front, agent });
+    let agent = Seen::of(&terminal("claude", 11, true, 2), owner(11, 11));
+    assert_eq!(
+        (agent.not_ready, agent.program),
+        (None, Some(Program { pid: 10, started_ms: 5, front: 11, agent: 11 }))
+    );
     // Its agent just ended: the last status may still say idle, but the shell would get the text.
     assert_eq!(
-        Seen::of(&terminal("zsh", 10, true, 2), Some(11)).not_ready,
+        Seen::of(&terminal("zsh", 10, true, 2), owner(11, 11)).not_ready,
         Some("a shell is in front: its agent left")
     );
     // A wrapper's `sleep` between two agents (`while :; do claude; sleep 1; done`): status is stale.
-    assert_eq!(Seen::of(&terminal("sleep", 12, true, 2), Some(11)).not_ready, Some("its agent is not in front"));
+    assert_eq!(Seen::of(&terminal("sleep", 12, true, 2), owner(11, 11)).not_ready, Some("its agent is not in front"));
     assert_eq!(
         Seen::of(&terminal("claude", 11, true, 2), None).not_ready,
         Some("waiting to see which program reports status")
     );
+    // A wrapper without job control (`sh loop.sh`) leads the group its agent runs in.
+    let wrapped = |reader| Terminal { agent: reader, ..terminal("loop.sh", 10, true, 2) };
+    assert_eq!(Seen::of(&wrapped(12), owner(10, 12)).not_ready, None);
+    // Its agent died, a stale idle stays, its pause (`sleep`) reads the terminal now.
+    assert_eq!(Seen::of(&wrapped(13), owner(10, 12)).not_ready, Some("its agent is not in front"));
     // A shell where no agent ever ran.
     assert_eq!(
         Seen::of(&terminal("zsh", 10, false, 0), None).not_ready,
@@ -355,11 +367,50 @@ fn another_agent_reporting_in_the_same_shell_takes_mail_back_though_the_shell_ne
 
 #[test]
 fn no_agent_in_front_yet_is_not_another_agent() {
-    let into = Some(Program { pid: 10, started_ms: 5, front: 11 });
-    let now = |front| Program { pid: 10, started_ms: 5, front };
+    let typed = Program { pid: 10, started_ms: 5, front: 11, agent: 11 };
+    let into = Some(typed);
+    let now = |front| Program { pid: 10, started_ms: 5, front, agent: front };
     assert!(!now(11).replaced(into));
     assert!(!now(0).replaced(into), "its shell or a pause in front: wait for the next agent");
     assert!(now(12).replaced(into));
     assert!(Program { pid: 13, ..now(0) }.replaced(into), "another root");
     assert!(now(11).replaced(None));
+    // Without job control the group stays the wrapper's: its agent tells one from the next.
+    assert!(Program { agent: 12, ..now(11) }.replaced(into), "another agent in the same group");
+    assert!(!Program { agent: 0, ..now(11) }.replaced(into), "unknown is not another");
+    assert!(!now(11).replaced(Some(Program { agent: 0, ..typed })), "mail typed before agents were known");
+}
+
+#[test]
+fn passing_your_own_message_on_inside_its_conversation_reads_it() {
+    let mut book = Book::default();
+    let q = send(&mut book, OWNER, "t1", "review x.rs", None);
+    deliver(&mut book, &q.id);
+    let passed = send(&mut book, "t1", "t2", "please review x.rs", Some(&q.id));
+    assert_eq!(passed.thread, q.thread);
+    let q = book.message(&q.id).unwrap().clone();
+    assert_eq!((q.state, q.read_ms), (Stage::Read, Some(1)), "passed on: read, its answer still owed");
+    let (answer, _) = reply(&mut book, "t1", Some(&q.id), "reviewed");
+    assert_eq!((answer.to.as_str(), state(&book, &q.id)), (OWNER, Stage::Answered));
+    // Only the sender's own open mail: joining another's message or a thread reads nothing.
+    let other = send(&mut book, OWNER, "t3", "for t3", None);
+    deliver(&mut book, &other.id);
+    send(&mut book, "t1", "t2", "about t3's", Some(&other.id));
+    send(&mut book, "t1", "t2", "in the thread", Some(&other.thread));
+    assert_eq!(state(&book, &other.id), Stage::Delivered);
+    send(&mut book, "t1", "t2", "once more", Some(&q.id));
+    assert_eq!(state(&book, &q.id), Stage::Answered, "answered stays answered");
+}
+
+#[test]
+fn the_envelope_says_how_to_answer_and_how_to_pass_it_on_in_its_conversation() {
+    let mut book = Book::default();
+    let m = send(&mut book, OWNER, "t1", "hello", None);
+    assert_eq!(
+        envelope(&m, OWNER),
+        "<hc mail=\"m1\" from=\"owner\" thread=\"th1\" reply=\"hc mail reply m1\" \
+         forward=\"hc mail send AGENT TEXT --in m1\">hello</hc>"
+    );
+    let notice = Message { from: NOTICE.into(), ..m };
+    assert!(!envelope(&notice, NOTICE).contains("forward="), "a notice is only acked");
 }

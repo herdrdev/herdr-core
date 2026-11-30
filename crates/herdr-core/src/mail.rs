@@ -67,7 +67,7 @@ impl Stage {
 /// the foreground process that reported status. Either changing means it may
 /// never have read it: the root restarted, or an agent under a shell ended and
 /// another began (`while :; do claude; done` too, where the shell never comes
-/// back in front).
+/// back in front, and where, without job control, it never leaves the group).
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Program {
     pub pid: u32,
@@ -75,6 +75,11 @@ pub struct Program {
     /// The foreground process group that reported its status last (0 where
     /// the OS has no job control to say).
     pub front: i32,
+    /// The process in that group that reads the terminal: the group's leader,
+    /// or the agent a wrapper without job control runs in its own group (0
+    /// where unknown).
+    #[serde(default)]
+    pub agent: i32,
 }
 
 impl Program {
@@ -83,7 +88,10 @@ impl Program {
     /// pause) is not yet another agent.
     pub fn replaced(self, into: Option<Program>) -> bool {
         let Some(into) = into else { return true };
-        (self.pid, self.started_ms) != (into.pid, into.started_ms) || (self.front != 0 && self.front != into.front)
+        let other = |now: i32, then: i32| now != 0 && then != 0 && now != then;
+        (self.pid, self.started_ms) != (into.pid, into.started_ms)
+            || (self.front != 0 && self.front != into.front)
+            || other(self.agent, into.agent)
     }
 }
 
@@ -155,13 +163,23 @@ pub struct Seen {
     pub not_ready: Option<&'static str>,
 }
 
+/// Who reported status last, seen right after: its foreground process group
+/// and the agent in it (`foreground::agent`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub front: i32,
+    pub agent: i32,
+}
+
 impl Seen {
-    /// `owner`: the foreground process group seen right after its last status report.
-    pub fn of(t: &Terminal, owner: Option<i32>) -> Seen {
+    pub fn of(t: &Terminal, owner: Option<Owner>) -> Seen {
         let tracks = crate::platform::foreground_tracks_jobs();
         let owner = owner.filter(|_| tracks);
         let program = match (t.pid, t.program_started_ms) {
-            (Some(pid), Some(started_ms)) => Some(Program { pid, started_ms, front: owner.unwrap_or(0) }),
+            (Some(pid), Some(started_ms)) => {
+                let Owner { front, agent } = owner.unwrap_or(Owner { front: 0, agent: 0 });
+                Some(Program { pid, started_ms, front, agent })
+            }
             _ => None,
         };
         let front = t.foreground.as_ref().map(|f| f.pid);
@@ -174,7 +192,13 @@ impl Seen {
             None => Some("waiting for an agent that reports status"),
             Some(s) if s.state == "blocked" => Some("it is blocked (a person must answer it first)"),
             Some(_) if tracks && owner.is_none() => Some("waiting to see which program reports status"),
-            Some(_) if tracks && front.is_some() && front != owner => Some("its agent is not in front"),
+            Some(_) if tracks && front.is_some() && front != owner.map(|o| o.front) => {
+                Some("its agent is not in front")
+            }
+            // A wrapper without job control: its group is in front, its agent is gone (its pause).
+            Some(_) if tracks && owner.is_some_and(|o| o.agent != 0 && t.agent != 0 && o.agent != t.agent) => {
+                Some("its agent is not in front")
+            }
             Some(_) => None,
         };
         Seen { id: t.id(), address: t.address.clone(), live: t.is_live(), program, not_ready }
@@ -337,6 +361,15 @@ impl Book {
         }
         let message = self.new_message(&change, s.from, s.to, &thread.id, &text, now);
         change.messages.push(message.clone());
+        // Passing your own message on inside its conversation reads it: the answer is still owed.
+        if let Some(mut passed) = s.within.and_then(|id| self.message(id)).filter(|m| m.to == s.from).cloned()
+            && passed.state.open()
+        {
+            passed.state = Stage::Read;
+            passed.read_ms = Some(now);
+            passed.why = None;
+            change.messages.push(passed);
+        }
         Ok((message, change))
     }
 
@@ -568,7 +601,7 @@ pub fn envelope(m: &Message, from: &str) -> String {
     let how = if m.from == NOTICE {
         format!("ack=\"{CLI} mail ack {}\"", m.id)
     } else {
-        format!("reply=\"{CLI} mail reply {}\"", m.id)
+        format!("reply=\"{CLI} mail reply {id}\" forward=\"{CLI} mail send AGENT TEXT --in {id}\"", id = m.id)
     };
     // The text can't open or close a tag of ours, so it can't pose as another message.
     let text =

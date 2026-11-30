@@ -141,9 +141,11 @@ error, exited); inspect its screen.
 
 Mail is the other way to talk: kept until read, typed in again after a
 restart, answered in its own conversation. If you receive
-`<hc mail="m42" ... reply="hc mail reply m42">`, answer with exactly that
-command (`hc mail reply m42 "..."`), or `hc mail ack m42` when no answer is
-needed. "Mail" at the end of this manual has the rest.
+`<hc mail="m42" ... reply="hc mail reply m42" forward="hc mail send AGENT TEXT --in m42">`,
+answer with exactly that command (`hc mail reply m42 "..."`), or `hc mail ack
+m42` when no answer is needed. To hand it to another agent, use the `forward`
+command (`hc mail send reviewer "Check y.rs" --in m42`): the answer comes back
+to you in the same conversation. "Mail" at the end of this manual has the rest.
 
 ## Run programs
 

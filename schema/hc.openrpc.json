@@ -838,8 +838,14 @@
         "type": "object"
       },
       "Program": {
-        "description": "The agent a message was typed into: the terminal's program (its root) and\nthe foreground process that reported status. Either changing means it may\nnever have read it: the root restarted, or an agent under a shell ended and\nanother began (`while :; do claude; done` too, where the shell never comes\nback in front).",
+        "description": "The agent a message was typed into: the terminal's program (its root) and\nthe foreground process that reported status. Either changing means it may\nnever have read it: the root restarted, or an agent under a shell ended and\nanother began (`while :; do claude; done` too, where the shell never comes\nback in front, and where, without job control, it never leaves the group).",
         "properties": {
+          "agent": {
+            "default": 0,
+            "description": "The process in that group that reads the terminal: the group's leader,\nor the agent a wrapper without job control runs in its own group (0\nwhere unknown).",
+            "format": "int32",
+            "type": "integer"
+          },
           "front": {
             "description": "The foreground process group that reported its status last (0 where\nthe OS has no job control to say).",
             "format": "int32",
@@ -4358,11 +4364,11 @@
           }
         },
         {
-          "description": "Join a conversation: a message (`m42`) or thread (`th7`); without it a new thread starts.",
+          "description": "Join a conversation: a message (`m42`) or thread (`th7`); without it a new thread starts.\nA message of yours passed on this way counts as read (its answer is still owed).",
           "name": "in",
           "required": false,
           "schema": {
-            "description": "Join a conversation: a message (`m42`) or thread (`th7`); without it a new thread starts.",
+            "description": "Join a conversation: a message (`m42`) or thread (`th7`); without it a new thread starts.\nA message of yours passed on this way counts as read (its answer is still owed).",
             "type": [
               "string",
               "null"

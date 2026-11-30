@@ -93,7 +93,7 @@ fn a_message_is_queued_delivered_read_and_answered() {
     wait_state(&s, "m1", "delivered");
     let shown = text(&s, &t);
     assert!(
-        shown.contains("got:<hc mail=\"m1\" from=\"owner\" thread=\"th1\" reply=\"hc mail reply m1\">hello there</hc>"),
+        shown.contains("got:<hc mail=\"m1\" from=\"owner\" thread=\"th1\" reply=\"hc mail reply m1\" forward=\"hc mail send AGENT TEXT --in m1\">hello there</hc>"),
         "{shown}"
     );
     assert_eq!(message(&s, "m1")["attempts"], 1);
@@ -466,4 +466,68 @@ fn typing_asks_the_terminal_who_is_in_front_not_the_last_look() {
     pause();
     assert_eq!(typed(&s, &t, "m1"), 1, "typed once, into the next agent, nothing into the pause");
     assert_eq!(message(&s, "m1")["attempts"], 1);
+}
+
+#[test]
+fn a_planned_restart_while_mail_is_typed_finishes_it_and_never_types_it_again() {
+    let s = session();
+    // An agent that echoes what is typed, with a long pause between the paste and its Enter.
+    let program = executable(&s, &format!("#!/bin/sh\n{}", script(&s, &AGENT.replace("stty -echo; ", ""))));
+    let templates = s.root.join("config/herdr-core/templates");
+    std::fs::create_dir_all(&templates).unwrap();
+    std::fs::write(templates.join("slow.md"), format!("---\npaste_gap_ms: 2000\ncommand: {program}\n---\n")).unwrap();
+    let t = run(&s, &["slow"]);
+    wait_until("agent reports", || get(&s, &t)["status"]["state"] == "idle");
+    s.json(&["mail", "send", &t, "typed across a restart"]);
+    wait_until("pasted, its Enter not yet", || text(&s, &t).contains("<hc mail=\"m1\""));
+    assert_eq!(state(&s, "m1"), "delivering");
+    let core = s.json(&["server", "status"])["pid"].clone();
+    assert_ne!(s.json(&["server", "restart"])["pid"], core);
+    wait_state(&s, "m1", "delivered");
+    pause();
+    let shown = text(&s, &t);
+    assert_eq!(typed(&s, &t, "m1"), 1, "{shown}");
+    assert_eq!(shown.matches("mail=\"m1\"").count(), 2, "its echo and the line the agent got, once each: {shown}");
+    assert!(!shown.contains("again="), "{shown}");
+    assert_eq!(message(&s, "m1")["attempts"], 1);
+}
+
+#[test]
+fn an_agent_restarted_by_a_loop_without_job_control_gets_it_once_more_and_nothing_goes_to_the_pause() {
+    let mut s = session();
+    s.env.push(("HC_FOREGROUND_MS".into(), "50".into()));
+    // `sh loop.sh`: no job control, so each agent runs in the loop's own process group.
+    let pids = s.root.join("pids");
+    let program = executable(&s, &format!("#!/bin/sh\necho $$ >> {}\n{}", pids.display(), script(&s, AGENT)));
+    let pause_s = 3;
+    let looped = executable(&s, &format!("while :; do {program}; sleep {pause_s}; done\n"));
+    let t = run(&s, &["sh", &looped]);
+    wait_until("agent reports", || get(&s, &t)["status"]["state"] == "idle");
+    let agents = || std::fs::read_to_string(&pids).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>();
+    let root = get(&s, &t)["pid"].as_i64().unwrap();
+    assert_eq!(front(&s, &t).0, root, "the loop leads the group the agent runs in");
+    s.json(&["mail", "send", &t, "loop mail"]);
+    wait_state(&s, "m1", "delivered");
+    assert_eq!(typed(&s, &t, "m1"), 1);
+    let first: i32 = agents()[0].parse().unwrap();
+    unsafe { libc::kill(first, libc::SIGKILL) };
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    // The pause: the agent's status is a stale idle, the loop still leads the group.
+    s.json(&["mail", "send", &t, "during the pause"]);
+    pause();
+    assert_eq!(agents().len(), 1, "still the pause");
+    let m2 = message(&s, "m2");
+    assert_eq!((m2["state"].as_str(), m2["attempts"].as_u64()), (Some("queued"), Some(0)), "nothing into the pause");
+    assert_eq!(m2["why"], "its agent is not in front");
+    wait_until_for("both typed into the next agent", std::time::Duration::from_secs(20), || {
+        typed(&s, &t, "m1") == 2 && typed(&s, &t, "m2") == 1
+    });
+    assert_eq!(agents().len(), 2);
+    assert_eq!(text(&s, &t).matches("again=\"2\"").count(), 1);
+    let (m1, m2) = (message(&s, "m1"), message(&s, "m2"));
+    assert_eq!((m1["state"].as_str(), m1["attempts"].as_u64()), (Some("delivered"), Some(2)));
+    assert_eq!((m2["state"].as_str(), m2["attempts"].as_u64()), (Some("delivered"), Some(1)));
+    as_(&s, &t, &["mail", "ack", "m1", "m2"]);
+    pause();
+    assert_eq!((typed(&s, &t, "m1"), typed(&s, &t, "m2")), (2, 1), "read: never again");
 }
