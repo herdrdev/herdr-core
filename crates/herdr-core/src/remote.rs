@@ -66,6 +66,7 @@ pub struct Line {
     bulk: put::Lane,
     /// Given up though it still hears from there (`remote/put.rs`): dialed again.
     pub(super) retired: tokio::sync::Notify,
+    gone: tokio::sync::Notify,
 }
 
 impl Line {
@@ -81,6 +82,7 @@ impl Line {
             mirror: Mutex::default(),
             bulk: Default::default(),
             retired: Default::default(),
+            gone: Default::default(),
         })
     }
 
@@ -88,6 +90,20 @@ impl Line {
         let mut pending = lock(&self.pending);
         self.closed.store(true, Ordering::Relaxed);
         pending.clear();
+        self.gone.notify_waiters();
+    }
+
+    /// Returns once this line is lost.
+    pub async fn lost(&self) {
+        loop {
+            let gone = self.gone.notified();
+            tokio::pin!(gone);
+            gone.as_mut().enable();
+            if self.closed.load(Ordering::Relaxed) {
+                return;
+            }
+            gone.await;
+        }
     }
 
     /// A reply to one of our calls: to whoever waits for it.

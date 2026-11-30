@@ -242,7 +242,9 @@ paths start at your current folder. Prefer explicit paths for remote work.
 A server listening on another machine's loopback (a dev server) is reachable
 here with `hc run --bg --name fwd hc net forward 3000 --on vps`: read its URL
 (`http://127.0.0.1:<port>`) with `hc read fwd`; the forward lasts until that
-terminal ends. Only loopback ports, never another host.
+terminal ends. Only loopback ports, never another host, and only those that
+machine lists in `forward_ports` in its own config.toml (none by default:
+`not_allowed` names the key to ask its owner for).
 
 ## Status, recovery, and cleanup
 

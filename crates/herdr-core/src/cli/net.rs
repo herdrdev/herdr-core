@@ -2,18 +2,19 @@
 //! command holds one open until it is interrupted, like `ssh -L`.
 
 use super::*;
-use crate::api::NetPortParams;
+use crate::api::NetForwardParams;
 use crate::wire;
 use std::io::{BufRead, BufReader, Write};
 
 #[derive(Subcommand)]
 pub(super) enum NetCmd {
     /// Serve a port on a machine's loopback here until interrupted: prints its local URL.
-    Forward(NetPortParams),
+    Forward(NetForwardParams),
 }
 
 pub(super) fn net(paths: &Paths, action: NetCmd) -> Result<(), RpcError> {
-    let NetCmd::Forward(p) = action;
+    let NetCmd::Forward(mut p) = action;
+    p.caller = crate::client::terminal_id();
     let stream = crate::client::connect_or_start(paths)?;
     let lost = |e: std::io::Error| RpcError::new("unavailable", format!("lost the core: {e}"), "");
     let mut reader = BufReader::new(stream.try_clone().map_err(lost)?);
@@ -36,7 +37,10 @@ pub(super) fn net(paths: &Paths, action: NetCmd) -> Result<(), RpcError> {
     }
     let result = &reply["result"];
     match std::io::stdout().is_terminal() {
-        true => println!("{} (until ctrl+c)", result["url"].as_str().unwrap_or_default()),
+        true => {
+            let at = result["url"].as_str().or_else(|| result["socket"].as_str()).unwrap_or_default();
+            println!("{at} (until ctrl+c)");
+        }
         false => println!("{result}"),
     }
     let _ = std::io::stdout().flush();

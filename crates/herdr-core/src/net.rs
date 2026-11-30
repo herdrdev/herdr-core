@@ -46,6 +46,14 @@ pub async fn dial(core: &Core, port: u16) -> Result<TcpStream, RpcError> {
     if port == 0 {
         return Err(RpcError::invalid_params("port must be 1 to 65535"));
     }
+    let config = crate::config::load(&core.paths.config)?;
+    if !config.forward_ports.unwrap_or_default().contains(&port) {
+        return Err(RpcError::new(
+            "not_allowed",
+            format!("port {port} on {} is not in its forward_ports", core.info.name),
+            format!("on {}, add {port} to forward_ports in {}", core.info.name, core.paths.config.display()),
+        ));
+    }
     for host in ["127.0.0.1", "::1"] {
         if let Ok(Ok(tcp)) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((host, port))).await {
             return Ok(tcp);

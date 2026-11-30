@@ -7,10 +7,11 @@ use super::*;
 /// Byte streams here relayed there: (connection, channel here) -> the line and channel there.
 pub type Piped = HashMap<(usize, u32), (Arc<Line>, u32)>;
 
-/// Fails unless the core at the end of `m`'s line carries `feature`.
-pub async fn carries(core: &Core, m: &Machine, feature: &str) -> Result<(), RpcError> {
+/// The line to `m`, unless the core at its end lacks `feature`.
+pub async fn carries(core: &Core, m: &Machine, feature: &str) -> Result<Arc<Line>, RpcError> {
     let line = line(core, m).await?;
-    needs(&line, m, feature)
+    needs(&line, m, feature)?;
+    Ok(line)
 }
 
 fn needs(line: &Line, m: &Machine, feature: &str) -> Result<(), RpcError> {
