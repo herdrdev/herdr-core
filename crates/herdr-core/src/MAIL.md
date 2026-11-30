@@ -66,3 +66,15 @@ not blocked, after a person's unsent draft, like `hc send`; a shell
 never gets it. `reply` without an id, and the guard on `send owner`, count
 only mail already typed into you and neither answered nor acked. Mail survives
 core restarts and crashes; `attempts` counts how often it was typed.
+
+## Known limits
+
+- An agent that exits right after it reports its status, without reporting
+  `state=clear` first, leaves that status behind. In a wrapper's pause (the
+  `sleep` in `while :; do agent; sleep 5; done`, run by `sh -c` without job
+  control, so `sleep` is in the agent's own process group) the core can't
+  tell that the agent left: mail is typed into `sleep`'s tty and shows
+  `delivered`, though no agent read it. Report `state=clear` before exiting.
+  Claude Code does (checked with 2.1.332: after `/exit` its status is gone
+  while the wrapper's `sleep` runs; a program that reports and exits without
+  it keeps its status there), so it isn't affected.
