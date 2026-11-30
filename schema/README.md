@@ -40,9 +40,10 @@ Errors are JSON-RPC errors with a stable kind and a hint:
 ```
 
 `hello` with `{"framed": true}` switches the connection to **framed mode**
-after its reply. Use framed mode for `terminal.attach` and the four upload
-methods `terminal.put_begin`, `terminal.put_chunk`, `terminal.put_finish` and
-`terminal.put_abort`. Other methods work in both modes.
+after its reply. Use framed mode for `terminal.attach`, `net.connect`,
+`net.forward` and the four upload methods `terminal.put_begin`,
+`terminal.put_chunk`, `terminal.put_finish` and `terminal.put_abort`.
+Other methods work in both modes.
 
 ## Framed mode
 
@@ -217,6 +218,32 @@ A remote stream's `missed`, and each successful establishment of its event
 subscription (including the first connection), are reported locally as `missed`
 to unfiltered and document subscribers, using the local sequence. Refetch documents on all
 watched machines after it.
+
+## Ports
+
+Cores that advertise `net` in `hello.features` carry TCP ports on a
+machine's loopback, for a client that needs a server there (a dev server on
+another machine, opened in a browser here). Only loopback: the methods take a
+port, never a host.
+
+`net.connect {port, on?}` (framed) connects to `127.0.0.1:port`, then
+`[::1]:port`, on that machine and returns a `channel` carrying that one TCP
+connection's bytes both ways. Nothing listening is `not_found`. Unlike an
+attach stream, a port stream never drops bytes: each side sends at most the
+credit the other gave (256 KiB to start) and sends CREDIT for what it has
+written out. A client that sends past its credit has the stream closed. When
+the port closes the connection, the core sends what is queued, then CLOSE;
+the client ends it with CLOSE. A lost line to the machine ends the stream with
+`{"reason":"lost the line to rohan"}`: bytes in flight are gone, so it is
+not resumed.
+
+`net.forward {port, on?}` (framed) listens on `127.0.0.1` on this machine and
+carries every connection to that port there, returning `{id, url, port}`
+(`url` is `http://127.0.0.1:<port>`). It lasts until `net.unforward {id}` or
+until the connection that asked for it closes. A core keeps at most 64
+forwards, each carrying at most 64 connections at once. A machine whose hc
+lacks `net` answers `needs_update`. `hc net forward PORT --on MACHINE` holds
+one forward open until it is interrupted; the other two are API-only.
 
 ## Status
 

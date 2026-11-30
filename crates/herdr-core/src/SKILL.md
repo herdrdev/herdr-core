@@ -239,6 +239,11 @@ text rewriting needed: only the edit travels.
 Remote paths start at that machine's home unless you set `--cwd`; local
 paths start at your current folder. Prefer explicit paths for remote work.
 
+A server listening on another machine's loopback (a dev server) is reachable
+here with `hc run --bg --name fwd hc net forward 3000 --on vps`: read its URL
+(`http://127.0.0.1:<port>`) with `hc read fwd`; the forward lasts until that
+terminal ends. Only loopback ports, never another host.
+
 ## Status, recovery, and cleanup
 
 - State is `live` or `finished`. Status comes from the program's OSC 7501

@@ -56,6 +56,11 @@ Machine installation or update copies executable code there and restarts that se
 Forgetting a machine removes the connection here, not its remote programs or state.
 See [machines](machines.md).
 
+`net.connect` and `net.forward` reach only ports on a machine's loopback, never another host.
+A forward listens on `127.0.0.1` here while it is open, like `ssh -L`:
+every local process, including other accounts' on a shared machine, can connect to it then.
+It ends with `net.unforward` or with the connection that asked for it.
+
 ## State and endpoints
 
 | Item | Default |
