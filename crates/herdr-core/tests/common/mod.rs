@@ -72,6 +72,8 @@ impl Session {
         cmd.env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", &self.root)
+            // Without it the core falls back to the account's login shell; zsh in an empty HOME waits in its new-user menu.
+            .env("SHELL", "/bin/sh")
             .env("HC_SESSION", "test")
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
             .env("XDG_STATE_HOME", self.root.join("state"))
