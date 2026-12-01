@@ -21,6 +21,9 @@ pub const FOCUS: u8 = 4;
 pub const FACTS: u8 = 5;
 /// Viewer → core: terminal-generated replies, not human activity.
 pub const AUTOMATIC_INPUT: u8 = 6;
+/// Core → viewer that asked for `positions`: u64 LE epoch, u64 LE offset.
+/// The DATA after it on the channel is the terminal's output from that offset.
+pub const POSITION: u8 = 7;
 
 /// Credit a stream starts with before the viewer acknowledges anything.
 pub const WINDOW: usize = 256 * 1024;
@@ -155,13 +158,25 @@ impl Conn {
 
 struct Stream {
     pending: VecDeque<u8>,
-    resizes: VecDeque<(usize, Vec<u8>)>,
+    /// RESIZE and POSITION frames, each due once this many pending bytes are out.
+    marks: VecDeque<(usize, u8, Vec<u8>)>,
     paused: bool,
     credit: usize,
     /// The program ended: CLOSE (with this reason) once `pending` is out.
     ending: Option<Vec<u8>>,
     /// This channel is relayed to another core.
     relayed: bool,
+}
+
+impl Stream {
+    /// A position takes no credit: it carries no terminal bytes.
+    fn position_due(&self) -> bool {
+        self.marks.front().is_some_and(|(at, kind, _)| *at == 0 && *kind == POSITION)
+    }
+
+    fn positions(&self) -> bool {
+        self.marks.iter().any(|(_, kind, _)| *kind == POSITION)
+    }
 }
 
 /// What one connection still has to send. Control frames always go first;
@@ -195,7 +210,7 @@ impl Outbox {
             channel,
             Stream {
                 pending: VecDeque::new(),
-                resizes: VecDeque::new(),
+                marks: VecDeque::new(),
                 paused: false,
                 credit: WINDOW,
                 ending: None,
@@ -235,15 +250,16 @@ impl Outbox {
     pub fn resize(&mut self, channel: u32, size: &[u8]) {
         if let Some(s) = self.streams.get_mut(&channel) {
             s.pending.clear();
-            s.resizes.clear();
-            s.resizes.push_back((0, size.to_vec()));
+            s.marks.clear();
+            s.marks.push_back((0, RESIZE, size.to_vec()));
         }
     }
 
-    /// Relay boundaries keep bytes already charged to the upstream credit window.
-    pub fn ordered_resize(&mut self, channel: u32, size: &[u8]) {
+    /// A frame after the bytes queued so far. Relay boundaries keep bytes
+    /// already charged to the upstream credit window.
+    pub fn ordered(&mut self, channel: u32, kind: u8, payload: &[u8]) {
         if let Some(s) = self.streams.get_mut(&channel) {
-            s.resizes.push_back((s.pending.len(), size.to_vec()));
+            s.marks.push_back((s.pending.len(), kind, payload.to_vec()));
         }
     }
 
@@ -271,10 +287,12 @@ impl Outbox {
         let Some(s) = self.streams.get_mut(&channel) else { return true };
         if s.pending.len() + bytes.len() > MAX_PENDING {
             s.pending.clear();
-            let latest = s.resizes.pop_back();
-            s.resizes.clear();
-            if let Some((_, size)) = latest {
-                s.resizes.push_back((0, size));
+            // Positions inside the dropped backlog go with it; the repaint brings a new one.
+            let latest = s.marks.iter().rposition(|(_, kind, _)| *kind == RESIZE);
+            let latest = latest.and_then(|at| s.marks.remove(at));
+            s.marks.clear();
+            if let Some((_, kind, size)) = latest {
+                s.marks.push_back((0, kind, size));
             }
             return false;
         }
@@ -312,7 +330,7 @@ impl Outbox {
             return Some(frame);
         }
         if let Some((&channel, _)) =
-            self.streams.iter().find(|(_, s)| !s.paused && s.ending.is_some() && s.pending.is_empty())
+            self.streams.iter().find(|(_, s)| !s.paused && s.ending.is_some() && s.pending.is_empty() && !s.positions())
         {
             let reason = self.streams.remove(&channel).and_then(|s| s.ending).unwrap_or_default();
             return Some(encode(channel, CLOSE, &reason));
@@ -320,19 +338,19 @@ impl Outbox {
         let ready: Vec<u32> = self
             .streams
             .iter()
-            .filter(|(_, s)| !s.paused && s.credit > 0 && !s.pending.is_empty())
+            .filter(|(_, s)| !s.paused && (s.credit > 0 && !s.pending.is_empty() || s.position_due()))
             .map(|(ch, _)| *ch)
             .collect();
         let channel = *ready.iter().find(|ch| **ch > self.turn).or(ready.first())?;
         self.turn = channel;
         let s = self.streams.get_mut(&channel).expect("ready stream");
-        if s.resizes.front().is_some_and(|(at, _)| *at == 0) {
-            let (_, size) = s.resizes.pop_front().unwrap();
-            return Some(encode(channel, RESIZE, &size));
+        if s.marks.front().is_some_and(|(at, _, _)| *at == 0) {
+            let (_, kind, payload) = s.marks.pop_front().unwrap();
+            return Some(encode(channel, kind, &payload));
         }
-        let boundary = s.resizes.front().map_or(usize::MAX, |(at, _)| *at);
+        let boundary = s.marks.front().map_or(usize::MAX, |(at, _, _)| *at);
         let n = s.pending.len().min(s.credit).min(CHUNK).min(boundary);
-        for (at, _) in &mut s.resizes {
+        for (at, _, _) in &mut s.marks {
             *at -= n;
         }
         s.credit -= n;
@@ -379,7 +397,7 @@ mod tests {
         out.open(1);
         out.data(1, &vec![b'a'; WINDOW + 10]);
         while out.next_frame().is_some() {}
-        out.ordered_resize(1, &[90, 0, 30, 0]);
+        out.ordered(1, RESIZE, &[90, 0, 30, 0]);
         out.data(1, b"paint");
         assert_eq!(out.queued(1), 15, "upstream bytes must not lose their eventual CREDIT");
         assert!(out.next_frame().is_none());
@@ -388,6 +406,30 @@ mod tests {
         assert_eq!(out.next_frame().unwrap()[4], RESIZE);
         assert_eq!(&out.next_frame().unwrap()[HEADER..], b"paint");
         assert!(out.next_frame().is_none());
+    }
+
+    #[test]
+    fn a_position_goes_between_the_bytes_around_it_and_takes_no_credit() {
+        let mut out = Outbox::default();
+        out.open(1);
+        out.data(1, &vec![b'p'; WINDOW]);
+        out.ordered(1, POSITION, &[1; 16]);
+        out.data(1, b"live");
+        let frames: Vec<_> = std::iter::from_fn(|| out.next_frame()).map(|f| (f[4], f.len() - HEADER)).collect();
+        assert_eq!(frames.last(), Some(&(POSITION, 16)), "the paint spent the window; the live bytes wait");
+        assert_eq!(frames.iter().filter(|f| f.0 == DATA).map(|f| f.1).sum::<usize>(), WINDOW);
+        out.credit(1, 4);
+        assert_eq!(&out.next_frame().unwrap()[HEADER..], b"live");
+        out.ordered(1, POSITION, &[2; 16]);
+        out.finish(1, b"{}");
+        assert_eq!(out.next_frame().unwrap()[4], POSITION, "before the end");
+        assert_eq!(out.next_frame().unwrap()[4], CLOSE);
+
+        out.open(2);
+        out.data(2, b"paint");
+        out.ordered(2, POSITION, &[3; 16]);
+        assert!(!out.data(2, &vec![0; MAX_PENDING]), "too far behind");
+        assert!(out.next_frame().is_none(), "a position inside a dropped backlog goes with it");
     }
 
     #[test]

@@ -25,6 +25,9 @@ struct Stream {
     sink: Sink,
     /// The last grid forwarded to a resize-following observer.
     remote_cols: Option<u16>,
+    /// Its last POSITION there plus the DATA forwarded since: where a
+    /// reattach after a dropped line resumes.
+    position: Option<crate::viewers::Position>,
 }
 
 /// A pending reply, its stream sink and whether resize support is required.
@@ -99,7 +102,7 @@ impl Line {
                     Err(RpcError::new("unavailable", RESIZE_LOST, "attach again")),
                 );
             } else {
-                lock(&self.streams).insert(there as u32, Stream { sink, remote_cols: None });
+                lock(&self.streams).insert(there as u32, Stream { sink, remote_cols: None, position: None });
             }
         }
         let _ = waiter.send(reply);
@@ -434,16 +437,25 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                 let _ = line.frames.send(wire::encode(there, wire::CREDIT, &(payload.len() as u32).to_le_bytes()));
             }
             (there, wire::DATA) => {
-                if let Some(Stream { sink: (conn, here), .. }) = lock(&line.streams).get(&there) {
+                if let Some(Stream { sink: (conn, here), position, .. }) = lock(&line.streams).get_mut(&there) {
+                    if let Some(position) = position {
+                        position.offset += payload.len() as u64;
+                    }
                     conn.with(|out| {
                         out.data(*here, &payload);
                     });
                 }
             }
+            (there, wire::POSITION) => {
+                if let Some(Stream { sink: (conn, here), position, .. }) = lock(&line.streams).get_mut(&there) {
+                    *position = crate::viewers::Position::read(&payload);
+                    conn.with(|out| out.ordered(*here, wire::POSITION, &payload));
+                }
+            }
             (there, wire::RESIZE) if payload.len() == 4 => {
-                if let Some(Stream { sink: (conn, here), remote_cols }) = lock(&line.streams).get_mut(&there) {
+                if let Some(Stream { sink: (conn, here), remote_cols, .. }) = lock(&line.streams).get_mut(&there) {
                     *remote_cols = Some(u16::from_le_bytes([payload[0], payload[1]]));
-                    conn.with(|out| out.ordered_resize(*here, &payload));
+                    conn.with(|out| out.ordered(*here, wire::RESIZE, &payload));
                 }
             }
             (there, wire::CLOSE) => {
@@ -470,7 +482,15 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     // Viewers here hear that the line is gone and stay open; the programs keep
     // running there, and the viewers get them back with the line.
     let streams = std::mem::take(&mut *lock(&line.streams));
-    for Stream { sink: (conn, here), remote_cols } in streams.into_values() {
+    for Stream { sink: (conn, here), remote_cols, position } in streams.into_values() {
+        // A viewer counting positions gets exactly what it missed once the
+        // line is back: a notice in its bytes would be output the terminal never wrote.
+        if let Some(viewer) =
+            core.lock().relayed.get_mut(&(conn_key(&conn), here)).filter(|v| v.params["positions"] == true)
+        {
+            viewer.since = position;
+            continue;
+        }
         let cols = remote_cols
             .map(u64::from)
             .or_else(|| {

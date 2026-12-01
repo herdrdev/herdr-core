@@ -13,8 +13,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+mod tape;
 #[cfg(test)]
 mod tests;
+
+pub use tape::{Position, Resume, Tape};
 
 /// What a viewer's own terminal looks like, reported by the client.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Default, Debug, PartialEq)]
@@ -34,6 +37,8 @@ pub struct Viewer {
     pub channel: u32,
     pub observe: bool,
     resize_notifications: bool,
+    /// It asked for POSITION after every paint.
+    positions: bool,
     repaint_pending: bool,
     size: (u16, u16),
     /// None: not active since it came back after a dropped line.
@@ -51,6 +56,21 @@ impl Display {
     }
 }
 
+impl Viewer {
+    /// A paint replaces what the viewer had; one that asked learns the
+    /// position its next DATA starts at. False: too far behind, nothing queued.
+    pub(crate) fn paint(&self, paint: &[u8], at: Position) -> bool {
+        let mut queued = false;
+        self.conn.with(|out| {
+            queued = out.data(self.channel, paint);
+            if queued && self.positions {
+                out.ordered(self.channel, crate::wire::POSITION, &at.frame());
+            }
+        });
+        queued
+    }
+}
+
 fn rgb(hex: &Option<String>) -> Option<Rgb> {
     let hex = hex.as_deref()?.strip_prefix('#')?;
     let n = u32::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 6)?;
@@ -64,11 +84,27 @@ pub struct AttachRequest {
     pub size: (u16, u16),
     pub display: Display,
     pub resumed: bool,
+    pub positions: bool,
+    pub since: Option<Position>,
+}
+
+pub struct Attached {
+    pub channel: u32,
+    /// The position after the first paint, for a viewer that asked.
+    pub position: Option<Position>,
+    /// How a reattach with `since` began.
+    pub resume: Option<Resume>,
 }
 
 impl Core {
-    /// Adds a viewer: queues the first paint, then every live byte follows in order.
-    pub fn attach(&self, conn: &Arc<Conn>, id: u32, req: AttachRequest) -> Result<u32, RpcError> {
+    /// Output position and recent output of a live terminal, from its first use.
+    pub(crate) fn tape<'a>(&self, st: &'a mut State, id: u32) -> &'a mut Tape {
+        st.tapes.entry(id).or_insert_with(|| Tape::new(self.settings().resume_bytes()))
+    }
+
+    /// Adds a viewer: queues the first paint (or, resuming exactly, the output
+    /// it missed), then every live byte follows in order.
+    pub fn attach(&self, conn: &Arc<Conn>, id: u32, req: AttachRequest) -> Result<Attached, RpcError> {
         let mut st = self.lock();
         if let Some(t) = st.reg.terminals.get(&id) {
             t.check_program()?;
@@ -87,6 +123,7 @@ impl Core {
             channel,
             observe: req.observe,
             resize_notifications: req.observe && req.resize_notifications,
+            positions: req.positions,
             repaint_pending: false,
             size: req.size,
             active_at: (!req.resumed).then(Instant::now),
@@ -97,8 +134,17 @@ impl Core {
         if !req.observe {
             self.apply_size(&mut st, id);
         }
-        let paint = first_paint(&st, id, req.history);
-        st.viewers.get_mut(&id).unwrap().last_mut().unwrap().repaint_pending = false;
+        // After its own size is applied: a resize it brings is a change its bytes don't carry.
+        let tape = self.tape(&mut st, id);
+        let position = tape.position();
+        let resumed = req.since.map(|since| tape.resume(since));
+        let (paint, recovering, resume) = match resumed {
+            Some(Ok(missed)) => (missed, false, Some(Resume::Exact)),
+            other => (first_paint(&st, id, req.history), recovering, other.map(|r| r.unwrap_err())),
+        };
+        let viewer = st.viewers.get_mut(&id).unwrap().last_mut().unwrap();
+        viewer.repaint_pending = false;
+        viewer.recovering = recovering;
         conn.with(|out| {
             out.open_paused(channel);
             if req.observe && req.resize_notifications {
@@ -107,8 +153,11 @@ impl Core {
                 out.resize(channel, &size);
             }
             out.data(channel, &paint);
+            if req.positions {
+                out.ordered(channel, crate::wire::POSITION, &position.frame());
+            }
         });
-        Ok(channel)
+        Ok(Attached { channel, position: req.positions.then_some(position), resume })
     }
 
     /// A single runtime task owns image deadlines, including output from holder threads.
@@ -156,13 +205,16 @@ impl Core {
         // While a read scrolls the app, its frames are ours alone: viewers get one repaint after.
         let scrolling = st.stitching.contains(&id);
         let instance = st.reg.terminals.get(&id).and_then(|t| t.holder.clone());
-        let State { screens, relays, viewers, holders, output_watch, gates, .. } = st;
+        let State { screens, relays, viewers, holders, output_watch, gates, tapes, .. } = st;
         let holder = holders.iter().find(|l| Some(&l.instance) == instance.as_ref());
         let Some(screen) = screens.get_mut(&id) else { return };
         let relay = relays.entry(id).or_default();
         let recovering = viewers.get(&id).into_iter().flatten().any(|v| v.recovering);
         let (out, recovered) =
             if recovering { relay.feed_to_ground(screen, bytes) } else { (relay.feed(screen, bytes), None) };
+        let tape = tapes.entry(id).or_insert_with(|| Tape::new(self.settings().resume_bytes()));
+        let before = tape.position();
+        tape.record(&out);
         let win32_input = relay.win32_input.take();
         if let Some(watchers) = output_watch.get_mut(&id).filter(|_| !scrolling) {
             watchers.retain(|w| w.send(out.clone()).is_ok());
@@ -187,39 +239,39 @@ impl Core {
             t.win32_input = on;
             self.save(st);
         }
+        // The recovered screen is the one at `at` in this output.
         let recovered = recovered.map(|(at, paint)| {
-            let mut paint = paint_state(st, id, paint);
-            paint.extend_from_slice(&out[at..]);
-            paint
+            (paint_state(st, id, paint), at, Position { offset: before.offset + at as u64, ..before })
         });
         let mut behind = Vec::new();
         for (index, v) in st.viewers.get_mut(&id).into_iter().flatten().enumerate().filter(|_| !scrolling) {
             if v.repaint_pending {
                 continue;
             }
-            let bytes = if v.recovering {
-                let Some(paint) = &recovered else { continue };
+            let (painted, bytes) = if v.recovering {
+                let Some((paint, at, position)) = &recovered else { continue };
                 v.recovering = false;
-                paint
+                (v.paint(paint, *position), &out[*at..])
             } else {
-                &out
+                (true, &out[..])
             };
-            v.conn.with(|ob| {
-                if !ob.data(v.channel, bytes) {
-                    behind.push(index);
-                }
-            });
+            let mut queued = painted;
+            if painted {
+                v.conn.with(|ob| queued = ob.data(v.channel, bytes));
+            }
+            if !queued {
+                behind.push(index);
+            }
         }
         if !behind.is_empty() {
             let paint = first_paint(st, id, 0);
+            let position = self.tape(st, id).position();
             let recovering = st.screens[&id].continuation().is_none();
             let viewers = st.viewers.get_mut(&id).expect("viewers with queued output");
             for index in behind {
                 let v = &mut viewers[index];
                 v.recovering = recovering;
-                v.conn.with(|ob| {
-                    ob.data(v.channel, &paint);
-                });
+                v.paint(&paint, position);
             }
         }
         if full_screen && let Some(t) = st.reg.terminals.get_mut(&id) {
@@ -371,12 +423,19 @@ impl Core {
         let mut touched = Vec::new();
         for (id, vs) in st.viewers.iter_mut() {
             let mut typing_left = false;
+            let mut counting_left = false;
             vs.retain(|v| {
                 let leaves = Arc::ptr_eq(&v.conn, conn) && channel.is_none_or(|c| c == v.channel);
                 typing_left |= leaves && !v.observe;
+                counting_left |= leaves && !v.observe && v.positions;
                 !leaves
             });
-            if typing_left {
+            // The last typing viewer leaving keeps its size when it counts
+            // positions: a viewer whose line dropped comes back to the same
+            // grid, so the output it missed replays exactly instead of being
+            // reflowed to the headless size (a resize barrier, `repaint`).
+            let typing_remains = vs.iter().any(|v| !v.observe);
+            if typing_left && (typing_remains || !counting_left) {
                 touched.push(*id);
             }
         }
@@ -403,6 +462,7 @@ impl Core {
         st.screens.get_mut(&id).expect("live screen").resize(cols, rows);
         rec.cols = cols;
         rec.rows = rows;
+        self.tape(st, id).barrier();
         if let Some(link) = st.link(id) {
             link.send(&proto::json_frame(proto::RESIZE, id, &proto::Size { cols, rows }));
         }
@@ -441,11 +501,10 @@ impl Core {
             return;
         }
         let paint = first_paint(st, id, 0);
+        let position = self.tape(st, id).position();
         let recovering = st.screens[&id].continuation().is_none();
         for v in st.viewers.get_mut(&id).into_iter().flatten().filter(|v| ready(v)) {
-            v.conn.with(|out| {
-                out.data(v.channel, &paint);
-            });
+            v.paint(&paint, position);
             v.repaint_pending = false;
             v.recovering = recovering;
         }

@@ -153,6 +153,7 @@ async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
                 terminal: "t1".into(),
                 params: json!({"terminal": "t1"}),
                 size_pending: false,
+                since: None,
             },
         );
         assert!(relay_in(&core, &conn, 7, wire::AUTOMATIC_INPUT, b"\x1b"));
@@ -221,6 +222,7 @@ async fn reattach_applies_missed_sizes_without_replaying_delivered_activity() {
                 terminal: target.into(),
                 params: json!({"terminal": target, "cols": 80, "rows": 24}),
                 size_pending: false,
+                since: None,
             },
         );
     }
@@ -348,6 +350,7 @@ async fn failed_reattach_drains_pending_data_before_close() {
             terminal: "t1".into(),
             params: json!({"terminal": "t1"}),
             size_pending: false,
+            since: None,
         },
     );
     drop(old_rx); // The viewer survives its old line.

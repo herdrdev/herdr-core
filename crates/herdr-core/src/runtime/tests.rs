@@ -43,9 +43,12 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
                 size: (80, 24),
                 display: Display::default(),
                 resumed: false,
+                positions: false,
+                since: None,
             },
         )
-        .unwrap();
+        .unwrap()
+        .channel;
     while frames.try_recv().is_ok() {}
     let runtime = tokio::runtime::Handle::current();
     let baseline = runtime.metrics().num_alive_tasks();
@@ -163,9 +166,12 @@ async fn handover_carries_held_replies_and_answers_including_final_holder_output
                 size: (80, 24),
                 display: Display::default(),
                 resumed: false,
+                positions: false,
+                since: None,
             },
         )
-        .unwrap();
+        .unwrap()
+        .channel;
     while frames.try_recv().is_ok() {}
     core.lock().gates.entry(id).or_default().set_busy(true);
     core.output(&mut core.lock(), id, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
@@ -254,9 +260,12 @@ async fn keys_pressed_during_a_paste_follow_its_submit() {
                 size: (80, 24),
                 display: Display::default(),
                 resumed: false,
+                positions: false,
+                since: None,
             },
         )
-        .unwrap();
+        .unwrap()
+        .channel;
     // Ignore attach's resize frames. From here the fake holder sees only input.
     while frames.try_recv().is_ok() {}
     {

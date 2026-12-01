@@ -29,8 +29,9 @@ fn recording_ssh(local: &Session, remote: &Session) -> (String, std::path::PathB
     std::fs::write(
         &ssh,
         format!(
-            "#!/bin/sh\necho $$ > {}\nexec env -i HOME={r} PATH=/usr/bin:/bin HC_SESSION=test \\
+            "#!/bin/sh\n[ -e {} ] && exit 255\necho $$ > {}\nexec env -i HOME={r} PATH=/usr/bin:/bin HC_SESSION=test \\
          XDG_RUNTIME_DIR={r}/run XDG_STATE_HOME={r}/state XDG_CONFIG_HOME={r}/config {BIN} connect\n",
+            local.root.join("down").display(),
             line_pid.display(),
         ),
     )
@@ -758,6 +759,37 @@ fn reconnect_preserves_a_viewers_scrollback() {
     let after = viewer.text();
     eprintln!("Before reconnect: {before:?}\nAfter reconnect: {after:?}");
     assert_eq!(after, before, "the reconnect must not add the old screen or notice to history");
+}
+
+#[test]
+fn a_relayed_viewer_counting_positions_resumes_exactly_after_a_dropped_line() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    let (ssh, line_pid) = recording_ssh(&s, &rohan);
+    s.env.push(("HC_SSH".into(), ssh));
+    s.env.push(("HC_RECONNECT_MS".into(), "200".into()));
+    s.json(&["machine", "add", "rohan"]);
+    let t = run(&rohan, &["sh", "-c", &script(&rohan, "printf ready; w go; seq 1 3000; printf done; w end")]);
+    let observe = json!({"observe": true, "positions": true});
+    let mut live = Viewer::attach(&rohan, &t, 80, 24, observe.clone());
+    let mut v = Viewer::attach(&s, &format!("rohan/{t}"), 80, 24, observe);
+    assert_eq!(v.reply["result"]["positions"], true, "{}", v.reply);
+    live.shows("ready");
+    v.shows("ready");
+
+    std::fs::write(s.root.join("down"), "").unwrap();
+    let line: i32 = std::fs::read_to_string(&line_pid).unwrap().trim().parse().unwrap();
+    assert_eq!(unsafe { libc::kill(line, libc::SIGKILL) }, 0); // the line drops; both cores keep running
+    wait_until("rohan unreachable", || s.json(&["machine", "ls"])["machines"][0]["state"] == "unreachable");
+    touch(&rohan, "go");
+    live.shows("done");
+    std::fs::remove_file(s.root.join("down")).unwrap();
+    v.until("the position after what it missed", |v| v.positions.len() == 2);
+    assert_eq!(v.position(), live.position());
+    assert!(!String::from_utf8_lossy(&v.raw).contains("lost"), "no notice inside counted output");
+    let (resumed_at, _, offset) = v.positions[1];
+    assert_eq!(offset, v.positions[0].2 + (resumed_at - v.positions[0].0) as u64, "bytes, not a repaint");
+    assert_eq!(v.text(), live.text());
 }
 
 #[test]

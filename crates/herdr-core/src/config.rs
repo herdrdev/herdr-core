@@ -27,6 +27,9 @@ pub struct Config {
     pub headless: Option<String>,
     /// Scrollback kept per live terminal, in MB (default 5).
     pub history_mb: Option<f64>,
+    /// Recent output kept per live terminal for viewers that reattach where
+    /// they left off (`since` on attach), in KiB (default 1024).
+    pub resume_kb: Option<usize>,
     /// After a kept program is lost, show its last saved screen above its replacement (default off).
     pub restore_screen: Option<bool>,
     /// Where the core listens (default under $XDG_RUNTIME_DIR). `HC_SOCKET` wins.
@@ -68,6 +71,10 @@ impl Config {
 
     pub fn machine_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs_f64(self.machine_timeout.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(30.0))
+    }
+
+    pub fn resume_bytes(&self) -> usize {
+        self.resume_kb.unwrap_or(1024).saturating_mul(1024)
     }
 
     pub fn history_bytes(&self) -> usize {

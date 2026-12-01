@@ -76,6 +76,9 @@ pub struct Viewer {
     pub closed: Option<Value>,
     /// Send credit back as bytes arrive (a well-behaved viewer).
     pub credit: bool,
+    /// Each POSITION: DATA bytes received before it, epoch, offset.
+    pub positions: Vec<(usize, u64, u64)>,
+    pub reply: Value,
 }
 
 impl Viewer {
@@ -86,7 +89,23 @@ impl Viewer {
         let reply = conn.call("terminal.attach", params);
         let channel = reply["result"]["channel"].as_u64().unwrap_or_else(|| panic!("{reply}")) as u32;
         let screen = ghostty_vt::Terminal::new(cols, rows, 1 << 20);
-        Viewer { conn, channel, screen, received: 0, raw: Vec::new(), closed: None, credit: true }
+        Viewer {
+            conn,
+            channel,
+            screen,
+            received: 0,
+            raw: Vec::new(),
+            closed: None,
+            credit: true,
+            positions: Vec::new(),
+            reply,
+        }
+    }
+
+    /// Where a reattach resumes: the last POSITION plus the DATA bytes after it.
+    pub fn position(&self) -> Option<Value> {
+        let &(at, epoch, offset) = self.positions.last()?;
+        Some(json!({"epoch": epoch, "offset": offset + (self.received - at) as u64}))
     }
 
     fn take(&mut self, (channel, kind, payload): Frame) {
@@ -103,6 +122,10 @@ impl Viewer {
                 if self.credit {
                     self.conn.send(self.channel, wire::CREDIT, &(payload.len() as u32).to_le_bytes());
                 }
+            }
+            wire::POSITION => {
+                let word = |at: usize| u64::from_le_bytes(payload[at..at + 8].try_into().unwrap());
+                self.positions.push((self.received, word(0), word(8)));
             }
             wire::CLOSE => self.closed = Some(serde_json::from_slice(&payload).unwrap_or(Value::Null)),
             _ => {}
