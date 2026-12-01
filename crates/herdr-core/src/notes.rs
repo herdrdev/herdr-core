@@ -277,7 +277,7 @@ impl Core {
                 let told = kids.iter().map(|id| (*id, st.reg.terminals[id].news)).collect();
                 let steps = vec![
                     Step::Write(paste(bracketed, &text.join("\n"))),
-                    Step::Pause(crate::input::PASTE_GAP),
+                    Step::Pause(crate::input::paste_gap()),
                     Step::Write(b"\r".to_vec()),
                 ];
                 Ok((told, steps))

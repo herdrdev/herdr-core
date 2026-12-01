@@ -271,7 +271,7 @@ async fn keys_pressed_during_a_paste_follow_its_submit() {
         assert!(frames.try_recv().is_err());
         core.viewer_input(&person, channel, b"Z", false);
         assert!(frames.try_recv().is_err(), "the person's keys must stay held");
-        tokio::time::advance(crate::input::PASTE_GAP).await;
+        tokio::time::advance(crate::input::paste_gap()).await;
         sending.await.unwrap();
         assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"\r"));
         assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"Z"));

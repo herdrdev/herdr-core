@@ -167,6 +167,17 @@ fn agents_wait_for_a_person_to_pause() {
 }
 
 #[test]
+fn hc_paste_gap_ms_sets_the_pause_before_enter() {
+    let mut s = session();
+    s.env.push(("HC_PASTE_GAP_MS".into(), "1500".into()));
+    let t = run(&s, &format!("stty raw -echo; echo ready; {BYTES}"));
+    shows(&s, &t, "ready");
+    let started = Instant::now();
+    s.json(&["send", &t, "x"]);
+    assert!(started.elapsed() >= Duration::from_millis(1500), "sent after {:?}", started.elapsed());
+}
+
+#[test]
 fn a_send_waits_for_the_person_to_send_or_clear_their_draft() {
     let mut s = session();
     s.env.push(("HC_DRAFT_MS".into(), "2000".into()));

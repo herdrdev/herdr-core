@@ -121,6 +121,10 @@ default 60-second hold, but a parent configured above that
 can still outwait a child with a shorter limit. Sends to an added machine keep
 waiting while its line is alive.
 
+Delivery pauses 200 ms between a paste and Enter. `HC_PASTE_GAP_MS` in the
+core's environment changes that default; a template's `paste_gap_ms` wins for
+sends to its terminals.
+
 Reports arrive tagged, for example:
 
 ```text
