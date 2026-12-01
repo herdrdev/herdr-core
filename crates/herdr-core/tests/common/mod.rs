@@ -16,6 +16,21 @@ pub const BIN: &str = env!("CARGO_BIN_EXE_herdr-core");
 /// (GNU and BSD alike; plain od waits for 16 bytes).
 pub const BYTES: &str = "stty raw -echo; while :; do dd bs=1 count=1 2>/dev/null | od -An -tx1; done";
 
+/// bash, wherever this machine keeps it: not every system has /bin/bash
+/// (NixOS, Guix, the BSDs).
+pub fn bash() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).map(|dir| dir.join("bash")).find(|bash| bash.is_file()).expect("bash on PATH")
+}
+
+/// A profile line that sets the test runner's PATH, as /etc/profile would on
+/// a real machine. A login shell starts with the system PATH, which may not
+/// hold the tools a test profile calls.
+pub fn runner_path() -> String {
+    let path = std::env::var("PATH").unwrap_or_default();
+    format!("PATH='{}'\n", path.replace('\'', "'\\''"))
+}
+
 /// The folder tests put their scratch data in: `HC_TEST_TMPDIR` if set, else
 /// /var/tmp, whose short path keeps socket paths under the macOS limit.
 pub fn test_tmp() -> PathBuf {
@@ -244,7 +259,7 @@ pub fn fake_ssh(local: &Session, hosts: &[(&str, &Session)]) -> (String, String)
         // `<root>/fakebin` first: a test can give a machine its own `uname`.
         let bin_dir = format!("{r}/fakebin:{}", s.bin.parent().unwrap().display());
         cases.push_str(&format!(
-            "  *{host}*) exec env -i HOME={r} PATH={bin_dir}:/usr/bin:/bin HC_SESSION=test HC_SETTLE_MS=0 \
+            "  *{host}*) exec env -i HOME={r} PATH={bin_dir}:/usr/bin:/bin SHELL=/bin/sh HC_SESSION=test HC_SETTLE_MS=0 \
              XDG_RUNTIME_DIR={r}/run XDG_STATE_HOME={r}/state XDG_CONFIG_HOME={r}/config sh -c \"$*\" ;;\n"
         ));
     }
