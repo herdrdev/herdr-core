@@ -136,3 +136,20 @@ fn an_app_command_wrapper_clears_status_after_execing_its_interactive_shell() {
     wait_until("interactive shell returned", || get(&s, &t)["foreground"]["argv"] == json!(["bash", "-li"]));
     wait_until("status cleared", || get(&s, &t)["status"].is_null());
 }
+
+// cursor-agent and sandboxes such as firejail make themselves non-dumpable:
+// even their own user can't read their /proc/<pid>/cwd.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_non_dumpable_program_in_front_has_the_folder_its_shell_started_it_in() {
+    let mut s = Session::new();
+    s.env.push(("HC_FOREGROUND_MS".into(), "50".into()));
+    let sub = s.root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let hidden = "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); time.sleep(100)";
+    let shell = executable(&s, &format!("#!/bin/bash\nset -m\ncd {}\npython3 -c '{hidden}'\n", sub.display()));
+    let t = run(&s, &["bash", &shell]);
+    wait_until("the hidden program in front", || get(&s, &t)["foreground"]["name"] == "python3");
+    let cwd = get(&s, &t)["foreground"]["cwd"].as_str().map(|p| std::fs::canonicalize(p).unwrap());
+    assert_eq!(cwd, Some(std::fs::canonicalize(&sub).unwrap()));
+}
