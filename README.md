@@ -93,6 +93,10 @@ their behavior. A bad setting reports a config error; a shell that cannot start
 reports `spawn_failed`. Recovery stays pending and retries, with errors in
 `core.log` (config) or `holder.log` (spawn); it never silently falls back to another shell.
 
+The picker's `a shell here` entry uses the same setting. For compatibility,
+`[terminal]` can also contain `default_shell = "fish"` for a single executable.
+The top-level `shell` list takes precedence.
+
 ## Draft wait
 
 Sends and parent notes wait for you to send or clear an unfinished draft,

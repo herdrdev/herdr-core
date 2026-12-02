@@ -321,9 +321,7 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
         .collect();
     let chosen = picker::pick("herdr-core", &orders).ok_or_else(cancelled)?;
     let address = if chosen.is_empty() {
-        // Our shell if we have one, else the machine's own (Windows has no $SHELL).
-        let argv: Vec<String> = std::env::var("SHELL").into_iter().filter(|s| !s.is_empty()).collect();
-        let r = call(paths, "terminal.run", json!({"argv": argv, "cwd": here()}))?;
+        let r = call(paths, "terminal.run", json!({"cwd": here()}))?;
         r["address"].as_str().unwrap_or_default().to_string()
     } else if let Some(machine) = chosen.strip_prefix('+') {
         // No program: its own shell, whatever that is there.

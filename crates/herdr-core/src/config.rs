@@ -10,6 +10,8 @@ use std::time::Duration;
 pub struct Config {
     /// Executable and arguments for new shells (default: this machine's shell).
     pub shell: Option<Vec<String>>,
+    /// Accept the single-executable setting used by Herdr as a fallback.
+    terminal: Option<TerminalConfig>,
     /// The chord that detaches `hc attach`: `ctrl+<key>`, default `ctrl+\`.
     pub detach_key: Option<String>,
     /// Seconds a `wait` runs before it checks in (default 180).
@@ -37,6 +39,11 @@ pub struct Config {
     pub machine_timeout: Option<f64>,
 }
 
+#[derive(Deserialize)]
+struct TerminalConfig {
+    default_shell: Option<String>,
+}
+
 fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
     Option::<f64>::deserialize(d)?
         .map(|s| {
@@ -51,9 +58,10 @@ fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D
 
 impl Config {
     pub fn shell(&self) -> Result<Vec<String>, RpcError> {
-        match &self.shell {
+        let default_shell = self.terminal.as_ref().and_then(|terminal| terminal.default_shell.as_ref());
+        match self.shell.clone().or_else(|| default_shell.map(|shell| vec![shell.clone()])) {
             None => Ok(crate::platform::own_shell()),
-            Some(argv) if argv.first().is_some_and(|exe| !exe.is_empty()) => Ok(argv.clone()),
+            Some(argv) if argv.first().is_some_and(|exe| !exe.is_empty()) => Ok(argv),
             Some(_) => Err(invalid("shell: give an executable and optional arguments, like [\"nu\"]".into())),
         }
     }
