@@ -15,7 +15,9 @@ pub struct Foreground {
     /// Its name as the OS has it (`node`, `vim`, `sh`).
     pub name: String,
     pub argv: Vec<String>,
-    /// Its working directory now (resolved by the OS).
+    /// Its working directory now (resolved by the OS). On Linux, when it hides
+    /// that (a non-dumpable process), its nearest readable ancestor's in the
+    /// same session: the shell that started it.
     pub cwd: String,
 }
 
@@ -26,8 +28,43 @@ pub fn about(pid: i32) -> Option<Foreground> {
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let argv =
         cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-    let cwd = process_cwd(pid)?;
+    let cwd = readable_cwd(pid)?;
     Some(Foreground { pid, name, argv, cwd })
+}
+
+/// The folder of `pid`, else of its nearest ancestor in the same session. A
+/// program that made itself non-dumpable (cursor-agent, a sandbox such as
+/// firejail) hides its folder even from its own user, while the shell that
+/// started it waits in the folder it started it from.
+#[cfg(target_os = "linux")]
+fn readable_cwd(pid: i32) -> Option<String> {
+    if let Some(cwd) = process_cwd(pid) {
+        return Some(cwd);
+    }
+    let (mut parent, session) = parent_and_session(pid)?;
+    while parent > 1 {
+        let (next, in_session) = parent_and_session(parent)?;
+        if in_session != session {
+            return None;
+        }
+        if let Some(cwd) = process_cwd(parent) {
+            return Some(cwd);
+        }
+        parent = next;
+    }
+    None
+}
+
+/// A process's parent and session ids from `/proc/<pid>/stat`, which stays
+/// readable when its cwd isn't. Its name can hold spaces and parens.
+#[cfg(target_os = "linux")]
+fn parent_and_session(pid: i32) -> Option<(i32, i32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // After the name: state, ppid, pgrp, session.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(1);
+    let parent = fields.next()?.parse().ok()?;
+    let session = fields.nth(1)?.parse().ok()?;
+    Some((parent, session))
 }
 
 /// A pseudo console has no foreground group: this is the program the
