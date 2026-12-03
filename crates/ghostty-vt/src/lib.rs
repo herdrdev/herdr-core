@@ -63,7 +63,8 @@ mod ffi {
     pub const FORMAT_PLAIN: i32 = 0;
     pub const FORMAT_VT: i32 = 1;
     pub const POINT_ACTIVE: i32 = 0;
-    pub const POINT_HISTORY: i32 = 3;
+    pub const POINT_SCREEN: i32 = 2;
+    pub const ROW_DATA_WRAP: i32 = 1;
 
     #[repr(C)]
     #[derive(Default)]
@@ -208,6 +209,8 @@ mod ffi {
         pub fn ghostty_color_scheme_report_encode(scheme: i32, buf: *mut u8, cap: usize, len: *mut usize) -> i32;
         pub fn ghostty_terminal_resize(t: Terminal, cols: u16, rows: u16, cw: u32, ch: u32) -> i32;
         pub fn ghostty_terminal_grid_ref(t: Terminal, point: Point, out: *mut GridRef) -> i32;
+        pub fn ghostty_grid_ref_row(r: *const GridRef, out: *mut u64) -> i32;
+        pub fn ghostty_row_get(row: u64, data: i32, out: *mut c_void) -> i32;
         pub fn ghostty_formatter_terminal_new(
             alloc: *const c_void,
             out: *mut Formatter,
@@ -650,12 +653,23 @@ impl Terminal {
         bar.total.saturating_sub(self.size().1 as u64) as u32
     }
 
-    fn format(&self, emit: i32, selection: Option<&ffi::Selection>, extras: bool) -> Vec<u8> {
-        self.format_with(emit, selection, extras, emit == ffi::FORMAT_PLAIN)
+    /// Whether the row at `y` (history, then the active area) soft-wraps into the next one.
+    fn wraps(&self, y: u32) -> bool {
+        let (mut row, mut wrap) = (0u64, false);
+        self.grid_ref(ffi::POINT_SCREEN, 0, y).is_some_and(|r| unsafe {
+            ffi::ghostty_grid_ref_row(&r, &mut row) == ffi::SUCCESS
+                && ffi::ghostty_row_get(row, ffi::ROW_DATA_WRAP, (&raw mut wrap).cast()) == ffi::SUCCESS
+        }) && wrap
     }
 
-    /// `joined`: soft-wrapped lines joined and trailing space trimmed.
-    fn format_with(&self, emit: i32, selection: Option<&ffi::Selection>, extras: bool, joined: bool) -> Vec<u8> {
+    fn format(&self, emit: i32, selection: Option<&ffi::Selection>, extras: bool) -> Vec<u8> {
+        self.format_with(emit, selection, extras, true)
+    }
+
+    /// `unwrap`: soft-wrapped rows continue without a newline, as the program
+    /// printed them, so a viewer of the same width wraps them itself. Plain text
+    /// also trims trailing space; VT keeps it, so styled trailing cells survive.
+    fn format_with(&self, emit: i32, selection: Option<&ffi::Selection>, extras: bool, unwrap: bool) -> Vec<u8> {
         let screen = ffi::ScreenExtra {
             size: size_of::<ffi::ScreenExtra>(),
             cursor: extras,
@@ -668,8 +682,8 @@ impl Terminal {
         let opts = ffi::FormatterOptions {
             size: size_of::<ffi::FormatterOptions>(),
             emit,
-            unwrap: joined,
-            trim: joined,
+            unwrap,
+            trim: unwrap && emit == ffi::FORMAT_PLAIN,
             extra: ffi::TerminalExtra {
                 size: size_of::<ffi::TerminalExtra>(),
                 // The full palette would paint over the viewer's own theme.
@@ -727,10 +741,19 @@ impl Terminal {
         let available = self.history_rows();
         if history > 0 && available > 0 && !self.alt_screen() {
             let from = available.saturating_sub(history as u32);
-            if let Some(sel) = self.select(ffi::POINT_HISTORY, (0, from), (last.0, available - 1)) {
+            // A line soft-wrapped into the screen also replays the screen's first
+            // row, so the viewer's last history row wraps there too.
+            let carry = self.wraps(available - 1);
+            let to = available - u32::from(!carry);
+            if let Some(sel) = self.select(ffi::POINT_SCREEN, (0, from), (last.0, to)) {
                 out.extend(self.format(ffi::FORMAT_VT, Some(&sel), false));
-                // Push those lines up into the viewer's scrollback before painting the screen.
-                out.extend(b"\x1b[0m\r\n".iter().chain(&b"\n".repeat(rows as usize)));
+                // The formatter leaves out trailing blank rows; count them so the
+                // line feeds push exactly the history rows into the viewer's
+                // scrollback (a carried row stays on top) before the screen is painted.
+                let shown = self.format_with(ffi::FORMAT_PLAIN, Some(&sel), false, false);
+                let blank = (to - from) as usize + 1 - shown.split(|&b| b == b'\n').count();
+                let feeds = rows as usize + blank - usize::from(carry);
+                out.extend(b"\x1b[0m\r".iter().chain(&b"\n".repeat(feeds)));
                 out.extend(b"\x1b[H\x1b[2J");
             }
         }
