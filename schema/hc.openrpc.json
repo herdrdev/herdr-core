@@ -2718,7 +2718,7 @@
       }
     },
     {
-      "description": "Wait until the program is not working (any word but working, or it exited/was lost); already not working returns at once. A program that never reported status is working until it exits. After a send from the same caller, waits for the turn that send started. A message to the caller also ends it: ended false, reason message, from = sender. A timeout is a check-in: ended false, current status.",
+      "description": "Wait until the program is not working (any word but working, or it exited/was lost); already not working returns at once. A program that never reported status is working until it exits. After a send from the same caller, waits for the turn that send started. A message to the caller also ends it: ended false, reason message, from = sender. A timeout is a check-in: ended false, current status. With `output`, text already on the screen when the wait starts matches too.",
       "errors": [
         {
           "code": -32000,
@@ -2795,11 +2795,11 @@
           }
         },
         {
-          "description": "For programs, not agents: end when output printed after the wait started\ncontains this text (plain text, escape sequences stripped). Blocked,\nerror or exit end it too.",
+          "description": "For programs, not agents: end when this text is on the screen or in\noutput printed after the wait started (plain text, escape sequences\nstripped). Blocked, error or exit end it too.",
           "name": "output",
           "required": false,
           "schema": {
-            "description": "For programs, not agents: end when output printed after the wait started\ncontains this text (plain text, escape sequences stripped). Blocked,\nerror or exit end it too.",
+            "description": "For programs, not agents: end when this text is on the screen or in\noutput printed after the wait started (plain text, escape sequences\nstripped). Blocked, error or exit end it too.",
             "type": [
               "string",
               "null"
@@ -2819,11 +2819,11 @@
           }
         },
         {
-          "description": "Seconds before it checks in (default: config `wait_timeout`, else 180).",
+          "description": "Seconds before it checks in (default: config `wait_timeout`, else 180).\nSeconds, not milliseconds: 15000 waits over four hours.",
           "name": "timeout",
           "required": false,
           "schema": {
-            "description": "Seconds before it checks in (default: config `wait_timeout`, else 180).",
+            "description": "Seconds before it checks in (default: config `wait_timeout`, else 180).\nSeconds, not milliseconds: 15000 waits over four hours.",
             "format": "double",
             "type": [
               "number",

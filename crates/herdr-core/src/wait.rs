@@ -11,8 +11,9 @@ use std::time::Duration;
 const SEEN_MAX: usize = 64 * 1024;
 
 pub struct WaitSpec {
-    /// Ends when output produced after the wait started contains this; then
-    /// only blocked, error or exit end it otherwise.
+    /// Ends when this text is already on the screen or arrives in output
+    /// produced after the wait started (plain text, escape sequences
+    /// stripped); otherwise only blocked, error or exit end it.
     pub output: Option<String>,
     pub timeout: Duration,
     /// End at once if this turn already ended (a wait right after a send).
@@ -153,11 +154,16 @@ impl Core {
             if spec.output.is_some() {
                 st.output_watch.entry(id).or_default().push(out_tx.clone());
             }
-            st.reg.terminals.get(&id).cloned()
+            // Text already on the screen counts too: a prompt that printed
+            // before the caller got its wait started (a password prompt beats
+            // the next command) still ends it, the way `hc read` would see it.
+            let on_screen = spec.output.is_some().then(|| self.screen_text(&st, id)).flatten().unwrap_or_default();
+            (st.reg.terminals.get(&id).cloned(), on_screen)
         };
         let _registered = Registered { core: self, id, events: tx, output: out_tx };
         let result =
             |ended: bool, reason: &str, word: Option<Option<String>>| self.wait_result(id, ended, reason, word);
+        let (start, on_screen) = start;
         let Some(start) = start.filter(|t| t.is_live() && !t.program_lost()) else {
             return result(true, "exit", None);
         };
@@ -176,7 +182,10 @@ impl Core {
         }
         let deadline = tokio::time::Instant::now() + spec.timeout;
         let mut prev = start.status.map(|s| s.state);
-        let mut seen = String::new();
+        let mut seen = on_screen;
+        if spec.output.as_deref().is_some_and(|needle| seen.contains(needle)) {
+            return result(true, "output", None);
+        }
         let mut held = Vec::new();
         loop {
             let changed = self.changed.notified();

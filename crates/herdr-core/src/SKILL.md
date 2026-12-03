@@ -84,8 +84,8 @@ hc wait --children any             # next child's news or a message to you
 ```
 
 Never sleep or poll to wait for anything hc runs: `hc wait <t>` (it stops
-working or exits), `hc wait <t> --output X` (it prints X, e.g. a server is
-ready), `hc wait --children` (your helpers).
+working or exits), `hc wait <t> --output X` (its screen shows X, already there
+or newly printed, e.g. a server is ready), `hc wait --children` (your helpers).
 
 Want every helper done? Use `--children all`, not `any` in a loop.
 One `hc wait` per tool call. No loops, no `seq`, no grepping its output to

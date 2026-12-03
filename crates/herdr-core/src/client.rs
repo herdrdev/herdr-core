@@ -308,6 +308,27 @@ pub fn call(stream: &Stream, method: &str, params: Value) -> Result<Value, RpcEr
     }
 }
 
+/// A wait's call: the core answers by the deadline it was given (a check-in
+/// even when nothing matched), so past that plus room for a loaded machine
+/// something is wrong. The caller hears it instead of hanging on a core that
+/// stopped answering; the terminal it asked about keeps running.
+pub fn call_wait(paths: &Paths, params: Value, hard: Duration) -> Result<Value, RpcError> {
+    let stream = connect_or_start(paths)?;
+    let (done, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // A blocked read outlives the answer channel; ending the process ends it.
+        let _ = done.send(call(&stream, "terminal.wait", params));
+    });
+    match answer.recv_timeout(hard) {
+        Ok(r) => r.map_err(|e| explain_closed(paths, e)),
+        Err(_) => Err(RpcError::new(
+            "unavailable",
+            format!("no answer {} s after the wait began: the core may have stalled", hard.as_secs()),
+            "see core.log in the state directory; the terminal keeps running",
+        )),
+    }
+}
+
 /// The hc terminal we run in, if it belongs to the core we talk to: its id
 /// means nothing to another session's core.
 pub fn terminal_id() -> Option<String> {
