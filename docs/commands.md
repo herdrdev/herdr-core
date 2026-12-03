@@ -538,6 +538,7 @@ Options:
       --force              Type even if the program is blocked (it may answer its dialog)
       --json               JSON output even in a terminal
       --if <STATUS>        Only type if the status is exactly this [possible values: idle, working]
+      --refuse-draft       Refuse at once (kind `draft`) when a person has an unsent draft, instead of waiting for it and then typing after it. Nothing is typed
       --wait               Then wait for the turn this send started
       --timeout <TIMEOUT>  With wait: seconds before it checks in (default: config, else 180)
   -h, --help               Print help

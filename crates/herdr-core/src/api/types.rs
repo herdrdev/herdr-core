@@ -581,6 +581,11 @@ pub struct SendParams {
     #[arg(long = "if", value_name = "STATUS")]
     #[serde(rename = "if")]
     pub only_if: Option<IdleOrWorking>,
+    /// Refuse at once (kind `draft`) when a person has an unsent draft, instead
+    /// of waiting for it and then typing after it. Nothing is typed.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuse_draft: bool,
     /// Then wait for the turn this send started.
     #[arg(long)]
     #[serde(default)]
