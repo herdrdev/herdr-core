@@ -185,6 +185,9 @@ pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u
         return false;
     }
     let mut st = core.lock();
+    if super::pipes::relay_in(&st, conn, here, kind, payload) {
+        return true;
+    }
     let Some(r) = st.relayed.get_mut(&(conn_key(conn), here)) else { return false };
     let resize = kind == wire::RESIZE && payload.len() == 4;
     if r.params["observe"] != true
@@ -219,6 +222,7 @@ pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u
 pub fn conn_gone(core: &Core, conn: &Arc<Conn>) {
     let key = conn_key(conn);
     let mut st = core.lock();
+    super::pipes::conn_gone(&mut st, key);
     let gone: Vec<(u32, Arc<Line>, u32)> = st
         .relayed
         .iter()

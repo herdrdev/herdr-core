@@ -40,9 +40,10 @@ Errors are JSON-RPC errors with a stable kind and a hint:
 ```
 
 `hello` with `{"framed": true}` switches the connection to **framed mode**
-after its reply. Use framed mode for `terminal.attach` and the four upload
-methods `terminal.put_begin`, `terminal.put_chunk`, `terminal.put_finish` and
-`terminal.put_abort`. Other methods work in both modes.
+after its reply. Use framed mode for `terminal.attach`, `net.connect`,
+`net.forward` and the four upload methods `terminal.put_begin`,
+`terminal.put_chunk`, `terminal.put_finish` and `terminal.put_abort`.
+Other methods work in both modes.
 
 ## Framed mode
 
@@ -217,6 +218,43 @@ A remote stream's `missed`, and each successful establishment of its event
 subscription (including the first connection), are reported locally as `missed`
 to unfiltered and document subscribers, using the local sequence. Refetch documents on all
 watched machines after it.
+
+## Ports
+
+Cores that advertise `net` in `hello.features` carry TCP ports on a
+machine's loopback, for a client that needs a server there (a dev server on
+another machine, opened in a browser here). Only loopback: the methods take a
+port, never a host. **Nothing is reachable until the machine's owner lists
+it**: a port must be in `forward_ports` in that machine's own
+`config.toml` (default empty). Any other port is refused with kind
+`not_allowed`, whose hint names the key.
+
+`net.connect {port, on?}` (framed) connects to `127.0.0.1:port`, then
+`[::1]:port`, on that machine and returns a `channel` carrying that one TCP
+connection's bytes both ways. Nothing listening is `not_found`. Unlike an
+attach stream, a port stream never drops bytes: each side sends at most the
+credit the other gave (256 KiB to start) and sends CREDIT for what it has
+written out. A client that sends past its credit has the stream closed. When
+the port closes the connection, the core sends what is queued, then CLOSE;
+the client ends it with CLOSE. A lost line to the machine ends the stream with
+`{"reason":"lost the line to rohan"}`: bytes in flight are gone, so it is
+not resumed.
+
+`net.forward {port, on?, socket?, private?, caller?}` (framed) listens here
+and carries every connection to that port there, returning `{id, url, port}`
+(`url` is `http://127.0.0.1:<port>`), or `{id, socket}` with `socket: true`:
+a Unix socket of mode 0600 in a 0700 folder, which only this account can
+open. A 127.0.0.1 listener can be reached by every account on this machine;
+a machine whose config sets `shared_host = true` refuses one asked for with
+`private: true` (kind `shared_host`), so a client can insist on a private
+socket there. A forward lasts until `net.unforward {id}`, until the connection
+that asked for it closes, or until the line to its machine is lost. Every
+forward is written to the core's log when it opens (id, `caller` or "a
+client", machine, port) and when it ends (how long it lasted). A core keeps at
+most 64 forwards, each carrying at most 64 connections at once. A machine
+whose hc lacks `net` answers `needs_update`. `hc net forward PORT --on
+MACHINE` holds one forward open until it is interrupted; the other two are
+API-only.
 
 ## Status
 

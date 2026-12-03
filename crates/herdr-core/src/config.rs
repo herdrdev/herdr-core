@@ -35,6 +35,12 @@ pub struct Config {
     /// timeout on top), and to send anything at all before its line is
     /// given up and dialed again (default 30).
     pub machine_timeout: Option<f64>,
+    /// Ports on this machine's loopback that `net.connect` and forwards may
+    /// reach, from here or from another machine (default none).
+    pub forward_ports: Option<Vec<u16>>,
+    /// Other people have accounts on this machine: a forward asked for with
+    /// `private` is refused here unless it can use a private socket.
+    pub shared_host: Option<bool>,
 }
 
 fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {

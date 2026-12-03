@@ -687,6 +687,57 @@
         ],
         "type": "object"
       },
+      "NetConnectResult": {
+        "properties": {
+          "channel": {
+            "description": "The stream channel on this connection: the port's bytes both ways, by credit.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "channel"
+        ],
+        "type": "object"
+      },
+      "NetForwardResult": {
+        "properties": {
+          "id": {
+            "description": "For net.unforward.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "socket": {
+            "description": "The private socket the forward listens on (with `socket`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "`http://127.0.0.1:<port>`: the forward on this machine's loopback (none with `socket`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
       "PutBeginResult": {
         "properties": {
           "transfer": {
@@ -3971,6 +4022,238 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/DocSetResult"
+        }
+      }
+    },
+    {
+      "description": "Open a stream channel on this framed connection carrying one TCP connection to `port` on the loopback here or on a machine (`on`): bytes both ways, each side sending at most the credit the other gave. Only loopback ports.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_framed"
+          },
+          "message": "needs_framed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "net.connect",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The port on that machine's loopback (127.0.0.1, then ::1); it must be in that machine's forward_ports.",
+          "name": "port",
+          "required": true,
+          "schema": {
+            "description": "The port on that machine's loopback (127.0.0.1, then ::1); it must be in that machine's forward_ports.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetConnectResult"
+        }
+      }
+    },
+    {
+      "description": "Listen on 127.0.0.1 here and carry each connection to `port` on the loopback here or on a machine (`on`). Lasts until net.unforward or until this connection closes. At most 64 forwards, 64 connections each.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_framed"
+          },
+          "message": "needs_framed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "busy"
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "io"
+          },
+          "message": "io"
+        }
+      ],
+      "name": "net.forward",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is asking (`HC_TERMINAL_ID` inside a terminal), for the log.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "description": "Who is asking (`HC_TERMINAL_ID` inside a terminal), for the log.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The port on that machine's loopback (127.0.0.1, then ::1); it must be in that machine's forward_ports.",
+          "name": "port",
+          "required": true,
+          "schema": {
+            "description": "The port on that machine's loopback (127.0.0.1, then ::1); it must be in that machine's forward_ports.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "description": "Refuse a 127.0.0.1 listener on a machine whose config sets shared_host.",
+          "name": "private",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Refuse a 127.0.0.1 listener on a machine whose config sets shared_host.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Listen on a socket only this account can open (mode 0600) instead of 127.0.0.1.",
+          "name": "socket",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Listen on a socket only this account can open (mode 0600) instead of 127.0.0.1.",
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetForwardResult"
+        }
+      }
+    },
+    {
+      "description": "Stop a forward and the connections it carries.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        }
+      ],
+      "name": "net.unforward",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "id",
+          "required": true,
+          "schema": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
         }
       }
     },

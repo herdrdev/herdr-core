@@ -162,6 +162,20 @@ pub fn endpoints(state: &Path) -> (PathBuf, String) {
 }
 
 /// A directory only this user can enter.
+/// A socket only this account can open: made inside a 0700 folder, then set to 0600.
+pub type PrivateListener = tokio::net::UnixListener;
+
+pub fn private_listener(path: &Path) -> io::Result<PrivateListener> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = path.parent() {
+        private_dir(dir)?;
+    }
+    let _ = std::fs::remove_file(path);
+    let listener = tokio::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
 pub fn private_dir(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)

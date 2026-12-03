@@ -40,6 +40,7 @@ No terminal
   file read|write|edit [--on m] <path>
                               a file here or there: print it, write what is piped
                               in, or replace exact text (--old X --new Y)
+  net forward <port> [--on m] a port on m's loopback, here on 127.0.0.1 until ctrl+c
 
 More
   templates                   list templates
@@ -432,6 +433,40 @@ Arguments:
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
+```
+
+## hc net
+
+```text
+Carry a port on a machine's loopback here
+
+Usage: hc net [OPTIONS] <COMMAND>
+
+Commands:
+  forward  Serve a port on a machine's loopback here until interrupted: prints its local URL
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc net forward
+
+```text
+Serve a port on a machine's loopback here until interrupted: prints its local URL
+
+Usage: hc net forward [OPTIONS] <PORT>
+
+Arguments:
+  <PORT>  The port on that machine's loopback (127.0.0.1, then ::1); it must be in that machine's forward_ports
+
+Options:
+      --json          JSON output even in a terminal
+      --on <MACHINE>  On another machine (see `hc machine ls`)
+      --socket        Listen on a socket only this account can open (mode 0600) instead of 127.0.0.1
+      --private       Refuse a 127.0.0.1 listener on a machine whose config sets shared_host
+  -h, --help          Print help
 ```
 
 ## hc put
