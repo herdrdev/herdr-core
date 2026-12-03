@@ -434,10 +434,11 @@ impl Holder {
                 return;
             }
         };
-        platform::terminal_ended(&crate::terminals::address(id));
         let exit = Exit { code, signal };
         let exited = Instant::now();
         let mut st = self.lock();
+        // Under the lock: the sweep must not remove a group a concurrent spawn just made.
+        platform::terminal_ended(&crate::terminals::address(id));
         while let Some(t) = st.terms.get(&id).filter(|t| !t.reader_done) {
             // Its output goes first: time a slow core holds the reader back doesn't count.
             let Some(since) = t.drains_since else {
