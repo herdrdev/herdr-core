@@ -240,10 +240,9 @@ pub fn prepare_holder() {
 }
 
 /// A terminal's program ended: release what was set up for it when it started.
-#[allow(unused_variables)]
-pub fn terminal_ended(name: &str) {
+pub fn terminal_ended() {
     #[cfg(target_os = "linux")]
-    cgroup::remove(name);
+    cgroup::sweep();
 }
 
 pub fn login_session() -> Option<LoginSession> {

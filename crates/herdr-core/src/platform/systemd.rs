@@ -46,6 +46,7 @@ pub const SERVICE: &[&str] = &[
     "LISTEN_PID",
     "LISTEN_FDS",
     "LISTEN_FDNAMES",
+    super::cgroup::DELEGATED,
 ];
 
 pub(super) fn runtime_dir() -> PathBuf {
@@ -301,7 +302,7 @@ fn service_command_args(command: &Command, log_path: &Path, systemd_version: u32
 
 /// A holder gets its cgroup delegated, and the marker that tells it so; a core needs neither.
 fn delegation(cmd: &Command) -> Vec<OsString> {
-    if cmd.get_args().next().is_some_and(|arg| arg == "hold") {
+    if is_holder(cmd) {
         vec!["Delegate=yes".into(), format!("Environment={}=1", super::cgroup::DELEGATED).into()]
     } else {
         Vec::new()
@@ -309,8 +310,12 @@ fn delegation(cmd: &Command) -> Vec<OsString> {
 }
 
 fn shutdown_order(cmd: &Command, log: &Path) -> OsString {
-    let order = if cmd.get_args().next().is_some_and(|arg| arg == "hold") { "Before" } else { "After" };
+    let order = if is_holder(cmd) { "Before" } else { "After" };
     format!("{order}={}", shutdown_guard(log)).into()
+}
+
+fn is_holder(cmd: &Command) -> bool {
+    cmd.get_args().next().is_some_and(|arg| arg == "hold")
 }
 
 // systemd expands $ in a service's command line; $$ is a plain $.

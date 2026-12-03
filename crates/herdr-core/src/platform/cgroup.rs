@@ -15,10 +15,13 @@ use std::sync::OnceLock;
 /// The binary alone can't tell delegation: an older core can start this holder without it.
 pub const DELEGATED: &str = "HC_CGROUP_DELEGATED";
 
+/// Where the holder itself runs once its cgroup is divided: a cgroup with children holds no processes.
+const LEAF: &str = "holder";
+
 /// The holder's service cgroup, once divided; None: programs start where the holder is.
 static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// Divides the holder's cgroup when it is the holder's alone. Call once, before any program starts.
+/// Divides the holder's cgroup when its core delegated it. Call once, before any program starts.
 pub fn setup() {
     ROOT.get_or_init(|| {
         divide().unwrap_or_else(|e| {
@@ -36,7 +39,7 @@ fn divide() -> io::Result<Option<PathBuf>> {
     if !alone(&fs::read_to_string(root.join("cgroup.procs"))?, std::process::id()) {
         return Ok(None);
     }
-    let leaf = root.join("holder");
+    let leaf = root.join(LEAF);
     make(&leaf)?;
     fs::write(leaf.join("cgroup.procs"), "0")?;
     let wanted = controllers(&fs::read_to_string(root.join("cgroup.controllers"))?);
@@ -73,13 +76,11 @@ impl Group {
     }
 }
 
-/// Removes `name`'s group once its programs are gone. Ones that outlive it keep it until they end
-/// and the next removal, or the service's end, takes it.
-pub fn remove(name: &str) {
+/// Removes every empty terminal group, late ones too; callers serialize it with `group()` and its spawn.
+pub fn sweep() {
     let Some(Some(root)) = ROOT.get() else { return };
-    let _ = fs::remove_dir(root.join(name));
     for dir in fs::read_dir(root).into_iter().flatten().flatten() {
-        if dir.file_name() != "holder" && dir.file_type().is_ok_and(|t| t.is_dir()) {
+        if dir.file_name() != LEAF && dir.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = fs::remove_dir(dir.path()); // EBUSY while anything runs in it
         }
     }
@@ -95,9 +96,13 @@ fn make(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// The unified (v2) cgroup in `/proc/self/cgroup`, under /sys/fs/cgroup.
+/// The cgroup in `/proc/self/cgroup` on pure v2 only: systemd-oomd ignores hybrid setups.
 fn own(proc_self_cgroup: &str) -> Option<PathBuf> {
-    let path = proc_self_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
+    let mut lines = proc_self_cgroup.lines();
+    let path = lines.next()?.strip_prefix("0::")?.trim();
+    if lines.next().is_some() {
+        return None;
+    }
     let path = path.strip_prefix('/')?;
     (!path.is_empty() && !path.split('/').any(|p| p == "..")).then(|| Path::new("/sys/fs/cgroup").join(path))
 }
@@ -119,15 +124,14 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn only_a_unified_cgroup_path_counts() {
+    fn only_a_pure_v2_cgroup_path_counts() {
         let service = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hc-hold-1.service\n";
         assert_eq!(
             super::own(service).as_deref(),
             Some(Path::new("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/hc-hold-1.service"))
         );
         let hybrid = "12:memory:/user.slice\n1:name=systemd:/x\n0::/x/hc-hold-1.service\n";
-        assert_eq!(super::own(hybrid).as_deref(), Some(Path::new("/sys/fs/cgroup/x/hc-hold-1.service")));
-        for none in ["12:memory:/user.slice\n", "0::/\n", "0::/a/../b\n", "", "0::relative\n"] {
+        for none in [hybrid, "12:memory:/user.slice\n", "0::/\n", "0::/a/../b\n", "", "0::relative\n"] {
             assert_eq!(super::own(none), None, "{none:?}");
         }
     }
