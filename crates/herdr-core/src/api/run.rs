@@ -40,24 +40,31 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
             core.save(&st);
         }
     }
-    let (wait, output) = match timeout {
-        None => (None, None),
+    let waited = match timeout {
+        None => Ok((None, None)),
         Some(timeout) => {
             // A template's task: wait for the turn it started, not the idle before it.
             let after_turn = first_message.as_ref().and_then(|f| f.turn);
-            let r = watch(core, caller.clone(), id, WaitSpec { output: None, timeout, after_turn }).await;
-            let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
-            let read = ReadParams {
-                terminal: crate::terminals::address(id),
-                caller: None,
-                lines: if full_screen { 0 } else { FINISHED_LINES },
-            };
-            let text = tail(terminal_read(core, read).await.map(|r| r.text).unwrap_or_default(), id);
-            has_seen(core, caller.as_deref(), id);
-            (Some(r), Some(text))
+            let spec = WaitSpec { output: None, timeout, after_turn };
+            tokio::select! {
+                biased;
+                () = crate::server::request_cancelled() => Err(crate::server::cancelled()),
+                r = watch(core, caller.clone(), id, spec) => {
+                    let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
+                    let read = ReadParams {
+                        terminal: crate::terminals::address(id),
+                        caller: None,
+                        lines: if full_screen { 0 } else { FINISHED_LINES },
+                    };
+                    let text = tail(terminal_read(core, read).await.map(|r| r.text).unwrap_or_default(), id);
+                    has_seen(core, caller.as_deref(), id);
+                    Ok((Some(r), Some(text)))
+                }
+            }
         }
     };
     core.flush_saved().await?;
+    let (wait, output) = waited?;
     Ok(RunResult { terminal: Public(started), first_message, wait, output })
 }
 

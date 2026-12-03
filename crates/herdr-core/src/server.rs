@@ -14,27 +14,43 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 tokio::task_local! {
-    pub(crate) static SEND_CANCELLED: Arc<std::sync::atomic::AtomicBool>;
+    static CANCEL_ON_DISCONNECT: Arc<Cancellation>;
+}
+
+struct Cancellation {
+    send: bool,
+    cancelled: tokio::sync::watch::Sender<bool>,
+}
+
+impl Cancellation {
+    fn for_request(request: &Value) -> Option<Arc<Self>> {
+        let send = request["method"] == "terminal.send";
+        (send || (request["method"] == "terminal.run" && request["params"]["wait"] == true))
+            .then(|| Arc::new(Self { send, cancelled: tokio::sync::watch::Sender::new(false) }))
+    }
+
+    fn cancel(&self) {
+        self.cancelled.send_replace(true);
+    }
 }
 
 pub(crate) fn check_cancelled() -> Result<(), RpcError> {
-    if SEND_CANCELLED.try_with(|c| c.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(false) {
+    if CANCEL_ON_DISCONNECT.try_with(|c| c.send && *c.cancelled.borrow()).unwrap_or(false) {
         Err(RpcError::new("cancelled", "send cancelled before typing", "send again if still needed"))
     } else {
         Ok(())
     }
 }
 
-pub(crate) async fn send_cancelled() -> RpcError {
-    if SEND_CANCELLED.try_with(|_| ()).is_err() {
+pub(crate) fn cancelled() -> RpcError {
+    RpcError::new("cancelled", "caller cancelled the request", "check the terminal before retrying")
+}
+
+pub(crate) async fn request_cancelled() {
+    let Ok(mut cancelled) = CANCEL_ON_DISCONNECT.try_with(|c| c.cancelled.subscribe()) else {
         return std::future::pending().await;
-    }
-    loop {
-        if let Err(err) = check_cancelled() {
-            return err;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    };
+    let _ = cancelled.wait_for(|&cancelled| cancelled).await;
 }
 
 type Reader = BufReader<platform::AsyncRead>;
@@ -196,38 +212,33 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         }
         let handling = handle(&core, None, Some(&plain), line.as_bytes());
         // An exec ends when its caller goes away.
-        let method = serde_json::from_str::<Value>(&line).ok().and_then(|r| r["method"].as_str().map(String::from));
-        let handled = match method.as_deref() {
+        let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
+        let handled = match request["method"].as_str() {
             Some("machine.exec") => tokio::select! {
                 handled = handling => handled,
                 () = closed(&mut read, &mut ahead) => return Ok(()),
             },
-            // A put ends only once its reply can't arrive: a caller done
-            // sending (`printf … | hc connect`) still waits for its path.
-            Some("terminal.put") => tokio::select! {
+            Some("terminal.put" | "terminal.wait") => tokio::select! {
+                biased;
+                () = disconnected(&mut read, &mut ahead) => return Ok(()),
                 handled = handling => handled,
-                () = async {
-                    closed(&mut read, &mut ahead).await;
-                    platform::reply_closed(read.get_ref()).await;
-                } => return Ok(()),
             },
-            Some("terminal.send") => {
-                let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let handling = SEND_CANCELLED.scope(cancelled.clone(), handling);
-                tokio::pin!(handling);
-                tokio::select! {
-                    handled = &mut handling => handled,
-                    () = async {
-                        closed(&mut read, &mut ahead).await;
-                        platform::reply_closed(read.get_ref()).await;
-                    } => {
-                        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
-                        handling.await;
-                        return Ok(());
+            _ => match Cancellation::for_request(&request) {
+                Some(cancelled) => {
+                    let handling = CANCEL_ON_DISCONNECT.scope(cancelled.clone(), handling);
+                    tokio::pin!(handling);
+                    tokio::select! {
+                        biased;
+                        () = disconnected(&mut read, &mut ahead) => {
+                            cancelled.cancel();
+                            handling.await;
+                            return Ok(());
+                        }
+                        handled = &mut handling => handled,
                     }
                 }
-            }
-            _ => handling.await,
+                None => handling.await,
+            },
         };
         let wrote = match &handled.reply {
             Some(reply) => write.write_all(format!("{reply}\n").as_bytes()).await,
@@ -269,6 +280,12 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     crate::api::forget_puts(&mut core.lock(), |t| t.conn == key);
     writer.abort();
     result
+}
+
+/// A plain caller can finish sending while still waiting for its reply.
+async fn disconnected(read: &mut Reader, ahead: &mut Vec<u8>) {
+    closed(read, ahead).await;
+    platform::reply_closed(read.get_ref()).await;
 }
 
 /// Returns once a plain connection is closed; what it sends meanwhile is
@@ -365,10 +382,7 @@ async fn write_frames(core: Arc<Core>, conn: Arc<Conn>, mut write: Writer) -> io
 
 async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> io::Result<()> {
     let u16_at = |p: &[u8], i: usize| u16::from_le_bytes([p[i], p[i + 1]]);
-    // Execs and puts running for this connection by request id: they end when it
-    // closes, or when it gives up on one (`$/cancelRequest`).
-    let mut execs = Execs::default();
-    let mut sends = Sends::default();
+    let mut inflight = Inflight::default();
     while let Some((channel, kind, payload)) = wire::read_frame(read).await? {
         if channel != 0 && crate::remote::relay_in(core, conn, channel, kind, &payload) {
             continue;
@@ -386,15 +400,13 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
                 let request = serde_json::from_slice::<Value>(&payload).unwrap_or_default();
                 if request["method"] == "$/cancelRequest" {
                     let id = request["params"]["id"].to_string();
-                    execs.0.iter().filter(|(of, _)| *of == id).for_each(|(_, exec)| exec.abort());
-                    sends.cancel(Some(&id));
+                    inflight.cancel(Some(&id));
                     continue;
                 }
-                let cancelled = sends.track(&request);
                 let pending = crate::api::begin_read(conn, &request);
                 let (core, conn) = (core.clone(), conn.clone());
                 let call = async move {
-                    let handled = SEND_CANCELLED.scope(cancelled, handle(&core, Some(&conn), None, &payload)).await;
+                    let handled = handle(&core, Some(&conn), None, &payload).await;
                     drop(pending);
                     if let Some(reply) = &handled.reply {
                         conn.with(|out| {
@@ -416,11 +428,7 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
                     call.await;
                     continue;
                 }
-                let task = tokio::spawn(call);
-                if matches!(request["method"].as_str(), Some("machine.exec" | "terminal.put")) {
-                    execs.0.retain(|(_, exec)| !exec.is_finished());
-                    execs.0.push((request["id"].to_string(), task.abort_handle()));
-                }
+                inflight.spawn(request, |_| call);
             }
             (0, _) => {}
             (ch, wire::DATA) => core.viewer_input(conn, ch, &payload, false),
@@ -448,44 +456,57 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
     Ok(())
 }
 
-/// Only the draft hold observes cancellation; input already being typed must finish.
-#[derive(Default)]
-pub(crate) struct Sends(Vec<(String, std::sync::Weak<std::sync::atomic::AtomicBool>)>);
+enum Pending {
+    Abort(tokio::task::AbortHandle),
+    // Program startup and input already being typed must finish.
+    Cooperative(std::sync::Weak<Cancellation>),
+}
 
-impl Sends {
-    pub(crate) fn track(&mut self, request: &Value) -> Arc<std::sync::atomic::AtomicBool> {
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if request["method"] == "terminal.send" {
-            self.0.retain(|(_, flag)| flag.strong_count() > 0);
-            self.0.push((request["id"].to_string(), Arc::downgrade(&cancelled)));
-        }
-        cancelled
+/// Requests that observe explicit cancellation or the end of their connection.
+#[derive(Default)]
+pub(crate) struct Inflight(Vec<(String, Pending)>);
+
+impl Inflight {
+    pub(crate) fn spawn<F>(&mut self, request: Value, call: impl FnOnce(Value) -> F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (id, pending) = if let Some(cancelled) = Cancellation::for_request(&request) {
+            let id = request["id"].to_string();
+            let pending = Pending::Cooperative(Arc::downgrade(&cancelled));
+            tokio::spawn(CANCEL_ON_DISCONNECT.scope(cancelled, call(request)));
+            (id, pending)
+        } else if matches!(request["method"].as_str(), Some("machine.exec" | "terminal.put" | "terminal.wait")) {
+            let id = request["id"].to_string();
+            (id, Pending::Abort(tokio::spawn(call(request)).abort_handle()))
+        } else {
+            tokio::spawn(call(request));
+            return;
+        };
+        self.0.retain(|(_, pending)| match pending {
+            Pending::Abort(task) => !task.is_finished(),
+            Pending::Cooperative(flag) => flag.strong_count() > 0,
+        });
+        self.0.push((id, pending));
     }
 
     pub(crate) fn cancel(&self, id: Option<&str>) {
-        for (of, flag) in &self.0 {
-            if id.is_none_or(|id| id == of)
-                && let Some(flag) = flag.upgrade()
-            {
-                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        for (_, pending) in self.0.iter().filter(|(of, _)| id.is_none_or(|id| id == of)) {
+            match pending {
+                Pending::Abort(task) => task.abort(),
+                Pending::Cooperative(flag) => {
+                    if let Some(flag) = flag.upgrade() {
+                        flag.cancel();
+                    }
+                }
             }
         }
     }
 }
 
-impl Drop for Sends {
+impl Drop for Inflight {
     fn drop(&mut self) {
         self.cancel(None);
-    }
-}
-
-/// A connection's running execs by request id, ended with it.
-#[derive(Default)]
-struct Execs(Vec<(String, tokio::task::AbortHandle)>);
-
-impl Drop for Execs {
-    fn drop(&mut self) {
-        self.0.iter().for_each(|(_, exec)| exec.abort());
     }
 }
 
