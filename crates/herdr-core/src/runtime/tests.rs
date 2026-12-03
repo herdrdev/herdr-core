@@ -404,6 +404,27 @@ async fn a_wait_leaves_nothing_registered_however_it_ends() {
     assert_eq!(left, (0, 0), "(event subscriptions, output watchers) left behind");
 }
 
+#[tokio::test]
+async fn output_already_on_the_screen_ends_a_wait_at_once() {
+    let (core, root) = test_core();
+    let id = {
+        let mut st = core.lock();
+        let id = st
+            .reg
+            .create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, now_ms())
+            .unwrap();
+        st.screens.insert(id, Screen::new(80, 24, 1 << 20));
+        id
+    };
+    // Printed before the wait started, like a password prompt that beats the
+    // caller's next command: still the text a person reads on the screen.
+    core.output(&mut core.lock(), id, b"question@192.168.8.77's password: ");
+    let spec = crate::wait::WaitSpec { output: Some("assword".into()), timeout: Duration::ZERO, after_turn: None };
+    assert_eq!(core.wait(id, spec, None).await.reason, "output");
+    drop(core);
+    remove_root(&root);
+}
+
 fn test_core() -> (Arc<Core>, PathBuf) {
     let root = std::env::temp_dir().join(format!("hc-persistence-{}", platform::random_hex()));
     let paths = Paths {

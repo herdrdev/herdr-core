@@ -56,8 +56,8 @@ dialog may be open), fix that, then send the task. Don't blindly resend.
 - `hc wait --children all`: until none of your children is working.
 - `hc wait --children any`: unseen news or the next update. Returns immediately if nobody is working and there's no news or message.
 - `hc wait <t>`: until that terminal stops working or exits.
-- `hc wait <t> --output ready`: until it prints `ready`. It only sees output
-  printed after the wait starts; if it may already be there, `hc read` first.
+- `hc wait <t> --output ready`: until its screen shows `ready`, already
+  there or newly printed.
 
 One wait per tool call. Messages to you arrive only after your tool call
 ends, so end it, look at the result, then wait again if needed. A wait that
