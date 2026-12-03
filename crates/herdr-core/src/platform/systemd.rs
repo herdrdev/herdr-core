@@ -299,9 +299,13 @@ fn service_command_args(command: &Command, log_path: &Path, systemd_version: u32
     command_arguments
 }
 
-/// A holder gets its cgroup to divide, one group per terminal (see `cgroup.rs`); a core needs none.
-fn delegation(cmd: &Command) -> Option<OsString> {
-    cmd.get_args().next().is_some_and(|arg| arg == "hold").then(|| "Delegate=yes".into())
+/// A holder gets its cgroup delegated, and the marker that tells it so; a core needs neither.
+fn delegation(cmd: &Command) -> Vec<OsString> {
+    if cmd.get_args().next().is_some_and(|arg| arg == "hold") {
+        vec!["Delegate=yes".into(), format!("Environment={}=1", super::cgroup::DELEGATED).into()]
+    } else {
+        Vec::new()
+    }
 }
 
 fn shutdown_order(cmd: &Command, log: &Path) -> OsString {
@@ -792,8 +796,8 @@ mod tests {
     #[test]
     fn only_holders_get_their_cgroup_delegated() {
         let delegation = |command: &str| super::delegation(Command::new("/bin/hc").arg(command));
-        assert_eq!(delegation("hold"), Some("Delegate=yes".into()));
-        assert_eq!(delegation("serve"), None);
+        assert_eq!(delegation("hold"), ["Delegate=yes", "Environment=HC_CGROUP_DELEGATED=1"]);
+        assert!(delegation("serve").is_empty());
     }
 
     #[test]

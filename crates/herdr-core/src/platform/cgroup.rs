@@ -3,15 +3,17 @@
 //! program in a group named after its terminal, so the kernel and systemd-oomd
 //! can see, limit or end one terminal instead of all of them.
 //!
-//! Only a holder alone in its cgroup divides it: one started any other way
-//! shares a cgroup with its core (or whatever started that), which isn't ours.
-//! Anything unexpected leaves programs where they start without this.
+//! A holder divides its cgroup only if its core set [`DELEGATED`] and it is the only
+//! process there; otherwise programs start in the holder's own cgroup.
 
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+/// The binary alone can't tell delegation: an older core can start this holder without it.
+pub const DELEGATED: &str = "HC_CGROUP_DELEGATED";
 
 /// The holder's service cgroup, once divided; None: programs start where the holder is.
 static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -27,6 +29,9 @@ pub fn setup() {
 }
 
 fn divide() -> io::Result<Option<PathBuf>> {
+    if std::env::var_os(DELEGATED).is_none() {
+        return Ok(None);
+    }
     let Some(root) = own(&fs::read_to_string("/proc/self/cgroup")?) else { return Ok(None) };
     if !alone(&fs::read_to_string(root.join("cgroup.procs"))?, std::process::id()) {
         return Ok(None);
