@@ -13,9 +13,35 @@
             "minimum": 0,
             "type": "integer"
           },
+          "position": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The position after the first paint, as its POSITION frame says. With `positions` only."
+          },
+          "positions": {
+            "description": "True only when every core on the path sends POSITION (kind 7) after each paint.",
+            "type": "boolean"
+          },
           "resize_notifications": {
             "description": "True only when the entire path sends RESIZE before replacement paints.\nFalse or absent means the observer must track size changes separately.",
             "type": "boolean"
+          },
+          "resume": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Resume"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `since` only: \"exact\" (the stream starts with the output since,\nbyte for byte), \"repaint\" (a paint: the screen changed shape since, by\na resize or a read scrolling it) or \"gap\" (a paint: the position is from\nanother epoch, ahead of the output or older than what is kept)."
           },
           "terminal": {
             "$ref": "#/components/schemas/Terminal"
@@ -25,7 +51,8 @@
           "channel",
           "terminal",
           "resize_notifications",
-          "automatic_input"
+          "automatic_input",
+          "positions"
         ],
         "type": "object"
       },
@@ -687,6 +714,28 @@
         ],
         "type": "object"
       },
+      "Position": {
+        "description": "A point in a terminal's output: viewers learn it from POSITION frames.",
+        "properties": {
+          "epoch": {
+            "description": "Names one screen's output: it changes when the core or the program restarts.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "description": "Bytes of output (what viewers receive) since the epoch began.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "epoch",
+          "offset"
+        ],
+        "type": "object"
+      },
       "PutBeginResult": {
         "properties": {
           "transfer": {
@@ -769,6 +818,26 @@
           "removed"
         ],
         "type": "object"
+      },
+      "Resume": {
+        "description": "How a reattach with `since` began.",
+        "oneOf": [
+          {
+            "const": "exact",
+            "description": "The output since that position, byte for byte: nothing lost or repeated.",
+            "type": "string"
+          },
+          {
+            "const": "repaint",
+            "description": "A paint: the output since that position is still held, but the screen\nchanged in a way its bytes don't carry (a resize, or a read scrolling it).",
+            "type": "string"
+          },
+          {
+            "const": "gap",
+            "description": "A paint: that position is from another epoch, ahead of the output, or\nolder than what is kept. Output written in between is lost.",
+            "type": "string"
+          }
+        ]
       },
       "RunResult": {
         "properties": {
@@ -2514,6 +2583,16 @@
           }
         },
         {
+          "description": "Send POSITION (kind 7) after every paint: the DATA after it is the\noutput from that position.",
+          "name": "positions",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Send POSITION (kind 7) after every paint: the DATA after it is the\noutput from that position.",
+            "type": "boolean"
+          }
+        },
+        {
           "description": "Observer understands core-to-viewer RESIZE before replacement paints.",
           "name": "resize_notifications",
           "required": false,
@@ -2541,6 +2620,23 @@
             "maximum": 65535,
             "minimum": 0,
             "type": "integer"
+          }
+        },
+        {
+          "description": "Where this viewer left off: its last POSITION plus the DATA bytes after\nit. When the core still holds everything since, the stream starts with\nexactly that output instead of a paint (`resume` says which).",
+          "name": "since",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Where this viewer left off: its last POSITION plus the DATA bytes after\nit. When the core still holds everything since, the stream starts with\nexactly that output instead of a paint (`resume` says which)."
           }
         },
         {

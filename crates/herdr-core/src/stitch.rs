@@ -292,12 +292,14 @@ impl Core {
         }
         if st.screens.contains_key(&id) {
             let paint = crate::viewers::first_paint(&st, id, 0);
+            // Viewers missed the scrolling: its bytes don't take them to this screen.
+            let tape = self.tape(&mut st, id);
+            tape.barrier();
+            let position = tape.position();
             let recovering = st.screens[&id].continuation().is_none();
             for v in st.viewers.get_mut(&id).into_iter().flatten() {
                 v.recovering = recovering;
-                v.conn.with(|out| {
-                    out.data(v.channel, &paint);
-                });
+                v.paint(&paint, position);
             }
         }
         let capture = result?;

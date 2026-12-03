@@ -425,6 +425,17 @@ pub struct AttachParams {
     #[arg(skip)]
     #[serde(default)]
     pub resumed: bool,
+    /// Send POSITION (kind 7) after every paint: the DATA after it is the
+    /// output from that position.
+    #[arg(skip)]
+    #[serde(default)]
+    pub positions: bool,
+    /// Where this viewer left off: its last POSITION plus the DATA bytes after
+    /// it. When the core still holds everything since, the stream starts with
+    /// exactly that output instead of a paint (`resume` says which).
+    #[arg(skip)]
+    #[serde(default)]
+    pub since: Option<crate::viewers::Position>,
     /// Who is calling (`HC_TERMINAL_ID` inside a terminal): never itself.
     #[arg(skip)]
     #[serde(default)]
@@ -442,6 +453,17 @@ pub struct AttachResult {
     pub resize_notifications: bool,
     /// The entire attach path accepts AUTOMATIC_INPUT (kind 6). Absent means use DATA.
     pub automatic_input: bool,
+    /// True only when every core on the path sends POSITION (kind 7) after each paint.
+    pub positions: bool,
+    /// The position after the first paint, as its POSITION frame says. With `positions` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<crate::viewers::Position>,
+    /// With `since` only: "exact" (the stream starts with the output since,
+    /// byte for byte), "repaint" (a paint: the screen changed shape since, by
+    /// a resize or a read scrolling it) or "gap" (a paint: the position is from
+    /// another epoch, ahead of the output or older than what is kept).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<crate::viewers::Resume>,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Default)]

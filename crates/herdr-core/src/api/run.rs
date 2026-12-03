@@ -201,6 +201,7 @@ pub(super) async fn start(
                 }
             } else {
                 st.screens.remove(&id);
+                st.tapes.remove(&id);
                 core.remove(&mut st, id);
             }
             let error = match other {

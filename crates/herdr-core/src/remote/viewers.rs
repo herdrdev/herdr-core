@@ -16,6 +16,8 @@ pub struct Relayed {
     pub params: Value,
     pub active_at: Instant,
     pub size_pending: bool,
+    /// Where its stream stood when the line dropped (`positions` only).
+    pub since: Option<crate::viewers::Position>,
 }
 
 /// Why an opted-in stream was refused: a hop on the way lost resize support.
@@ -38,7 +40,11 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
         let mut params = r.params.clone();
         params["history"] = 0.into();
         params["resumed"] = true.into();
+        if let Some(since) = r.since {
+            params["since"] = json!(since);
+        }
         negotiate_resize(&line, &mut params);
+        negotiate_positions(&line, &mut params);
         let deadline = deadline_for(&core, "terminal.attach", &params);
         let sink = ((r.conn.clone(), here), r.params["resize_notifications"] == true);
         let reply = line.call_into(&m.name, "terminal.attach", params, Some(sink), deadline).await;
@@ -52,7 +58,12 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
             continue;
         };
         let reply = reply.ok();
-        if r.automatic_input && reply.as_ref().is_some_and(|reply| !automatic_input(&line, reply)) {
+        // A capability the stream had and the new path lacks ends it: attach again.
+        let lost = |reply: &Value| {
+            (r.automatic_input && !automatic_input(&line, reply))
+                || (r.params["positions"] == true && reply["positions"] != true)
+        };
+        if reply.as_ref().is_some_and(lost) {
             st.relayed.remove(&key);
             close_remote_viewer(&line, reply.as_ref().unwrap());
             r.conn.with(|out| out.close(here, b""));
@@ -124,6 +135,16 @@ pub(super) fn automatic_input(line: &Line, reply: &Value) -> bool {
     line.features.iter().any(|f| f == "automatic_input") && reply["automatic_input"] == true
 }
 
+/// A core without positions would ignore them: ask only where they come back.
+fn negotiate_positions(line: &Line, params: &mut Value) {
+    if !line.features.iter().any(|f| f == "positions")
+        && let Some(params) = params.as_object_mut()
+    {
+        params.remove("positions");
+        params.remove("since");
+    }
+}
+
 pub(super) fn negotiate_resize(line: &Line, params: &mut Value) {
     if params["resize_notifications"] == true && !line.features.iter().any(|f| f == "resize_notifications") {
         params["resize_notifications"] = false.into();
@@ -135,6 +156,7 @@ pub(super) fn negotiate_resize(line: &Line, params: &mut Value) {
 pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Value) -> Result<Value, RpcError> {
     let line = line(core, m).await?;
     negotiate_resize(&line, &mut params);
+    negotiate_positions(&line, &mut params);
     let here = conn.new_channel();
     conn.with(|out| out.open_paused(here));
     let deadline = deadline_for(core, "terminal.attach", &params);
@@ -151,6 +173,13 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
             params["resize_notifications"] = enabled.into();
             let automatic_input = automatic_input(&line, &r);
             r["automatic_input"] = automatic_input.into();
+            let positions = r["positions"] == true;
+            r["positions"] = positions.into();
+            params["positions"] = positions.into();
+            // A reattach resumes from where the stream is then, not from here.
+            if let Some(params) = params.as_object_mut() {
+                params.remove("since");
+            }
             let viewer = Relayed {
                 automatic_input,
                 line,
@@ -165,6 +194,7 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
                 params,
                 active_at: Instant::now(),
                 size_pending: false,
+                since: None,
             };
             conn.outbox().set_relayed(here, true);
             core.lock().relayed.insert((conn_key(conn), here), viewer);

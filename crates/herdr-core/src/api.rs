@@ -21,6 +21,7 @@ pub const FEATURES: &[&str] = &[
     "status",
     "shell",
     "resize_notifications",
+    "positions",
     "automatic_input",
     "restart_environment",
     "put_chunks",
@@ -474,13 +475,18 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
         size: (p.cols, p.rows),
         display: p.display,
         resumed: p.resumed,
+        positions: p.positions,
+        since: p.since,
     };
-    let channel = core.attach(conn, id, req)?;
+    let attached = core.attach(conn, id, req)?;
     Ok(AttachResult {
-        channel,
+        channel: attached.channel,
         terminal: Public(record(core, id)?),
         resize_notifications: p.observe && p.resize_notifications,
         automatic_input: true,
+        positions: p.positions,
+        position: attached.position,
+        resume: attached.resume,
     })
 }
 

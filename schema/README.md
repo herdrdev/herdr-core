@@ -58,6 +58,7 @@ most 16 MiB.
 | 4 | FOCUS | viewer → core: 1 gained focus, 0 lost it |
 | 5 | FACTS | viewer → core: JSON display facts (`Display` in the schema) |
 | 6 | AUTOMATIC_INPUT | viewer → core: terminal-generated reply bytes, not human activity |
+| 7 | POSITION | core → viewer that asked for `positions`: u64 LE epoch, u64 LE offset |
 
 Channel 0 carries JSON-RPC both ways. Calls on it run side by side.
 
@@ -101,6 +102,50 @@ serialized only when the observer has credit. The attach reply precedes stream
 frames, including on core-to-core relays and reconnects.
 Without this opt-in, existing event-driven observers keep their previous output
 behavior: no additional resize paints or RESIZE frames.
+
+### Resume positions
+
+A terminal's output position is an `epoch` (a random number below 2^53, new
+when its screen is: a core restart or a kept program's recovery) and an
+`offset` (bytes of output viewers receive, after the queries the core answers,
+since the epoch began). A viewer asks for it with `positions: true` on
+`terminal.attach`; the reply confirms `positions: true` only when every core on
+the path sends it (cores advertise `positions` in `hello.features`) and carries
+the `position` after the first paint. The core then sends POSITION right after
+every paint on that channel: the first paint, the repaint of a viewer that fell
+behind, a confirmed observer's resize paint, and the paint after a read scrolled
+the screen. The DATA after a POSITION is exactly the output from that offset,
+so the viewer's position is its last POSITION plus the DATA bytes it consumed
+since. A POSITION that differs from that count means the paint before it
+replaced output. POSITION takes no credit.
+
+To reattach where it left off, a viewer sends that position as
+`since: {"epoch": ..., "offset": ...}`. The reply's `resume` says how the stream
+starts:
+
+- `exact`: the output since that offset, byte for byte, in place of the first
+  paint, then POSITION and live output. Nothing is lost or repeated; with
+  nothing written since, no bytes come before the POSITION. The core keeps the
+  most recent output of each live terminal for this, 1024 KiB by default
+  (`resume_kb` in config.toml).
+- `repaint`: the position is valid and its output is still kept, but the screen
+  changed shape after it (the terminal was resized, including by the viewer's
+  own size on this attach, or a read scrolled the screen), so those bytes would
+  not reproduce it. A normal paint with the requested `history` follows.
+- `gap`: the position names another epoch (the core or the program restarted),
+  is ahead of the output, or is older than what is kept. A normal paint with
+  the requested `history` follows; output written in between is lost.
+
+Without `since` the reply has no `resume`. When the last typing viewer leaves
+and it asked for `positions`, the terminal keeps that viewer's size, so a viewer
+that was alone and comes back at the same size after output was written gets
+`exact`. A last typing viewer that did not ask for `positions` still leaves the
+headless size behind, as before.
+A core relaying a stream from another machine keeps the position as frames
+pass; when its line drops it writes no notice into such a stream and, once the
+line is back, reattaches with `since`, so the viewer gets exactly what it
+missed when the other core still can. If the new path lacks `positions`, the
+stream closes; attach again.
 
 Flow control: a stream starts with 256 KiB of credit. The viewer sends
 CREDIT for the bytes it has written out. A viewer that falls more than
