@@ -378,6 +378,13 @@ pub fn endpoints(_state: &Path) -> (PathBuf, String) {
     (PathBuf::from(r"\\.\pipe\"), format!("herdr-core-{user}-"))
 }
 
+/// Windows has no private socket for a forward yet: `socket` forwards are refused there.
+pub type PrivateListener = tokio::net::TcpListener;
+
+pub fn private_listener(_path: &Path) -> io::Result<PrivateListener> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "private forward sockets are Unix-only for now"))
+}
+
 pub fn private_dir(path: &Path) -> io::Result<()> {
     if path.as_os_str().to_string_lossy().starts_with(r"\\.\pipe") {
         return Ok(());

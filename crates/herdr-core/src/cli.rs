@@ -14,12 +14,14 @@ use std::io::{IsTerminal, Read};
 
 mod file;
 mod machine;
+mod net;
 mod output;
 mod run;
 mod server;
 mod update;
 use file::*;
 use machine::*;
+use net::NetCmd;
 use output::*;
 use run::*;
 use server::*;
@@ -77,6 +79,11 @@ enum Cmd {
     File {
         #[command(subcommand)]
         action: FileCmd,
+    },
+    /// Carry a port on a machine's loopback here.
+    Net {
+        #[command(subcommand)]
+        action: NetCmd,
     },
     /// Start, stop or inspect the core.
     Server {
@@ -640,6 +647,10 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         }
         Cmd::Update { from: Some(from), force, .. } => update(&paths, &from, force)?,
         Cmd::Machine { action } => machine(&paths, action, call)?,
+        Cmd::Net { action } => {
+            net::net(&paths, action)?;
+            return Ok(None);
+        }
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
             None => return Ok(None),
@@ -841,6 +852,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("file read", "file.read"),
     ("file write", "file.write"),
     ("file edit", "file.edit"),
+    ("net forward", "net.forward"),
     ("events", "events.subscribe"),
     ("templates", "templates.list"),
     ("schema", "rpc.discover"),
@@ -864,6 +876,13 @@ pub const API_ONLY: &[&str] = &[
     "terminal.put_chunk",
     "terminal.put_finish",
     "terminal.put_abort",
+    "net.connect",
+    "net.unforward",
+    "browser.open",
+    "browser.connect",
+    "browser.close",
+    "browser.share",
+    "browser.list",
 ];
 
 #[cfg(test)]

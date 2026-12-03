@@ -40,9 +40,10 @@ Errors are JSON-RPC errors with a stable kind and a hint:
 ```
 
 `hello` with `{"framed": true}` switches the connection to **framed mode**
-after its reply. Use framed mode for `terminal.attach` and the four upload
-methods `terminal.put_begin`, `terminal.put_chunk`, `terminal.put_finish` and
-`terminal.put_abort`. Other methods work in both modes.
+after its reply. Use framed mode for `terminal.attach`, `net.connect`,
+`net.forward` and the four upload methods `terminal.put_begin`,
+`terminal.put_chunk`, `terminal.put_finish` and `terminal.put_abort`.
+Other methods work in both modes.
 
 ## Framed mode
 
@@ -217,6 +218,94 @@ A remote stream's `missed`, and each successful establishment of its event
 subscription (including the first connection), are reported locally as `missed`
 to unfiltered and document subscribers, using the local sequence. Refetch documents on all
 watched machines after it.
+
+## Ports
+
+Cores that advertise `net` in `hello.features` carry TCP ports on a
+machine's loopback, for a client that needs a server there (a dev server on
+another machine, opened in a browser here). Only loopback: the methods take a
+port, never a host. **Nothing is reachable until the machine's owner lists
+it**: a port must be in `forward_ports` in that machine's own
+`config.toml` (default empty). Any other port is refused with kind
+`not_allowed`, whose hint names the key.
+
+`net.connect {port, on?}` (framed) connects to `127.0.0.1:port`, then
+`[::1]:port`, on that machine and returns a `channel` carrying that one TCP
+connection's bytes both ways. Nothing listening is `not_found`. Unlike an
+attach stream, a port stream never drops bytes: each side sends at most the
+credit the other gave (256 KiB to start) and sends CREDIT for what it has
+written out. A client that sends past its credit has the stream closed. When
+the port closes the connection, the core sends what is queued, then CLOSE;
+the client ends it with CLOSE. A lost line to the machine ends the stream with
+`{"reason":"lost the line to rohan"}`: bytes in flight are gone, so it is
+not resumed.
+
+`net.forward {port, on?, socket?, private?, caller?}` (framed) listens here
+and carries every connection to that port there, returning `{id, url, port}`
+(`url` is `http://127.0.0.1:<port>`), or `{id, socket}` with `socket: true`:
+a Unix socket of mode 0600 in a 0700 folder, which only this account can
+open. A 127.0.0.1 listener can be reached by every account on this machine;
+a machine whose config sets `shared_host = true` refuses one asked for with
+`private: true` (kind `shared_host`), so a client can insist on a private
+socket there. A forward lasts until `net.unforward {id}`, until the connection
+that asked for it closes, or until the line to its machine is lost. Every
+forward is written to the core's log when it opens (id, `caller` or "a
+client", machine, port) and when it ends (how long it lasted). A core keeps at
+most 64 forwards, each carrying at most 64 connections at once. A machine
+whose hc lacks `net` answers `needs_update`. `hc net forward PORT --on
+MACHINE` holds one forward open until it is interrupted; the other two are
+API-only.
+
+## Browsers
+
+Cores that advertise `browser` in `hello.features` host headless Chromium
+browsers by an opaque `id` (a client's pane address; hc keeps no layout), on
+the machine that owns the work, for every client that should see the same page.
+
+`browser.open {id, url?, on?}` starts the browser for `id` (`HC_BROWSER`,
+else Chromium or Chrome found on that machine) unless it runs, returning
+`{id, pid, started}`. The core speaks to it only over its debugging pipe: no
+port is opened, ever. Its profile is a 0700 folder in the core's state,
+removed when the browser ends. A browser belongs to the actor that opened it
+(the `caller` terminal, else any client of the core without one): another
+actor's `browser.open` or `browser.connect` is refused with kind
+`not_shared` until the opener calls `browser.share {id}`.
+
+`browser.connect {id, on?, caller?}` (framed) returns `{channel, focused}`.
+On the channel, both ways, are CDP messages, each ended by a NUL byte, with
+credit as on a port stream. Each client gets a browser session of its own and
+the core rewrites ids and session ids, so a client sees the browser as if it
+were its only client: it never sees another client's replies or sessions, and
+cannot address them. Sessions alone are not the boundary: only calls scoped
+to pages pass (`Browser.getVersion` and the page domains; never other
+`Browser.*`, `Storage.*`, `SystemInfo`, new browser contexts, or
+`Target.setAutoAttach` on the browser session), and a target a client created
+(or a popup opened from one) is that client's alone: other clients do not see
+it in `Target.getTargets` or target events, and cannot attach to, activate or
+close it. Targets nobody created through hc, such as the page the browser
+opened with, are shared by the clients it admits. A refused call is answered
+with a CDP error and never reaches the browser. A client's own targets close
+when it leaves. A client that falls 4 MiB behind is closed with
+`{"reason":"fell behind"}`: a CDP stream cannot skip messages. FOCUS 1 on a
+stream says a person is looking through it, FOCUS 0 that they left; `focused`
+tells a client arriving that someone is.
+
+`browser.close {id}` ends the browser and every stream on it
+(`{"reason":"the browser ended"}`); `browser.list {on?}` lists them.
+A core runs at most 8 browsers, each with at most 8 clients, and takes one CDP
+message of at most 16 MiB.
+
+Unfiltered subscribers receive `browser` events:
+
+```
+{"jsonrpc":"2.0","method":"event","params":{"seq":51,"type":"browser","data":{"id":"local/tb1/p2","event":"navigated","actor":{"kind":"agent","terminal":"t9"},"url":"http://localhost:3000/"}}}
+```
+
+`event` is `opened`, `shared`, `closed`, `connected`, `disconnected`, `navigated` (a
+client sent `Page.navigate`; with `url`) or `focus` (with `focused`). `actor`
+is `{kind:"agent", terminal}` when the client passed `caller`, else
+`{kind:"client"}`. Events from an added machine carry `machine`. The browser
+host does not run on Windows yet (`unsupported`).
 
 ## Status
 

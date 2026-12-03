@@ -90,6 +90,10 @@ pub struct State {
     pub line_tasks: HashMap<String, tokio::task::AbortHandle>,
     /// Viewers here on terminals there, by (connection, channel here).
     pub relayed: HashMap<(usize, u32), crate::remote::Relayed>,
+    /// Byte streams here relayed there, the same way (`remote/pipes.rs`).
+    pub piped: crate::remote::Piped,
+    pub net: crate::net::Net,
+    pub browsers: crate::browser::Browsers,
     /// Cores that dialed in, by id (kept), and the line to each while connected.
     pub peers: std::collections::BTreeMap<String, crate::remote::Peer>,
     pub peer_lines: HashMap<String, (usize, Arc<crate::remote::Line>)>,

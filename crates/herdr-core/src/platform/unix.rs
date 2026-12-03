@@ -162,6 +162,20 @@ pub fn endpoints(state: &Path) -> (PathBuf, String) {
 }
 
 /// A directory only this user can enter.
+/// A socket only this account can open: made inside a 0700 folder, then set to 0600.
+pub type PrivateListener = tokio::net::UnixListener;
+
+pub fn private_listener(path: &Path) -> io::Result<PrivateListener> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = path.parent() {
+        private_dir(dir)?;
+    }
+    let _ = std::fs::remove_file(path);
+    let listener = tokio::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
 pub fn private_dir(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
@@ -767,6 +781,50 @@ impl Write for PtyIo {
     fn flush(&mut self) -> io::Result<()> {
         self.master.flush()
     }
+}
+
+/// Starts a browser that speaks CDP on fds 3 (commands in) and 4 (replies
+/// out), Chromium's `--remote-debugging-pipe`: no port, so nothing outside
+/// this core can reach it. Returns the process, its replies and its commands.
+pub fn spawn_cdp_pipe(
+    program: &std::path::Path,
+    args: &[String],
+) -> io::Result<(tokio::process::Child, super::CdpReplies, super::CdpCommands)> {
+    fn pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+        let mut fds = [0; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: pipe() just returned two fds this process owns and nothing else holds.
+        let (read, write) =
+            unsafe { (std::os::fd::OwnedFd::from_raw_fd(fds[0]), std::os::fd::OwnedFd::from_raw_fd(fds[1])) };
+        for fd in [&read, &write] {
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        Ok((read, write))
+    }
+    let (commands_read, commands_write) = pipe()?;
+    let (replies_read, replies_write) = pipe()?;
+    let (commands_fd, replies_fd) = (commands_read.as_raw_fd(), replies_write.as_raw_fd());
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    // SAFETY: only dup and dup2 between fork and exec, both async-signal-safe;
+    // dup2 clears close-on-exec on 3 and 4, so exactly those two reach the
+    // browser. A replies pipe already on 3 is moved first, or 3 would clobber it.
+    unsafe {
+        cmd.pre_exec(move || {
+            let replies_fd = if replies_fd == 3 { libc::dup(replies_fd) } else { replies_fd };
+            if replies_fd < 0 || libc::dup2(commands_fd, 3) < 0 || libc::dup2(replies_fd, 4) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn()?;
+    drop((commands_read, replies_write));
+    let replies = tokio::net::unix::pipe::Receiver::from_owned_fd(replies_read)?;
+    let commands = tokio::net::unix::pipe::Sender::from_owned_fd(commands_write)?;
+    Ok((child, Box::pin(replies), Box::pin(commands)))
 }
 
 pub type Process = Child;

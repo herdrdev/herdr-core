@@ -56,6 +56,23 @@ Machine installation or update copies executable code there and restarts that se
 Forgetting a machine removes the connection here, not its remote programs or state.
 See [machines](machines.md).
 
+`net.connect` and `net.forward` reach only ports on a machine's loopback, never another host,
+and only the ports that machine's owner lists in its `forward_ports` (none by default).
+A forward listens on `127.0.0.1` here while it is open, like `ssh -L`:
+every local process, including other accounts' on a shared machine, can connect to it then.
+Ask for `socket: true` to get a 0600 Unix socket instead; a machine with `shared_host = true`
+refuses a `private` forward on 127.0.0.1. Forwards end with `net.unforward`, with the connection
+that asked for them, or with the line to their machine, and each is logged with who asked, the
+machine, the port and how long it lasted.
+
+A hosted browser (`browser.open`) opens no debugging port: the core holds its
+pipe, so only the core's clients reach it, and only the actor that opened it
+until that actor shares it. Clients it admits share the page it opened with,
+as people sharing one browser do, but each gets only page-scoped calls: no
+browser-wide `Browser.*`, `Storage.*` or `SystemInfo` call, no new browser
+context, and no target another client created. Its profile (cookies,
+storage) is a 0700 folder in core state while it runs, removed when it ends.
+
 ## State and endpoints
 
 | Item | Default |
