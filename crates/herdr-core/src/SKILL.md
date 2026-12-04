@@ -32,6 +32,9 @@ hc run --bg --name review --cwd /path/to/repo reviewer "Review only src/x.rs. Re
 - Do not let children start more agents unless you explicitly assign that.
 - Put the first task in `run`: a send to a booting agent can be dropped.
   Templates combine their instructions and your task into the first message.
+- In Windows Git Bash, use `MSYS_NO_PATHCONV=1 hc run --bg reviewer "/command"`
+  when a template task starts with a slash command. Git Bash can otherwise
+  rewrite the task as a Windows path.
 - Without a fitting template, start an interactive agent directly:
 
 ```sh
