@@ -700,6 +700,14 @@ fn save_peers(core: &Core, st: &State) {
     }
 }
 
+/// The name of the peer core on this connection, if one dialed in on it.
+pub fn peer_name(core: &Core, conn: &Arc<Conn>) -> Option<String> {
+    let key = conn_key(conn);
+    let st = core.lock();
+    let id = st.peer_lines.iter().find(|(_, (k, _))| *k == key).map(|(id, _)| id.clone())?;
+    Some(st.peers.get(&id).map_or(id, |p| p.name.clone()))
+}
+
 /// A core dialed in on `conn`: calls to it go out on the same connection,
 /// and whatever waited in its outbox goes now.
 pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) {

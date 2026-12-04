@@ -132,6 +132,55 @@ impl AsyncListener {
     }
 }
 
+/// Who is on the other end of a client connection, for `core.log` lines about
+/// requests that end the core (`server.stop`, `server.restart`). The kernel's
+/// peer credentials give the process; on Linux `/proc` adds what it ran, where,
+/// its parents, and the terminal, session and ssh link it came through.
+pub fn caller(read: &AsyncRead) -> String {
+    let cred = match read.as_ref().peer_cred() {
+        Ok(cred) => cred,
+        Err(e) => return format!("unknown caller ({e})"),
+    };
+    let Some(pid) = cred.pid() else { return format!("uid={} pid=unknown", cred.uid()) };
+    let mut out = format!("pid={pid} uid={}", cred.uid());
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    if let Ok(raw) = std::fs::read(proc_dir.join("cmdline")) {
+        let cmd: String = String::from_utf8_lossy(&raw).replace('\0', " ").trim().chars().take(240).collect();
+        out.push_str(&format!(" cmd={cmd:?}"));
+    }
+    if let Ok(cwd) = std::fs::read_link(proc_dir.join("cwd")) {
+        out.push_str(&format!(" cwd={:?}", cwd.display().to_string()));
+    }
+    if let Ok(raw) = std::fs::read(proc_dir.join("environ")) {
+        for var in raw.split(|b| *b == 0) {
+            let var = String::from_utf8_lossy(var);
+            for key in ["HC_TERMINAL_ID=", "HC_SESSION=", "SSH_CONNECTION="] {
+                if let Some(value) = var.strip_prefix(key) {
+                    out.push_str(&format!(" {}={value:?}", &key[..key.len() - 1]));
+                }
+            }
+        }
+    }
+    let mut parents = Vec::new();
+    let mut at = pid;
+    for _ in 0..6 {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{at}/stat")) else { break };
+        // pid (comm) state ppid ...: comm may hold spaces and parentheses.
+        let Some(close) = stat.rfind(')') else { break };
+        let Some(ppid) = stat[close + 1..].split_whitespace().nth(1).and_then(|p| p.parse::<i32>().ok()) else { break };
+        if ppid <= 1 {
+            break;
+        }
+        let comm = std::fs::read_to_string(format!("/proc/{ppid}/comm")).unwrap_or_default();
+        parents.push(format!("{ppid}:{}", comm.trim()));
+        at = ppid;
+    }
+    if !parents.is_empty() {
+        out.push_str(&format!(" parents=[{}]", parents.join(" ")));
+    }
+    out
+}
+
 pub fn remove_endpoint(path: &Path) {
     let _ = std::fs::remove_file(path);
 }

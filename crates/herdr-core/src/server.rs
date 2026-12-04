@@ -192,6 +192,8 @@ fn hostname() -> String {
 /// A connection starts in plain mode (one JSON-RPC message per line);
 /// a successful `hello` with `framed: true` switches it to frames.
 async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Writer) -> io::Result<()> {
+    // Kept for requests that end the core: core.log says who asked.
+    let who: Arc<str> = platform::caller(&read).into();
     let mut read = BufReader::new(read);
     let mut line = String::new();
     let plain = std::sync::Mutex::new(None);
@@ -244,6 +246,9 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
             Some(reply) => write.write_all(format!("{reply}\n").as_bytes()).await,
             None => Ok(()),
         };
+        if handled.stop {
+            log_stop(request["method"].as_str().unwrap_or("?"), &who, None);
+        }
         // Even if the caller is gone: `hc server stop` typed in one of our
         // terminals ends its own caller before the reply.
         handled.after(&core);
@@ -264,7 +269,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     // It ends when it closes, can't be written to, or stopped reading so long
     // that its replies passed `MAX_CONTROL`.
     let result = tokio::select! {
-        result = read_frames(&core, &conn, &mut read) => result,
+        result = read_frames(&core, &conn, &mut read, &who) => result,
         _ = &mut writer => Ok(()),
         () = conn.end.notified() => Ok(()),
         () = conn.overflowed.notified() => {
@@ -280,6 +285,31 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     crate::api::forget_puts(&mut core.lock(), |t| t.conn == key);
     writer.abort();
     result
+}
+
+/// One `core.log` line for a request that stops or restarts the core: when,
+/// which method, and who sent it (process, terminal, ssh link, or peer core).
+fn log_stop(method: &str, who: &str, peer: Option<String>) {
+    let ms = crate::runtime::now_ms();
+    let peer = peer.map_or_else(String::new, |p| format!(" via peer {p:?}"));
+    let _ = writeln!(io::stderr(), "core: {method} requested at {} ({ms} ms) by {who}{peer}", utc(ms));
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ` from milliseconds since the epoch.
+fn utc(ms: u64) -> String {
+    let (days, rest) = ((ms / 86_400_000) as i64, ms % 86_400_000);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (h, m, s, milli) = (rest / 3_600_000, rest / 60_000 % 60, rest / 1000 % 60, rest % 1000);
+    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{milli:03}Z")
 }
 
 /// A plain caller can finish sending while still waiting for its reply.
@@ -380,7 +410,7 @@ async fn write_frames(core: Arc<Core>, conn: Arc<Conn>, mut write: Writer) -> io
     }
 }
 
-async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> io::Result<()> {
+async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader, who: &Arc<str>) -> io::Result<()> {
     let u16_at = |p: &[u8], i: usize| u16::from_le_bytes([p[i], p[i + 1]]);
     let mut inflight = Inflight::default();
     while let Some((channel, kind, payload)) = wire::read_frame(read).await? {
@@ -405,6 +435,8 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
                 }
                 let pending = crate::api::begin_read(conn, &request);
                 let (core, conn) = (core.clone(), conn.clone());
+                let who = who.clone();
+                let method = request["method"].as_str().unwrap_or("?").to_string();
                 let call = async move {
                     let handled = handle(&core, Some(&conn), None, &payload).await;
                     drop(pending);
@@ -417,6 +449,7 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
                         });
                     }
                     if handled.stop {
+                        log_stop(&method, &who, crate::remote::peer_name(&core, &conn));
                         // Give the writer a moment to put the reply on the wire before we exit.
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
