@@ -661,10 +661,10 @@ Options:
           JSON output even in a terminal
 
       --output <OUTPUT>
-          For programs, not agents: end when output printed after the wait started contains this text (plain text, escape sequences stripped). Blocked, error or exit end it too
+          For programs, not agents: end when this text is on the screen or in output printed after the wait started (plain text, escape sequences stripped). Blocked, error or exit end it too
 
       --timeout <TIMEOUT>
-          Seconds before it checks in (default: config `wait_timeout`, else 180)
+          Seconds before it checks in (default: config `wait_timeout`, else 180). Seconds, not milliseconds: 15000 waits over four hours
 
   -h, --help
           Print help (see a summary with '-h')
