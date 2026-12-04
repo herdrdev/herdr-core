@@ -117,6 +117,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
 #[derive(Default)]
 pub struct Conn {
     outbox: std::sync::Mutex<Outbox>,
+    /// The peer's id and line from this connection's hello.
+    pub(crate) peer: Option<(String, std::sync::Arc<crate::remote::Line>)>,
     pub wake: tokio::sync::Notify,
     /// It fell too far behind (`MAX_CONTROL`): the connection must end.
     pub overflowed: tokio::sync::Notify,
@@ -133,6 +135,10 @@ pub struct Conn {
 }
 
 impl Conn {
+    pub(crate) fn for_peer(id: String, line: std::sync::Arc<crate::remote::Line>) -> Self {
+        Self { peer: Some((id, line)), ..Self::default() }
+    }
+
     pub fn outbox(&self) -> std::sync::MutexGuard<'_, Outbox> {
         self.outbox.lock().unwrap_or_else(|p| p.into_inner())
     }

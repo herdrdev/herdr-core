@@ -92,7 +92,7 @@ pub struct State {
     pub relayed: HashMap<(usize, u32), crate::remote::Relayed>,
     /// Cores that dialed in, by id (kept), and the line to each while connected.
     pub peers: std::collections::BTreeMap<String, crate::remote::Peer>,
-    pub peer_lines: HashMap<String, (usize, Arc<crate::remote::Line>)>,
+    pub peer_lines: HashMap<String, Arc<crate::remote::Line>>,
     /// Notes from other machines for parents here, until typed.
     pub afar_notes: HashMap<u32, Vec<String>>,
     /// Provisional callback grants: (parent, machine) -> (runs pending, keep after failure).
