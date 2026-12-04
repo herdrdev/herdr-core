@@ -506,6 +506,7 @@ fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
     let Some(name) = st.machines.iter().find(|current| current.id == m.id).map(|m| m.name.clone()) else { return };
     let fresh: std::collections::BTreeMap<String, Value> = terminals
         .into_iter()
+        .filter(|t| own_terminal(&t["address"]))
         .map(|t| localize_in(core, &st, &name, &[], t))
         .map(|t| (t["address"].as_str().unwrap_or_default().to_string(), t))
         .collect();
@@ -563,6 +564,9 @@ fn mirror_events(core: &Core, m: &Machine, line: &Line, payload: &[u8]) {
 }
 
 fn mirror_event(core: &Core, m: &Machine, p: Value) {
+    if p["type"] != "doc" && !own_terminal(&p["terminal"]) {
+        return;
+    }
     let mut st = core.lock();
     let Some(name) = st.machines.iter().find(|current| current.id == m.id).map(|m| m.name.clone()) else { return };
     let p = localize_in(core, &st, &name, &[], p);
@@ -594,6 +598,11 @@ fn mirror_event(core: &Core, m: &Machine, p: Value) {
         }
     };
     core.deliver(&mut st, kind, address, data, &record, was.as_ref());
+}
+
+/// The sending core's own terminal addresses are bare on the wire.
+fn own_terminal(address: &Value) -> bool {
+    address.as_str().is_some_and(|a| !a.is_empty() && !a.contains('/'))
 }
 
 /// An event's change, applied to a terminal record (see schema/README.md).
