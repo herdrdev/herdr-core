@@ -1,10 +1,4 @@
-//! One cgroup per terminal (#189). systemd starts a holder as its own service
-//! with `Delegate=yes`; that holder moves into a `holder` leaf and starts each
-//! program in a group named after its terminal, so the kernel and systemd-oomd
-//! can see, limit or end one terminal instead of all of them.
-//!
-//! A holder divides its cgroup only if its core set [`DELEGATED`] and it is the only
-//! process there; otherwise programs start in the holder's own cgroup.
+//! Separate terminal cgroups let systemd-oomd kill one terminal without killing the holder.
 
 use std::fs::{self, File};
 use std::io;
@@ -12,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// The binary alone can't tell delegation: an older core can start this holder without it.
+/// A holder can only divide its cgroup if the core launched it with `Delegate=yes`.
 pub const DELEGATED: &str = "HC_CGROUP_DELEGATED";
 
 /// Where the holder itself runs once its cgroup is divided: a cgroup with children holds no processes.
@@ -44,7 +38,7 @@ fn divide() -> io::Result<Option<PathBuf>> {
     fs::write(leaf.join("cgroup.procs"), "0")?;
     let wanted = controllers(&fs::read_to_string(root.join("cgroup.controllers"))?);
     if !wanted.is_empty() {
-        // Without them terminals still get their own groups; they just can't be limited.
+        // Missing controllers do not prevent per-terminal process isolation.
         if let Err(e) = fs::write(root.join("cgroup.subtree_control"), &wanted) {
             eprintln!("holder: terminal cgroups without {wanted}: {e}");
         }
@@ -74,7 +68,7 @@ impl Group {
     }
 }
 
-/// Removes every empty terminal group, late ones too; callers serialize it with `group()` and its spawn.
+/// Serialize cleanup with group creation and spawn so it cannot remove a group before its child joins.
 pub fn sweep() {
     let Some(Some(root)) = ROOT.get() else { return };
     for dir in fs::read_dir(root).into_iter().flatten().flatten() {

@@ -1,6 +1,3 @@
-//! One cgroup per terminal under a holder that systemd runs as its own
-//! service (#189): the kernel and systemd-oomd can then act on one terminal
-//! instead of every terminal in the holder.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -65,18 +62,15 @@ fn each_terminal_gets_its_own_cgroup_under_the_holder_service() {
     let (pa, pb) = (get(&s, &a)["pid"].as_u64().unwrap(), get(&s, &b)["pid"].as_u64().unwrap());
     let (ga, gb) = (cgroup(pa), cgroup(pb));
 
-    // Each terminal has a group named after its address, side by side under the holder's service.
     assert_eq!(name(&ga), a, "{ga:?}");
     assert_eq!(name(&gb), b, "{gb:?}");
     let service = ga.parent().unwrap().to_path_buf();
     assert_eq!(gb.parent().unwrap(), service);
     assert!(name(&service).starts_with("hc-hold-") && name(&service).ends_with(".service"), "{service:?}");
-    // The holder sits in a leaf of its own: a cgroup with children can't hold processes.
     let holder = std::fs::read_to_string(service.join("holder/cgroup.procs")).unwrap();
     assert_eq!(holder.lines().count(), 1, "only the holder: {holder:?}");
     assert!(std::fs::read_to_string(service.join("cgroup.procs")).unwrap().trim().is_empty());
 
-    // Memory is charged to the terminal from its first byte, not to the holder.
     let deadline = Instant::now() + Duration::from_secs(10);
     let charged =
         |g: &PathBuf| std::fs::read_to_string(g.join("memory.current")).unwrap().trim().parse::<u64>().unwrap();
@@ -88,7 +82,6 @@ fn each_terminal_gets_its_own_cgroup_under_the_holder_service() {
     let control = service.join(".control");
     std::fs::create_dir(&control).unwrap();
 
-    // An ended terminal leaves no group behind.
     assert!(s.hc(&["kill", &a]).status.success());
     wait_until("terminal finished", || get(&s, &a)["state"] == "finished");
     assert!(!ga.exists(), "{ga:?} still there after {a} ended");
