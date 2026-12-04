@@ -675,6 +675,16 @@ fn a_shell_line_runs_in_cmd_quotes_and_all_and_no_program_is_powershell() {
 }
 
 #[test]
+fn a_template_command_runs_in_cmd_without_sh() {
+    let s = Session::new();
+    std::fs::create_dir_all(s.root.join("config/herdr-core/templates")).unwrap();
+    s.file("config/herdr-core/templates/probe.md", "---\ncommand: echo shell-is-%OS% & exit 3\n---\n");
+    let (code, out) = s.out(&["run", "--timeout", "20", "probe"]);
+    assert!(out.contains("shell-is-Windows_NT"), "{out}");
+    assert_eq!(code, 3, "{out}");
+}
+
+#[test]
 fn send_types_a_line_into_a_program_waiting_for_one() {
     let s = Session::new();
     let t = s.bg(&["powershell", "-NoProfile", "-Command", "$x = Read-Host 'name'; \"got-$x\""]);

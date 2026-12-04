@@ -87,6 +87,7 @@ const CORE_INPUTS: &[&str] = &[
     "HC_HEARTBEAT_MS",
     "HC_HOLDER_GRACE_MS",
     "HC_IMAGE_ANSWER_MS",
+    "HC_PASTE_GAP_MS",
     "HC_QUIET_MS",
     "HC_READY_MS",
     "HC_RECONNECT_MS",

@@ -20,6 +20,7 @@ First check `hc templates`: ready-made roles may include `reviewer`,
 `simplifier`, or implementers. Use one that fits. Templates are Markdown
 files in `~/.config/herdr-core/templates/<name>.md`: frontmatter has `name`,
 `description`, `command` (including model); the body supplies instructions.
+The command runs in that machine's shell: `sh -c`, or cmd on Windows.
 
 ```sh
 hc run --bg --name review --cwd /path/to/repo reviewer "Review only src/x.rs. Read-only; no subagents. Report findings with hc send $HC_TERMINAL_ID when done or stuck."
@@ -123,6 +124,10 @@ logs the config error once in `core.log`. Reverse sends allow at least the
 default 60-second hold, but a parent configured above that
 can still outwait a child with a shorter limit. Sends to an added machine keep
 waiting while its line is alive.
+
+Delivery pauses 200 ms between a paste and Enter. `HC_PASTE_GAP_MS` in the
+core's environment changes that default; a template's `paste_gap_ms` wins for
+sends to its terminals.
 
 Reports arrive tagged, for example:
 
