@@ -22,7 +22,9 @@ pub(super) async fn doc_set(core: Ctx<'_>, p: DocSetParams) -> Result<DocSetResu
         ));
     }
     let version = current.checked_add(1).ok_or_else(|| RpcError::internal("document version exhausted"))?;
-    let previous = st.docs.insert(name.clone(), DocGetResult { value: p.value, version });
+    let (actor, at) = (Actor::of(p.caller), now_ms());
+    let doc = DocGetResult { value: p.value, version, actor: Some(actor.clone()), at: Some(at) };
+    let previous = st.docs.insert(name.clone(), doc);
     let bytes = serde_json::to_vec(&st.docs).expect("documents serialize");
     if let Err(e) = write_atomic(&core.paths.state.join("docs.json"), &bytes) {
         match previous {
@@ -35,6 +37,6 @@ pub(super) async fn doc_set(core: Ctx<'_>, p: DocSetParams) -> Result<DocSetResu
         }
         return Err(RpcError::internal(format!("cannot save document: {e}")));
     }
-    core.doc_event(&mut st, &name, json!({"name": name, "version": version}), None);
+    core.doc_event(&mut st, &name, json!({"name": name, "version": version, "actor": actor, "at": at}), None);
     Ok(DocSetResult { version })
 }
