@@ -247,6 +247,23 @@ subscription (including the first connection), are reported locally as `missed`
 to unfiltered and document subscribers, using the local sequence. Refetch documents on all
 watched machines after it.
 
+## Restoring terminals
+
+A terminal whose program did not end by itself but because its core or holder
+stopped (`reason` `holder_lost`, `stopped_by_restart`, `server_stop` or
+`host_shutdown`) can be brought back on a person's request.
+`terminal.snapshots` lists those that are not kept, oldest end first:
+`{address, name, folder, command, reason, ended_ms, resumable}`, where
+`folder` is where its program was last and `resumable` says its program saved
+a resume command (OSC 7577). `terminal.restore {terminals, run}` brings them
+back at the same address, in that folder: `run: "resumable"` starts the saved
+command where there is one and a shell otherwise, `run: "none"` always a
+shell. It is all or none; anything else fails with `not_restorable`. A
+`restarted` event follows once each runs. A restored terminal is not kept: if
+the core stops again, it waits to be asked again. `terminal.rm` dismisses one.
+Core never restarts a program on its own unless it is kept. These methods are
+API-only, with no CLI verb, and answer for this machine only.
+
 ## Status
 
 A terminal's status is whatever its program reported through OSC 7501, the

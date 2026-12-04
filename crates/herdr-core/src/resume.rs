@@ -174,6 +174,11 @@ impl Resume {
         }
     }
 
+    /// Whether a resume command is saved: a restore would start it instead of a shell.
+    pub(crate) fn resumable(&self) -> bool {
+        self.choice().is_some()
+    }
+
     fn choice(&self) -> Option<&Record> {
         let records = || self.words.values().filter_map(|w| Some((w.offset, w.record.as_ref()?)));
         records()

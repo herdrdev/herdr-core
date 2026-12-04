@@ -49,7 +49,8 @@ impl Core {
     }
 
     pub(crate) async fn recover_kept(self: Arc<Self>, startup: bool) {
-        let pending = self.lock().reg.terminals.values().any(|t| t.is_live() && t.keep && t.holder.is_none());
+        let pending =
+            self.lock().reg.terminals.values().any(|t| t.is_live() && (t.keep || t.restoring) && t.holder.is_none());
         if !pending || crate::platform::host_shutdown_in_progress() {
             return;
         }
@@ -82,7 +83,12 @@ impl Core {
             .reg
             .terminals
             .values()
-            .filter(|t| t.is_live() && t.keep && t.holder.is_none() && (startup || t.restart_after_ms <= now_ms()))
+            .filter(|t| {
+                t.is_live()
+                    && (t.keep || t.restoring)
+                    && t.holder.is_none()
+                    && (startup || t.restart_after_ms <= now_ms())
+            })
             .map(|t| t.id())
             .collect();
         for id in ids {
@@ -117,6 +123,7 @@ impl Core {
                 resume.launch = launch;
             }
             t.resume = resume;
+            t.restoring = false;
             t.scope = Some(scope);
             t.holder = Some(instance);
             t.argv = shell.clone();

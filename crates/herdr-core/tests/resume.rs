@@ -398,3 +398,24 @@ fn long_gone_owner_missing_cwd_missing_executable_and_kill() {
         }
     });
 }
+
+#[test]
+fn a_stopped_unkept_program_with_a_resume_command_is_restored_on_request() {
+    if !can_resume() {
+        return;
+    }
+    let f = Fixture::new(bash());
+    let s = &f.session;
+    s.json(&["server", "start"]);
+    let t = run(s, &["--cwd", s.root.to_str().unwrap(), "--", f.reporter.to_str().unwrap(), "normal"]);
+    wait_until("report reached core", || text(s, &t).contains("REPORT_WRITTEN"));
+    wait_until("saved command", || f.has_word(&t));
+    s.json(&["server", "stop"]);
+    s.json(&["server", "start"]);
+    assert_eq!(get(s, &t)["state"], "finished", "not kept: nothing restarts it by itself");
+    let items = s.connect().call(1, "terminal.snapshots", serde_json::json!({}))["result"]["items"].clone();
+    assert_eq!((&items[0]["address"], &items[0]["resumable"]), (&serde_json::json!(t), &serde_json::json!(true)));
+    let restored = s.connect().call(2, "terminal.restore", serde_json::json!({"terminals": [t], "run": "resumable"}));
+    assert!(restored["error"].is_null(), "{restored}");
+    f.verify_resume(&t);
+}
