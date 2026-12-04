@@ -491,9 +491,13 @@ fn stop_and_restart_name_their_caller_in_core_log() {
     wait_until("the stop is logged", || read().contains("server.stop requested"));
     let log = read();
     let restart = log.lines().find(|l| l.contains("server.restart requested")).unwrap_or_else(|| panic!("{log}"));
-    assert!(restart.contains("server restart") && restart.contains(" pid="), "{restart}");
     let stop = log.lines().find(|l| l.contains("server.stop requested")).unwrap();
-    assert!(stop.contains("server stop") && stop.contains(&format!("HC_TERMINAL_ID=\"{t}\"")), "{stop}");
+    assert!(restart.contains(" pid=") && stop.contains(" pid="), "{log}");
+    // Only Linux has /proc to tell what the caller ran and which terminal it was in.
+    if cfg!(target_os = "linux") {
+        assert!(restart.contains("server restart"), "{restart}");
+        assert!(stop.contains("server stop") && stop.contains(&format!("HC_TERMINAL_ID=\"{t}\"")), "{stop}");
+    }
 }
 
 #[test]
