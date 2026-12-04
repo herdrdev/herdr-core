@@ -35,18 +35,7 @@ impl Core {
     /// runs any more ended with it (a reboot, a killed holder).
     pub(super) fn attach_all(self: &Arc<Self>) -> io::Result<()> {
         let prefix = self.holder_prefix();
-        let dir = self.paths.holder_socket.parent().expect("socket has a dir");
-        let mut sockets: Vec<PathBuf> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                let p = p.display().to_string();
-                p == self.paths.holder_socket.display().to_string() || (p.starts_with(&prefix) && p.ends_with(".sock"))
-            })
-            .collect();
-        sockets.sort();
+        let sockets = platform::holder_endpoints(&self.paths.holder_socket, &prefix)?;
         let mut adopted = HashSet::new();
         for socket in sockets {
             let connected = match platform::connect(&socket) {
