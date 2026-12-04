@@ -408,6 +408,10 @@ pub struct AttachParams {
     #[arg(skip)]
     #[serde(default)]
     pub resize_notifications: bool,
+    /// Understands ordered SIZE_CONTROL before paint and for live updates.
+    #[arg(skip)]
+    #[serde(default)]
+    pub size_control: bool,
     /// Scrollback lines to show first (main screen only).
     #[arg(long, default_value_t = 0)]
     #[serde(default)]
@@ -442,6 +446,8 @@ pub struct AttachResult {
     pub resize_notifications: bool,
     /// The entire attach path accepts AUTOMATIC_INPUT (kind 6). Absent means use DATA.
     pub automatic_input: bool,
+    /// The entire attach path supports ordered SIZE_CONTROL (kind 7).
+    pub size_control: bool,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Default)]

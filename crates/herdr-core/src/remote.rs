@@ -23,12 +23,14 @@ type Sink = (Arc<Conn>, u32);
 
 struct Stream {
     sink: Sink,
-    /// The last grid forwarded to a resize-following observer.
+    /// The last grid forwarded to a size-following viewer.
     remote_cols: Option<u16>,
+    size_control: bool,
 }
 
-/// A pending reply, its stream sink and whether resize support is required.
-type Waiting = (oneshot::Sender<Value>, Option<(Sink, bool)>);
+/// A pending reply, its stream sink and any size feature required on resume.
+type StreamSink = (Sink, Option<&'static str>);
+type Waiting = (oneshot::Sender<Value>, Option<StreamSink>);
 
 mod put;
 mod run;
@@ -36,7 +38,7 @@ mod viewers;
 use run::forward_once;
 #[cfg(test)]
 use viewers::automatic_input;
-use viewers::{RESIZE_LOST, negotiate_resize, reattach};
+use viewers::{RESIZE_LOST, SIZE_CONTROL_LOST, negotiate_size, reattach};
 pub use viewers::{Relayed, attach, conn_gone, relay_in};
 
 #[cfg(test)]
@@ -91,15 +93,19 @@ impl Line {
     /// A reply to one of our calls: to whoever waits for it.
     fn take_reply(&self, mut reply: Value) {
         let Some((waiter, sink)) = reply["id"].as_u64().and_then(|id| lock(&self.pending).remove(&id)) else { return };
-        if let (Some((sink, require_resize)), Some(there)) = (sink, reply["result"]["channel"].as_u64()) {
-            if require_resize && reply["result"]["resize_notifications"] != true {
+        if let (Some((sink, required)), Some(there)) = (sink, reply["result"]["channel"].as_u64()) {
+            let supported =
+                |feature: &str| self.features.iter().any(|f| f == feature) && reply["result"][feature] == true;
+            if let Some(feature) = required.filter(|feature| !supported(feature)) {
+                let reason = if feature == "size_control" { SIZE_CONTROL_LOST } else { RESIZE_LOST };
                 let _ = self.frames.send(wire::encode(there as u32, wire::CLOSE, b""));
                 reply = crate::rpc::response(
                     reply["id"].clone(),
-                    Err(RpcError::new("unavailable", RESIZE_LOST, "attach again")),
+                    Err(RpcError::new("unavailable", reason, "attach again")),
                 );
             } else {
-                lock(&self.streams).insert(there as u32, Stream { sink, remote_cols: None });
+                lock(&self.streams)
+                    .insert(there as u32, Stream { sink, remote_cols: None, size_control: supported("size_control") });
             }
         }
         let _ = waiter.send(reply);
@@ -127,7 +133,7 @@ impl Line {
         machine: &str,
         method: &str,
         params: Value,
-        sink: Option<(Sink, bool)>,
+        sink: Option<StreamSink>,
         deadline: Duration,
     ) -> Result<Value, RpcError> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -440,15 +446,22 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                     });
                 }
             }
-            (there, wire::RESIZE) if payload.len() == 4 => {
-                if let Some(Stream { sink: (conn, here), remote_cols }) = lock(&line.streams).get_mut(&there) {
-                    *remote_cols = Some(u16::from_le_bytes([payload[0], payload[1]]));
-                    conn.with(|out| out.ordered_resize(*here, &payload));
+            (there, wire::RESIZE | wire::SIZE_CONTROL)
+                if (kind == wire::RESIZE && payload.len() == 4)
+                    || (kind == wire::SIZE_CONTROL && payload.len() == 5) =>
+            {
+                if let Some(stream) = lock(&line.streams).get_mut(&there)
+                    && (kind == wire::SIZE_CONTROL) == stream.size_control
+                {
+                    stream.remote_cols = Some(u16::from_le_bytes([payload[0], payload[1]]));
+                    let (conn, here) = &stream.sink;
+                    conn.with(|out| out.size_marker(*here, kind, &payload));
                 }
             }
             (there, wire::CLOSE) => {
+                let mut st = core.lock();
                 if let Some(Stream { sink: (conn, here), .. }) = lock(&line.streams).remove(&there) {
-                    core.lock().relayed.remove(&(conn_key(&conn), here));
+                    st.relayed.remove(&(conn_key(&conn), here));
                     conn.with(|out| out.finish(here, &payload));
                 }
             }
@@ -470,14 +483,16 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     // Viewers here hear that the line is gone and stay open; the programs keep
     // running there, and the viewers get them back with the line.
     let streams = std::mem::take(&mut *lock(&line.streams));
-    for Stream { sink: (conn, here), remote_cols } in streams.into_values() {
+    for Stream { sink: (conn, here), remote_cols, .. } in streams.into_values() {
         let cols = remote_cols
             .map(u64::from)
             .or_else(|| {
                 core.lock()
                     .relayed
                     .get(&(conn_key(&conn), here))
-                    .filter(|viewer| viewer.params["resize_notifications"] != true)
+                    .filter(|viewer| {
+                        viewer.params["resize_notifications"] != true && viewer.params["size_control"] != true
+                    })
                     .and_then(|viewer| viewer.params["cols"].as_u64())
             })
             .unwrap_or(1);
@@ -721,7 +736,7 @@ pub fn from_peer(core: &Core, conn: Option<&Arc<Conn>>, mut params: Value) -> Va
     let st = core.lock();
     let key = conn_key(conn);
     let Some((id, (_, line))) = st.peer_lines.iter().find(|(_, (k, _))| *k == key) else { return params };
-    negotiate_resize(line, &mut params);
+    negotiate_size(line, &mut params);
     if let (Some(rest), Some(peer)) =
         (params["caller"].as_str().and_then(|c| c.strip_prefix(&format!("{id}/"))), st.peers.get(id))
     {

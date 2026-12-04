@@ -17,6 +17,10 @@
             "description": "True only when the entire path sends RESIZE before replacement paints.\nFalse or absent means the observer must track size changes separately.",
             "type": "boolean"
           },
+          "size_control": {
+            "description": "The entire attach path supports ordered SIZE_CONTROL (kind 7).",
+            "type": "boolean"
+          },
           "terminal": {
             "$ref": "#/components/schemas/Terminal"
           }
@@ -25,7 +29,8 @@
           "channel",
           "terminal",
           "resize_notifications",
-          "automatic_input"
+          "automatic_input",
+          "size_control"
         ],
         "type": "object"
       },
@@ -2541,6 +2546,16 @@
             "maximum": 65535,
             "minimum": 0,
             "type": "integer"
+          }
+        },
+        {
+          "description": "Understands ordered SIZE_CONTROL before paint and for live updates.",
+          "name": "size_control",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Understands ordered SIZE_CONTROL before paint and for live updates.",
+            "type": "boolean"
           }
         },
         {

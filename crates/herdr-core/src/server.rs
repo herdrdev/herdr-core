@@ -442,8 +442,8 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
             }
             (ch, wire::FOCUS) => core.viewer_focus(conn, ch, payload.first() == Some(&1)),
             (ch, wire::FACTS) => {
-                if let Ok(display) = serde_json::from_slice(&payload) {
-                    core.viewer_facts(conn, ch, display);
+                if let Ok(facts) = serde_json::from_slice(&payload) {
+                    core.viewer_facts(conn, ch, facts);
                 }
             }
             (ch, wire::CLOSE) => {
