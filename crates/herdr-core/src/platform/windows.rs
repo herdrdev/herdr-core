@@ -321,6 +321,11 @@ impl Listener {
 pub type AsyncRead = tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeServer>;
 pub type AsyncWrite = tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeServer>;
 
+/// Named pipes don't say who connected here; `core.log` records the request alone.
+pub fn caller(_: &AsyncRead) -> String {
+    "unknown caller".into()
+}
+
 // Duplex named pipes cannot half-close: read EOF means the client disconnected.
 pub async fn reply_closed(_read: &AsyncRead) {}
 

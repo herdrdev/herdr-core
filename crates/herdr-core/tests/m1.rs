@@ -480,6 +480,23 @@ fn server_stop_typed_inside_a_terminal_still_stops_the_core() {
 }
 
 #[test]
+fn stop_and_restart_name_their_caller_in_core_log() {
+    let s = Session::new();
+    // The first restart hands over to a core hc started, whose stderr is core.log.
+    s.json(&["server", "restart"]);
+    s.json(&["server", "restart"]);
+    let t = run(&s, &["sh", "-c", &format!("{} server stop; sleep 100", s.bin.display())]);
+    let path = s.root.join("state/herdr-core/test/core.log");
+    let read = || std::fs::read_to_string(&path).unwrap_or_default();
+    wait_until("the stop is logged", || read().contains("server.stop requested"));
+    let log = read();
+    let restart = log.lines().find(|l| l.contains("server.restart requested")).unwrap_or_else(|| panic!("{log}"));
+    assert!(restart.contains("server restart") && restart.contains(" pid="), "{restart}");
+    let stop = log.lines().find(|l| l.contains("server.stop requested")).unwrap();
+    assert!(stop.contains("server stop") && stop.contains(&format!("HC_TERMINAL_ID=\"{t}\"")), "{stop}");
+}
+
+#[test]
 fn a_command_cut_off_by_a_restart_says_so() {
     let s = Session::new();
     let t = run(&s, &["sleep", "100"]);
