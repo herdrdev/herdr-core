@@ -19,14 +19,24 @@ impl Drop for Guard {
     }
 }
 
-/// A session whose core and holder start as real systemd user services:
-/// the user's own runtime dir, with its own HC_SESSION so nothing else is touched.
-fn systemd_session(session: &str) -> Session {
-    let mut s = Session::new();
-    let run = format!("/run/user/{}", unsafe { libc::getuid() });
+fn systemd_session() -> Session {
+    let uid = unsafe { libc::getuid() };
+    let run = format!("/run/user/{uid}");
     assert!(PathBuf::from(&run).join("systemd/private").exists(), "no systemd user manager at {run}");
-    s.env.push(("XDG_RUNTIME_DIR".into(), run));
-    s.env.push(("HC_SESSION".into(), session.into()));
+    let linger = std::process::Command::new("loginctl")
+        .env_remove("DBUS_SYSTEM_BUS_ADDRESS")
+        .args(["show-user", &uid.to_string(), "-p", "Linger", "--value"])
+        .output()
+        .unwrap();
+    assert!(
+        linger.status.success() && linger.stdout.trim_ascii() == b"yes",
+        "systemd lingering must already be enabled for the test account"
+    );
+    let mut s = Session::new();
+    s.env.extend([
+        ("XDG_RUNTIME_DIR".into(), run),
+        ("HC_SOCKET".into(), s.root.join("core.sock").display().to_string()),
+    ]);
     s
 }
 
@@ -42,12 +52,11 @@ fn name(dir: &std::path::Path) -> String {
 }
 
 #[test]
-#[ignore = "needs cgroup v2 and a systemd user manager: starts real hc-serve/hc-hold user services"]
+#[ignore = "needs cgroup v2 and a systemd user manager with lingering already enabled"]
 fn each_terminal_gets_its_own_cgroup_under_the_holder_service() {
     let _guard; // Drop after the session, which still uses the service.
-    let session = format!("cg{}", std::process::id());
-    let s = systemd_session(&session);
-    let log = s.root.join("state/herdr-core").join(&session).join("core.log");
+    let s = systemd_session();
+    let log = s.root.join("state/herdr-core/test/core.log");
     let mut stop = s.program("systemctl");
     stop.args(["--user", "stop", &shutdown_guard::shutdown_guard(&log)]);
     _guard = Guard(stop);
