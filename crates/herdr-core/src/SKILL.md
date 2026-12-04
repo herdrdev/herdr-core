@@ -194,7 +194,8 @@ a core sending the whole file to a relay applies its machine timeout to that cal
 ## Other machines and files
 
 Your harness's own file tools touch only the machine you run on. Use hc for
-remote files and commands. On Linux with systemd, hc tries to enable lingering.
+remote files and commands.
+On Linux with systemd, hc tries to enable lingering.
 If denied and logind has a finite stop delay, machine add warns and machine ls
 marks `! stops at logout`: programs end when the account's last login closes.
 An infinite or unreadable delay reports unknown. Run the suggested
@@ -241,6 +242,30 @@ file and create parent folders. Edits require the old text exactly once;
 text rewriting needed: only the edit travels.
 Remote paths start at that machine's home unless you set `--cwd`; local
 paths start at your current folder. Prefer explicit paths for remote work.
+
+## Home
+
+- `hc home init` starts a private Home on your LAN or tailnet. Use `--ip` or
+  `--host` for a public Home with a relay and `--port` to change the port.
+- `hc home invite` makes a one-use code. Use `--list` or `--cancel [id]` to
+  manage pending invites. `hc join [code|ssh-host]` joins or prompts for the code.
+  `hc home add <ssh-target>` installs Herdr if needed and joins over SSH.
+  Add also accepts `--via <command>`. Join and add accept `--name <name>`.
+- `hc home ls` shows members and access. The Home console and anyone who can
+  open terminals on the Home core can manage it. Use `hc home access <member>`
+  to inspect or change access. Invite, add and access accept `--inbound`
+  (everyone, nobody, or comma-separated member names) and `--outbound on|off`.
+- Normal members default to inbound everyone and outbound on. Use
+  `--temp --ttl 30m` on invite or add for a sandbox that expires.
+  Sandboxes default to outbound off, overridable with `--outbound on`.
+  With outbound off, helpers can only report back over Home: `hc send <parent>`
+  without `--force` and automatic child notes.
+- `hc home rm <member>` removes them across Home. `hc home block <member>`
+  blocks them here, even offline. Use `--off` to unblock.
+- `hc home status` shows enrollment and local blocks. `hc home leave` leaves
+  while keeping local terminals. Run `hc home stop` before moving Home with init.
+- Home and SSH machines share `hc machine ls`. An existing SSH entry takes
+  precedence until you remove it with `hc machine rm <machine>`.
 
 ## Status, recovery, and cleanup
 

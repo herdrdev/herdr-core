@@ -34,6 +34,16 @@ Talk to programs
                               --children: your helpers). Use it instead of sleep.
   put <t> <file>              send a file beside it, print where it landed
 
+Home and machines
+  home init                   start a private Home on your LAN or tailnet
+                              (--ip or --host for public, --port to change the port)
+  home invite                 print a one-use invite (--temp --ttl <time> for a sandbox)
+  join [code|ssh-host]         join a Home
+  home add <ssh-target>        add a machine to your Home over SSH
+  home ls|access|rm|block|status|leave|stop
+  machine add|ls|login|update|rename|rm   machines over SSH or a command
+                              (--via 'fly ssh console -a x --pty=false -C')
+
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code
                               (-i: feed it what is piped in)
@@ -47,8 +57,6 @@ More
   server start|stop|status|restart
                               stop parks kept terminals; next start resumes them or opens shells
   update [--version X|--from <file>]   latest release, at least X, or a build
-  machine add|ls|login|update|rename|rm   other machines, over ssh or a command
-                              (--via 'fly ssh console -a x --pty=false -C')
   connect                     the API over stdin/stdout (ssh box hc connect)
   schema                      the API as JSON Schema, for app builders
 
@@ -226,6 +234,234 @@ Options:
   -h, --help  Print help
 ```
 
+## hc home
+
+```text
+Run a Home and manage its members
+
+Usage: hc home [OPTIONS] <COMMAND>
+
+Commands:
+  init    Create and start a Home on this machine (private LAN/tailnet by default; pass --ip or --host for public with relay)
+  invite  Print a one-use invitation that expires in ten minutes
+  add     Add a machine to your Home over SSH (installs Herdr there when missing)
+  ls      List enrolled devices
+  rm      Remove a member across the Home
+  access  See or change a member's terminal access
+  block   Block a member on this core even when the Home is offline
+  status  Show this core's Home enrollment, control connection state, and local blocks
+  leave   Forget this core's Home enrollment (local terminals keep running)
+  stop    Stop this Home process
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc home access
+
+```text
+See or change a member's terminal access
+
+Usage: hc home access [OPTIONS] <MEMBER>
+
+Arguments:
+  <MEMBER>  Member name or key
+
+Options:
+      --inbound <INBOUND>    Who can open terminals here: everyone, nobody, or comma-separated members
+      --json                 JSON output even in a terminal
+      --outbound <OUTBOUND>  Allow opening or controlling terminals on other machines (off allows reporting to the parent only) [possible values: on, off]
+  -h, --help                 Print help
+
+JSON result fields
+  member (same record as home ls, excluding online and inbound_names),
+  policy (current access), optional inbound_names (member names), and optional
+  warning (string).
+```
+
+## hc home add
+
+```text
+Add a machine to your Home over SSH (installs Herdr there when missing)
+
+Usage: hc home add [OPTIONS] [TARGET]
+
+Arguments:
+  [TARGET]  How ssh reaches it: `vps`, `can@10.0.0.7`, `can@10.0.0.7:2222`, a Host from ~/.ssh/config
+
+Options:
+      --json                 JSON output even in a terminal
+      --via <COMMAND>        Reach it with this command instead of ssh (same as `hc machine add --via`)
+      --name <NAME>          Name other Home members will see (default: the target's core name)
+      --temp                 Enroll a temporary sandbox (defaults to outbound off; override with `--outbound on`)
+      --ttl <TTL>            Sandbox lifetime from joining, e.g. 30m or 4h
+      --inbound <INBOUND>    Who can open terminals there: everyone, nobody, or comma-separated members
+      --outbound <OUTBOUND>  Allow opening or controlling terminals on other machines (off allows reporting to the parent only) [possible values: on, off]
+  -h, --help                 Print help
+
+JSON result fields
+  added (member name), key (member key), target (SSH target or --via command),
+  temp and outbound_off (booleans). Temporary members also include ttl (seconds)
+  and expires_at (Unix seconds).
+```
+
+## hc home block
+
+```text
+Block a member on this core even when the Home is offline
+
+Usage: hc home block [OPTIONS] <MEMBER>
+
+Arguments:
+  <MEMBER>  Home member name or key
+
+Options:
+      --json  JSON output even in a terminal
+      --off   Allow this member again under the Home's access rules
+  -h, --help  Print help
+
+JSON result fields
+  key (member key), blocked (boolean).
+```
+
+## hc home init
+
+```text
+Create and start a Home on this machine (private LAN/tailnet by default; pass --ip or --host for public with relay)
+
+Usage: hc home init [OPTIONS]
+
+Options:
+      --ip <IP>      Public IPv4 or IPv6 address clients will use (enables the relay)
+      --json         JSON output even in a terminal
+      --host <HOST>  Public DNS name clients will use (enables the relay)
+      --port <PORT>  Port to listen on (default: 7501 private, 443 public)
+  -h, --help         Print help
+
+Anyone with a shell as the OS user running Home can manage it. Run untrusted sandboxes under a separate OS account.
+
+JSON result fields
+  listening (host:port), relay_off (boolean), qad_port (port or null).
+  Optional fields are moved (true after an address change), keeps_running_after_logout
+  (boolean), and logout_linger_user (string).
+```
+
+## hc home invite
+
+```text
+Print a one-use invitation that expires in ten minutes
+
+Usage: hc home invite [OPTIONS]
+
+Options:
+      --json                 JSON output even in a terminal
+      --temp                 Enroll a temporary sandbox (defaults to outbound off; override with `--outbound on`)
+      --ttl <TTL>            Sandbox lifetime from joining, e.g. 30m or 4h
+      --inbound <INBOUND>    Who can open terminals there: everyone, nobody, or comma-separated members
+      --outbound <OUTBOUND>  Allow opening or controlling terminals on other machines (off allows reporting to the parent only) [possible values: on, off]
+      --list                 List pending unused invitations without printing their secret codes
+      --cancel [<CANCEL>]    Cancel pending unused invitations (all, or pass an id prefix from --list)
+  -h, --help                 Print help
+
+JSON result fields
+  New invite: token (the code to pass to hc join), id, expires_in_secs,
+  outbound_off, and ssh_host (local Home hostname, when available).
+  --list: invites, each with id, expires_in_secs, temp, outbound_off, inbound,
+  optional ttl (seconds), and optional inbound_names (member names).
+  --cancel: cancelled (number of invites cancelled).
+```
+
+## hc home leave
+
+```text
+Forget this core's Home enrollment (local terminals keep running)
+
+Usage: hc home leave [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+
+JSON result fields
+  left (boolean), optional home_notified (boolean), and optional name
+  (departed member name).
+```
+
+## hc home ls
+
+```text
+List enrolled devices
+
+Usage: hc home ls [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+
+JSON result fields
+  members, each with key, name, core (null for clients or an object with id
+  and name), online, optional policy, and optional inbound_names. The default
+  policy is inbound everyone and outbound on. Policy fields are inbound
+  (everyone, nobody, or an object with selected member keys), outbound_off,
+  and expires_at (Unix seconds or null). The recent_joins array has name,
+  key, kind, and joined_at (Unix seconds). Optional waiting explains why Home
+  is still starting.
+```
+
+## hc home rm
+
+```text
+Remove a member across the Home
+
+Usage: hc home rm [OPTIONS] <MEMBER>
+
+Arguments:
+  <MEMBER>  Member name or key
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+
+JSON result fields
+  removed (the removed member key).
+```
+
+## hc home status
+
+```text
+Show this core's Home enrollment, control connection state, and local blocks
+
+Usage: hc home status [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+
+JSON result fields
+  joined (boolean), blocked (array of objects with key and optional name).
+  When enrolled: home_id, address (host:port), key, name (when known), control
+  (connected, offline, or removed), and optional control_error (string).
+  Optional shadowed lists objects with member and machine names for SSH entries
+  that take precedence.
+```
+
+## hc home stop
+
+```text
+Stop this Home process
+
+Usage: hc home stop [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+
+JSON result fields
+  stopped (true).
+```
+
 ## hc interrupt
 
 ```text
@@ -240,6 +476,25 @@ Options:
       --json               JSON output even in a terminal
       --timeout <TIMEOUT>  Seconds to watch for an effect (default 10)
   -h, --help               Print help
+```
+
+## hc join
+
+```text
+Join a Home with an invite code or over SSH
+
+Usage: hc join [OPTIONS] [TARGET]
+
+Arguments:
+  [TARGET]  An invite code (`herdr-home/0:...`) or an SSH host running the Home (e.g. `vps`)
+
+Options:
+      --json         JSON output even in a terminal
+      --name <NAME>  Name other members will see
+  -h, --help         Print help
+
+JSON result fields
+  joined (member name), key (member key).
 ```
 
 ## hc keep
@@ -323,7 +578,7 @@ Options:
 ## hc machine
 
 ```text
-Other machines, reached over ssh
+Other machines
 
 Usage: hc machine [OPTIONS] <COMMAND>
 

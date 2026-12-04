@@ -527,7 +527,7 @@ fn without_a_target_pipes_get_candidates_and_terminals_get_a_picker() {
 fn bare_hc_in_a_terminal_can_start_a_new_shell() {
     let s = Session::new();
     let bin = s.bin.display().to_string();
-    let outer = run(&s, &[&bin]);
+    let outer = run(&s, &["env", "SHELL=/bin/sh", &bin]);
     let mut v = Viewer::attach(&s, &outer, 80, 24, json!({}));
     v.shows("new");
     v.typed(b"\r");

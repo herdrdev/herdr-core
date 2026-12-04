@@ -415,15 +415,30 @@ fn failed_or_detached_remote_runs_do_not_grant_access_to_the_caller() {
 
 #[test]
 fn a_failed_remote_launch_preserves_a_concurrent_and_then_established_grant() {
+    use std::process::Stdio;
+
     let (rohan, s) = with_rohan();
+    wait_until("SSH line connected", || s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
     let parent = run(&s, &["sleep", "100"]);
     let core_id = s.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_string();
     let address = format!("{core_id}/{parent}");
-    let probe = script(&rohan, &format!("w release; {BIN} --json get {address}"));
-    let mut command = s.cmd();
-    command.env("HC_TERMINAL_ID", &parent).args(["--json", "run", "--on", "rohan", "--no-notify", "sh", "-c", &probe]);
-    let foreground = std::thread::spawn(move || command.output().unwrap());
-    wait_until("remote child started", || !addresses(&rohan.json(&["ls"])).is_empty());
+    let started = rohan.root.join("started");
+    let probe = script(&rohan, &format!("touch '{}'; w release; {BIN} --json get {address}", started.display()));
+    let mut foreground = s
+        .cmd()
+        .env("HC_TERMINAL_ID", &parent)
+        .args(["--json", "run", "--on", "rohan", "--no-notify", "sh", "-c", &probe])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until("remote child started or launch failed", || {
+        started.exists() || foreground.try_wait().unwrap().is_some()
+    });
+    if !started.exists() {
+        let out = foreground.wait_with_output().unwrap();
+        panic!("remote run exited before the child started: {}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    }
     for pending in [true, false] {
         let failed = s
             .cmd()
@@ -432,13 +447,15 @@ fn a_failed_remote_launch_preserves_a_concurrent_and_then_established_grant() {
             .output()
             .unwrap();
         assert!(!failed.status.success());
+        let error: Value = serde_json::from_slice(&failed.stderr).unwrap();
+        assert_eq!(error["error"]["kind"], "spawn_failed", "{error}");
         assert_eq!(rohan.json(&["get", &address])["state"], "live");
         if pending {
             touch(&rohan, "release");
-            wait_until("foreground run completes", || foreground.is_finished());
+            wait_until("foreground run completes", || foreground.try_wait().unwrap().is_some());
         }
     }
-    let out = foreground.join().unwrap();
+    let out = foreground.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["wait"]["exit_code"], 0, "{result}");
