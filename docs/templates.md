@@ -34,6 +34,21 @@ hc send review "Recheck the error path."
 Use background mode for agents so their screen does not stream into your caller's output.
 You can still attach and take over with `hc attach review`.
 
+## Make a Vibe helper
+
+Save this as `~/.config/herdr-core/templates/vibe.md`.
+Vibe reports OSC 7501 status, so the default readiness works:
+
+```markdown
+---
+description: General coding helper. Give it a task and a scope.
+command: vibe
+---
+Stay within the assigned scope. Ask when blocked.
+```
+
+Start it like any other template: `hc run --bg --name vibe --cwd /path/to/repo vibe "Tidy the imports in src/x.rs"`.
+
 ## File format
 
 Each template is one Markdown file ending in `.md`.
