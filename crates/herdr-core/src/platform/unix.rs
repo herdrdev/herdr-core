@@ -66,6 +66,22 @@ pub fn connect(path: &Path) -> io::Result<Stream> {
     Stream::connect(path)
 }
 
+pub(crate) fn holder_endpoints(legacy: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
+    let dir = legacy.parent().expect("socket has a dir");
+    let mut sockets: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let p = p.display().to_string();
+            p == legacy.display().to_string() || (p.starts_with(prefix) && p.ends_with(".sock"))
+        })
+        .collect();
+    sockets.sort();
+    Ok(sockets)
+}
+
 pub fn may_autostart(_explicit: bool) -> Result<(), crate::rpc::RpcError> {
     Ok(())
 }

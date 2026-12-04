@@ -1,10 +1,11 @@
 //! Windows: named pipes, ConPTY, job objects, the console API.
 
 use std::collections::BTreeMap;
-use std::ffi::c_void;
+use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -257,6 +258,53 @@ fn new_instance(name: &[u16], first: bool) -> io::Result<Pipe> {
 pub struct Listener {
     name: Vec<u16>,
     next: std::sync::Mutex<Option<Pipe>>,
+}
+
+/// Discover only the legacy holder and the generations belonging to this session.
+pub(crate) fn holder_endpoints(legacy: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
+    let dir = legacy.parent().expect("holder pipe has a parent");
+    let pattern = format!("{prefix}*.sock");
+    let legacy_name = legacy.as_os_str();
+    let mut sockets = Vec::new();
+    for query in [legacy_name, OsStr::new(&pattern)] {
+        let names = matching_pipes(query).map_err(|error| {
+            io::Error::new(error.kind(), format!("cannot discover holders for {}: {error}", legacy.display()))
+        })?;
+        for name in names {
+            let path = dir.join(name);
+            let text = path.to_string_lossy();
+            if path == legacy || (text.starts_with(prefix) && text.ends_with(".sock")) {
+                sockets.push(path);
+            }
+        }
+    }
+    sockets.sort();
+    sockets.dedup();
+    Ok(sockets)
+}
+
+fn matching_pipes(pattern: &OsStr) -> io::Result<Vec<OsString>> {
+    let pattern = wide(pattern);
+    let mut data: WIN32_FIND_DATAW = unsafe { zeroed() };
+    let handle = unsafe { FindFirstFileW(pattern.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_FILE_NOT_FOUND | ERROR_NO_MORE_FILES) => Ok(Vec::new()),
+            _ => Err(error),
+        };
+    }
+
+    let mut names = Vec::new();
+    let error = loop {
+        let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
+        names.push(OsString::from_wide(&data.cFileName[..len]));
+        if unsafe { FindNextFileW(handle, &mut data) } == 0 {
+            break io::Error::last_os_error();
+        }
+    };
+    unsafe { FindClose(handle) };
+    if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) { Ok(names) } else { Err(error) }
 }
 
 pub fn may_autostart(explicit: bool) -> Result<(), crate::rpc::RpcError> {
@@ -1245,5 +1293,31 @@ pub mod console {
             }
             Some(buf[..got as usize].to_vec())
         }
+    }
+}
+
+#[cfg(test)]
+mod holder_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn discovers_only_the_named_sessions_legacy_and_current_holders() -> io::Result<()> {
+        let stem = format!(r"\\.\pipe\herdr-test-{}", crate::platform::random_hex());
+        let legacy = PathBuf::from(format!("{stem}.holder.sock"));
+        let prefix = format!("{stem}.holder.");
+        let current = PathBuf::from(format!("{prefix}01234567.sock"));
+        let older = PathBuf::from(format!("{prefix}0123456789abcdef0123456789abcdef.sock"));
+        let other_session = PathBuf::from(format!("{stem}-other.holder.01234567.sock"));
+        let wrong_suffix = PathBuf::from(format!("{prefix}01234567.other"));
+
+        assert!(holder_endpoints(&legacy, &prefix)?.is_empty());
+        let _listeners =
+            [listen(&legacy)?, listen(&current)?, listen(&older)?, listen(&other_session)?, listen(&wrong_suffix)?];
+        let mut found = holder_endpoints(&legacy, &prefix)?;
+        found.sort();
+        let mut expected = vec![legacy, current, older];
+        expected.sort();
+        assert_eq!(found, expected);
+        Ok(())
     }
 }
