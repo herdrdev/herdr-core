@@ -315,6 +315,94 @@ fn two_machines_that_added_each_other_never_echo_events_back() {
 }
 
 #[test]
+fn a_peer_line_without_here_only_cannot_echo_our_terminals() {
+    let (mut rohan, s) = (Session::new(), Session::new());
+    rohan.env.push(fake_ssh(&rohan, &[("desk", &s)]));
+    let local = run(&s, &["sleep", "100"]);
+    let rohan_terminal = run(&rohan, &["sleep", "100"]);
+    let id = s.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_string();
+    rohan.json(&["machine", "add", "desk", "--name", &id]);
+    let mirrored = format!("{id}/{local}");
+    let snapshot = |s: &Session| addresses(&s.connect().call(1, "events.subscribe", json!({}))["result"]);
+    wait_until("Rohan mirrors the local terminal", || snapshot(&rohan).contains(&mirrored));
+
+    // Delay the first connection's subscription until a second hello with the
+    // same core id replaces its reverse line. Both sockets speak to real cores.
+    let relay = executable(
+        &s,
+        r#"#!/usr/bin/env python3
+import json, os, select, socket, sys
+
+def read_exact(size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = os.read(0, size - len(data))
+        if not chunk:
+            raise EOFError('incomplete request')
+        data.extend(chunk)
+    return data
+
+def connect(hello):
+    sock = socket.socket(socket.AF_UNIX)
+    sock.connect(sys.argv[1])
+    sock.sendall(hello)
+    stream = sock.makefile('rb', buffering=0)
+    return sock, stream.readline()
+
+hello = bytearray()
+while not hello.endswith(b'\n'):
+    hello.extend(read_exact(1))
+sock, reply = connect(hello)
+sys.stdout.buffer.write(reply)
+sys.stdout.buffer.flush()
+if not json.loads(hello)['params'].get('framed'):
+    sys.exit()
+
+replacement, _ = connect(hello)
+header = read_exact(9)
+request = header + read_exact(int.from_bytes(header[5:], 'little'))
+replacement.sendall(request)
+assert replacement.recv(1)
+sock.sendall(request)
+
+while True:
+    for source in select.select([0, sock], [], [])[0]:
+        if source == 0:
+            data = os.read(0, 65536)
+            if not data:
+                sys.exit()
+            sock.sendall(data)
+        else:
+            data = sock.recv(65536)
+            if not data:
+                sys.exit()
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+"#,
+    );
+    let via = format!("{relay} {}", rohan.socket().display());
+    let mut events = s.connect();
+    events.call(1, "events.subscribe", json!({}));
+    s.json(&["machine", "add", "--via", &via, "--name", "rohan"]);
+    let remote = format!("rohan/{rohan_terminal}");
+    next_params(&mut events, |e| e["type"] == "created" && e["terminal"] == remote);
+    let initial = snapshot(&s);
+
+    // Exercise a live creation under an alias instead of our core id.
+    rohan.json(&["machine", "rename", &id, "desk"]);
+    let later = run(&s, &["sleep", "100"]);
+    let later_there = format!("desk/{later}");
+    wait_until("Rohan mirrors the new terminal", || snapshot(&rohan).contains(&later_there));
+    rohan.json(&["label", &rohan_terminal, "phase=done"]);
+    let seen = next_params(&mut events, |e| e["type"] == "labels" && e["terminal"] == remote);
+    assert_eq!(seen["data"]["labels"]["phase"], "done");
+    let mut final_addresses = snapshot(&s);
+    final_addresses.sort();
+    rohan.json(&["machine", "rm", "desk"]); // else it dials a stopped desk back up
+    assert_eq!((initial, final_addresses), (vec![local.clone(), remote.clone()], vec![remote, local, later]));
+}
+
+#[test]
 fn terminals_on_another_machine_work_like_local_ones() {
     let (rohan, s) = with_rohan_env(&[("HC_TEST_SSH_DELAY", "0.4")]); // a login as slow as a real one
     let local = run(&s, &["sh", "-c", "sleep 100"]);
