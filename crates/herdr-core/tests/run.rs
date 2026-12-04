@@ -48,6 +48,55 @@ fn initial_display_answers_the_programs_first_color_query() {
 }
 
 #[test]
+fn cli_run_passes_the_outer_terminals_colors_before_attach() {
+    use serde_json::json;
+    let s = Session::new();
+    s.json(&["server", "start"]);
+    let mut conn = s.connect();
+    // Read OSC 10 and 11 separately, just as a program can on its first draw.
+    let probe = r#"stty raw -echo min 0 time 10
+        for color in 10 11; do
+            printf '\033]%s;?\033\\' "$color"
+            dd bs=256 count=1 2>/dev/null | od -An -c | tr -d ' \n'
+            echo
+        done"#;
+    for (name, options, fg, bg, expected_fg, expected_bg) in [
+        ("light", &[][..], "#1c1c1e", "#fcfcfb", "1c1c/1c1c/1e1e", "fcfc/fcfc/fbfb"),
+        ("dark", &["--bg"][..], "#ebe4da", "#191521", "ebeb/e4e4/dada", "1919/1515/2121"),
+    ] {
+        // The outer PTY models a regular shell, with no Herdr parent to inherit from.
+        let mut argv = vec!["env", "-u", "HC_TERMINAL_ID", "-u", "HC_TERMINAL_SOCKET", BIN, "run"];
+        argv.extend_from_slice(options);
+        argv.extend(["--name", name, "sh", "-c", probe]);
+        let params = json!({"argv": argv, "display": {"fg": fg, "bg": bg}, "wait": true});
+        let reply = conn.call(1, "terminal.run", params);
+        assert_eq!(reply["result"]["wait"]["exit_code"], 0, "{reply}");
+        s.json(&["wait", name]);
+        let output = text(&s, name);
+        assert!(output.contains(expected_fg) && output.contains(expected_bg), "{output}");
+    }
+    // Piped invocations have no viewer. They keep the documented headless defaults.
+    let (code, output) = hc(&s, &["run", "sh", "-c", probe]);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("ffff/ffff/ffff") && output.contains("2828/2c2c/3434"), "{output}");
+}
+
+#[test]
+fn cli_run_leaves_queued_input_and_tty_settings_for_the_shell() {
+    let s = Session::new();
+    let shell = r#"stty -echo; before=$(stty -g); echo ready
+        IFS= read -r go
+        "$1" run true
+        IFS= read -r next
+        [ "$before" = "$(stty -g)" ] && echo "shell read <$next>""#;
+    let outer = run(&s, &["sh", "-c", shell, "sh", BIN]);
+    let mut viewer = framed::Viewer::attach(&s, &outer, 80, 24, serde_json::json!({}));
+    viewer.shows("ready");
+    viewer.typed(b"go\rnext command\r");
+    viewer.shows("shell read <next command>");
+}
+
+#[test]
 fn xtversion_matches_the_programs_terminal_identity() {
     use serde_json::json;
     let s = Session::new();

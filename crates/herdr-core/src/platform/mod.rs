@@ -10,6 +10,9 @@ mod unix;
 #[cfg(unix)]
 pub use unix::*;
 
+mod run_display;
+pub(crate) use run_display::run_display;
+
 #[cfg(unix)]
 mod unix_resume;
 #[cfg(unix)]
