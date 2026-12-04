@@ -4,38 +4,29 @@
 #![cfg(target_os = "linux")]
 
 mod common;
+#[path = "../src/platform/systemd/shutdown_guard.rs"]
+mod shutdown_guard;
+
 use common::*;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-fn shutdown_guards() -> Vec<String> {
-    let out = std::process::Command::new("systemctl")
-        .args(["--user", "list-units", "--all", "--plain", "--no-legend", "hc-shutdown-*"])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_whitespace().next().map(String::from)).collect()
-}
+struct Guard(std::process::Command);
 
-/// Stops the shutdown guard the session's core made, once the session is gone.
-struct Guards(Vec<String>);
-
-impl Drop for Guards {
+impl Drop for Guard {
     fn drop(&mut self) {
-        let new: Vec<String> = shutdown_guards().into_iter().filter(|g| !self.0.contains(g)).collect();
-        if !new.is_empty() {
-            let _ = std::process::Command::new("systemctl").args(["--user", "stop"]).args(&new).status();
-        }
+        let _ = self.0.status();
     }
 }
 
 /// A session whose core and holder start as real systemd user services:
 /// the user's own runtime dir, with its own HC_SESSION so nothing else is touched.
-fn systemd_session() -> Session {
+fn systemd_session(session: &str) -> Session {
     let mut s = Session::new();
     let run = format!("/run/user/{}", unsafe { libc::getuid() });
     assert!(PathBuf::from(&run).join("systemd/private").exists(), "no systemd user manager at {run}");
     s.env.push(("XDG_RUNTIME_DIR".into(), run));
-    s.env.push(("HC_SESSION".into(), format!("cg{}", std::process::id())));
+    s.env.push(("HC_SESSION".into(), session.into()));
     s
 }
 
@@ -53,10 +44,15 @@ fn name(dir: &std::path::Path) -> String {
 #[test]
 #[ignore = "needs cgroup v2 and a systemd user manager: starts real hc-serve/hc-hold user services"]
 fn each_terminal_gets_its_own_cgroup_under_the_holder_service() {
-    let _guards = Guards(shutdown_guards()); // dropped after the session
-    let s = systemd_session();
-    let program = "python3 -I -c 'b = bytearray(16 << 20); import time; time.sleep(60)'";
-    let (a, b) = (run(&s, &["sh", "-c", program]), run(&s, &["sh", "-c", program]));
+    let _guard; // Drop after the session, which still uses the service.
+    let session = format!("cg{}", std::process::id());
+    let s = systemd_session(&session);
+    let log = s.root.join("state/herdr-core").join(&session).join("core.log");
+    let mut stop = s.program("systemctl");
+    stop.args(["--user", "stop", &shutdown_guard::shutdown_guard(&log)]);
+    _guard = Guard(stop);
+    let program = ["python3", "-I", "-c", "b = bytearray(16 << 20); import time; time.sleep(60)"];
+    let (a, b) = (run(&s, &program), run(&s, &program));
     let (pa, pb) = (get(&s, &a)["pid"].as_u64().unwrap(), get(&s, &b)["pid"].as_u64().unwrap());
     let (ga, gb) = (cgroup(pa), cgroup(pb));
 
@@ -80,12 +76,13 @@ fn each_terminal_gets_its_own_cgroup_under_the_holder_service() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    let control = service.join(".control");
+    std::fs::create_dir(&control).unwrap();
+
     // An ended terminal leaves no group behind.
-    s.hc(&["kill", &a]);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while ga.exists() {
-        assert!(Instant::now() < deadline, "{ga:?} still there after {a} ended");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    assert!(s.hc(&["kill", &a]).status.success());
+    wait_until("terminal finished", || get(&s, &a)["state"] == "finished");
+    assert!(!ga.exists(), "{ga:?} still there after {a} ended");
     assert!(gb.exists(), "{b} keeps its group");
+    assert!(control.is_dir(), "systemd's group survives terminal cleanup");
 }

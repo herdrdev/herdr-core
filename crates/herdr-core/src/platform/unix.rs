@@ -806,7 +806,7 @@ pub fn spawn_pty(
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));
     #[cfg(target_os = "linux")]
-    let group = super::cgroup::group(name);
+    let group = super::cgroup::group(name)?;
     unsafe {
         cmd.pre_exec(move || {
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
@@ -815,7 +815,7 @@ pub fn spawn_pty(
             // Before exec, so everything the program uses is charged to its terminal.
             #[cfg(target_os = "linux")]
             if let Some(group) = &group {
-                group.join();
+                group.join()?;
             }
             Ok(())
         });

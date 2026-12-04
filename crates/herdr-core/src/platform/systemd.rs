@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::Bytes;
 
+mod shutdown_guard;
+use shutdown_guard::shutdown_guard;
+
 /// What the login session decides. Programs get it from the user manager as
 /// it is now; a service takes the caller's only when the caller isn't an ssh
 /// login (desktops that don't share theirs with systemd: i3, startx).
@@ -146,19 +149,6 @@ pub fn spawn(cmd: &Command, log: &Path, clean: bool) -> Option<io::Result<()>> {
         let _ = std::fs::remove_dir_all(dir);
     }
     Some(started)
-}
-
-// The guard stays active across core upgrades. On shutdown, reversing the
-// holder -> guard -> core start order saves the core before shells can exit.
-fn shutdown_guard(log: &Path) -> String {
-    let hash = log
-        .parent()
-        .unwrap_or(log)
-        .as_os_str()
-        .as_encoded_bytes()
-        .iter()
-        .fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3));
-    format!("hc-shutdown-{hash:016x}.service")
 }
 
 fn ensure_shutdown_guard(run: &Path, log: &Path) -> io::Result<()> {

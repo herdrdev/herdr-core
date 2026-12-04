@@ -55,24 +55,22 @@ fn divide() -> io::Result<Option<PathBuf>> {
 /// Where a program joins its terminal's group, opened before it forks.
 pub struct Group(File);
 
-/// Makes `name`'s group. None: this holder doesn't divide its cgroup, or it couldn't.
-pub fn group(name: &str) -> Option<Group> {
-    let dir = ROOT.get()?.as_ref()?.join(name);
-    match make(&dir).and_then(|()| fs::OpenOptions::new().write(true).open(dir.join("cgroup.procs"))) {
-        Ok(procs) => Some(Group(procs)),
-        Err(e) => {
-            eprintln!("holder: {name} starts in the holder's cgroup: {e}");
-            let _ = fs::remove_dir(&dir);
-            None
-        }
-    }
+/// Makes `name`'s group. No group is needed if the holder didn't divide its cgroup.
+pub fn group(name: &str) -> io::Result<Option<Group>> {
+    let Some(Some(root)) = ROOT.get() else { return Ok(None) };
+    let dir = root.join(name);
+    make(&dir)?;
+    let procs = fs::OpenOptions::new().write(true).open(dir.join("cgroup.procs"))?;
+    Ok(Some(Group(procs)))
 }
 
 impl Group {
-    /// Moves the calling process into the group. Async-signal-safe, for between fork and exec;
-    /// a failure leaves the program where it was, as it would start without groups.
-    pub fn join(&self) {
-        unsafe { libc::write(self.0.as_raw_fd(), b"0".as_ptr().cast(), 1) };
+    /// Moves the calling process into the group. Async-signal-safe, for between fork and exec.
+    pub fn join(&self) -> io::Result<()> {
+        if unsafe { libc::write(self.0.as_raw_fd(), b"0".as_ptr().cast(), 1) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 
@@ -80,7 +78,9 @@ impl Group {
 pub fn sweep() {
     let Some(Some(root)) = ROOT.get() else { return };
     for dir in fs::read_dir(root).into_iter().flatten().flatten() {
-        if dir.file_name() != LEAF && dir.file_type().is_ok_and(|t| t.is_dir()) {
+        if dir.file_name().to_str().is_some_and(crate::terminals::id_shaped)
+            && dir.file_type().is_ok_and(|t| t.is_dir())
+        {
             let _ = fs::remove_dir(dir.path()); // EBUSY while anything runs in it
         }
     }
