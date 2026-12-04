@@ -235,7 +235,7 @@ pub struct RunParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<InitialSize>,
     /// The caller's colors and cell size, answering the program's display queries
-    /// from its start. Omitted: Ghostty's defaults until a viewer attaches.
+    /// from its start. Omitted: the calling terminal's, else Ghostty's defaults, until a viewer attaches.
     #[arg(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<crate::viewers::Display>,

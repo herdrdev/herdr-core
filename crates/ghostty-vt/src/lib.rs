@@ -599,6 +599,18 @@ impl Terminal {
         }
     }
 
+    /// The display facts it answers with now: default foreground, background and cursor, and cell size.
+    pub fn display(&self) -> ([Option<Rgb>; 3], (u32, u32)) {
+        let get = |data| {
+            let mut c: Rgb = [0; 3];
+            let rc = unsafe { ffi::ghostty_terminal_get(self.raw, data, c.as_mut_ptr().cast()) };
+            (rc == ffi::SUCCESS).then_some(c)
+        };
+        let colors =
+            [ffi::DATA_COLOR_FOREGROUND_DEFAULT, ffi::DATA_COLOR_BACKGROUND_DEFAULT, ffi::DATA_COLOR_CURSOR_DEFAULT];
+        (colors.map(get), self.hooks.cell)
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let (cw, ch) = self.hooks.cell;
         unsafe { ffi::ghostty_terminal_resize(self.raw, cols.max(1), rows.max(1), cw, ch) };

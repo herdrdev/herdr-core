@@ -1829,7 +1829,7 @@
           }
         },
         {
-          "description": "The caller's colors and cell size, answering the program's display queries\nfrom its start. Omitted: Ghostty's defaults until a viewer attaches.",
+          "description": "The caller's colors and cell size, answering the program's display queries\nfrom its start. Omitted: the calling terminal's, else Ghostty's defaults, until a viewer attaches.",
           "name": "display",
           "required": false,
           "schema": {
@@ -1841,7 +1841,7 @@
                 "type": "null"
               }
             ],
-            "description": "The caller's colors and cell size, answering the program's display queries\nfrom its start. Omitted: Ghostty's defaults until a viewer attaches."
+            "description": "The caller's colors and cell size, answering the program's display queries\nfrom its start. Omitted: the calling terminal's, else Ghostty's defaults, until a viewer attaches."
           }
         },
         {
