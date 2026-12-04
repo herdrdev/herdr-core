@@ -771,8 +771,10 @@ impl Write for PtyIo {
 
 pub type Process = Child;
 
-/// Starts `argv` on a new terminal of `cols`x`rows`.
+/// Starts `argv` on a new terminal of `cols`x`rows`; on Linux, in `name`'s own cgroup when the holder has them.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 pub fn spawn_pty(
+    name: &str,
     argv: &[String],
     env: &std::collections::BTreeMap<String, String>,
     cwd: &str,
@@ -803,10 +805,17 @@ pub fn spawn_pty(
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));
+    #[cfg(target_os = "linux")]
+    let group = super::cgroup::group(name)?;
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
+            }
+            // Before exec, so everything the program uses is charged to its terminal.
+            #[cfg(target_os = "linux")]
+            if let Some(group) = &group {
+                group.join()?;
             }
             Ok(())
         });
