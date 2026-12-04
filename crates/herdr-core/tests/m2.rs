@@ -537,6 +537,29 @@ fn bare_hc_in_a_terminal_can_start_a_new_shell() {
 }
 
 #[test]
+fn the_picker_opens_the_configured_shell() {
+    for (settings, expected) in [
+        ("[terminal]\ndefault_shell = 'bash'\n", vec!["bash"]),
+        ("shell = ['bash', '--noprofile']\n[terminal]\ndefault_shell = '/bin/sh'\n", vec!["bash", "--noprofile"]),
+    ] {
+        let s = Session::new();
+        let config = s.root.join("config/herdr-core/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(config, settings).unwrap();
+
+        let bin = s.bin.display().to_string();
+        let outer = run(&s, &[&bin]);
+        let mut v = Viewer::attach(&s, &outer, 80, 24, json!({}));
+        v.shows("a shell here");
+        v.typed(b"\r");
+        wait_until("new shell", || s.json(&["ls"])["terminals"].as_array().unwrap().len() == 2);
+        assert_eq!(get(&s, "t2")["argv"], json!(expected));
+        v.typed(b"echo picker-shell-live-$HC_TERMINAL_ID\r");
+        v.shows("picker-shell-live-t2");
+    }
+}
+
+#[test]
 fn the_detach_key_comes_from_the_config_file() {
     let s = Session::new();
     let config = s.root.join("config/herdr-core/config.toml");
