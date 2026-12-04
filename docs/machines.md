@@ -66,6 +66,34 @@ hc machine add user@host --name sandbox --session scratch
 
 Sessions separate terminals and state, not permissions. See [security](security.md).
 
+## Reach the same core from two networks
+
+A machine entry points to one core and its terminals. If a laptop is reachable
+over both LAN and VPN, adding both addresses separately will report a duplicate
+core. Keep one machine entry and use its SSH alias to select the route.
+
+For example, configure a single SSH alias and choose the LAN endpoint when its SSH port can be reached:
+
+```sshconfig
+Match originalhost laptop exec "nc -z -w 2 192.0.2.20 22"
+  HostName 192.0.2.20
+
+Host laptop
+  HostName 198.51.100.20
+  User me
+  HostKeyAlias laptop
+```
+
+Replace the example addresses and user with yours. The first matching
+`HostName` wins, so keep the `Match` block above the fallback. The probe
+requires an installed `nc` with `-z` and `-w` support. Both endpoints
+must present the same SSH host key, which SSH checks under `laptop`.
+
+Add the alias once with `hc machine add laptop`. The next SSH connection
+evaluates the route again. The TCP probe only checks whether it can open
+a connection to the LAN port. It won't retry over VPN if the port is
+reachable but the SSH handshake fails.
+
 ## Use another way in
 
 A custom connection command receives a shell line as its last argument.
