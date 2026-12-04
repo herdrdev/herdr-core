@@ -247,6 +247,26 @@
         ],
         "type": "object"
       },
+      "FileSearchResult": {
+        "properties": {
+          "items": {
+            "description": "In path order.",
+            "items": {
+              "$ref": "#/components/schemas/Found"
+            },
+            "type": "array"
+          },
+          "limited": {
+            "description": "More matched than given, or the folder was too big to look at whole.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "limited"
+        ],
+        "type": "object"
+      },
       "FirstMessage": {
         "properties": {
           "reason": {
@@ -308,6 +328,26 @@
           "name",
           "argv",
           "cwd"
+        ],
+        "type": "object"
+      },
+      "Found": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "description": "From the folder searched.",
+            "type": "string"
+          },
+          "type": {
+            "$ref": "#/components/schemas/Kind"
+          }
+        },
+        "required": [
+          "path",
+          "name",
+          "type"
         ],
         "type": "object"
       },
@@ -469,6 +509,14 @@
           "turn"
         ],
         "type": "object"
+      },
+      "Kind": {
+        "enum": [
+          "dir",
+          "file",
+          "link"
+        ],
+        "type": "string"
       },
       "ListResult": {
         "properties": {
@@ -3829,6 +3877,102 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/FileResult"
+        }
+      }
+    },
+    {
+      "description": "Find paths under a folder here or on a machine (`on`) that hold the query's letters in order, any case: files, folders and links, at most 5,000 in path order. Inside a git work tree, what git ignores is skipped.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "file.search",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Where to search: absolute, or from the core's folder (with `on`, that machine's home).",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "Where to search: absolute, or from the core's folder (with `on`, that machine's home).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "At most this many rows (default and cap: 5,000).",
+          "name": "limit",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "At most this many rows (default and cap: 5,000).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "On another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "On another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Letters a path must hold in this order, any case; empty matches all.",
+          "name": "query",
+          "required": true,
+          "schema": {
+            "description": "Letters a path must hold in this order, any case; empty matches all.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/FileSearchResult"
         }
       }
     },

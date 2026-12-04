@@ -5,6 +5,7 @@
 use crate::holder_proto as proto;
 use crate::rpc::{RpcError, methods};
 use crate::runtime::{Core, now_ms};
+use crate::search::{FileSearchParams, FileSearchResult};
 use crate::terminals::{NewTerminal, Public, Terminal};
 use crate::wait::{WaitResult, WaitSpec};
 use serde_json::json;
@@ -148,6 +149,9 @@ methods! { Ctx<'_>;
     "file.edit" => file_edit, FileEditParams => FileResult,
         "Edit a text file here or on a machine (`on`): each `old` must be found exactly once in the file as it was, edits must not overlap; all are made or none. Written like file.write.",
         errors ["invalid_params", "edit_failed", "not_found", "not_text", "io", "machine_unknown", "unavailable", "needs_update"];
+    "file.search" => file_search, FileSearchParams => FileSearchResult,
+        "Find paths under a folder here or on a machine (`on`) that hold the query's letters in order, any case: files, folders and links, at most 5,000 in path order. Inside a git work tree, what git ignores is skipped.",
+        errors ["invalid_params", "not_found", "machine_unknown", "unavailable", "needs_update"];
     "doc.get" => doc_get, DocGetParams => DocGetResult,
         "Read an opaque JSON document and its version (zero when never written). Optional on selects another machine.",
         errors ["invalid_params", "machine_unknown", "unavailable", "needs_update"];
@@ -557,6 +561,10 @@ async fn file_write(core: Ctx<'_>, p: FileWriteParams) -> Result<FileResult, Rpc
 async fn file_edit(core: Ctx<'_>, p: FileEditParams) -> Result<FileResult, RpcError> {
     let afar = from_afar(core);
     blocking(move || crate::files::edit(p, afar)).await
+}
+
+async fn file_search(core: Ctx<'_>, p: FileSearchParams) -> Result<FileSearchResult, RpcError> {
+    crate::search::search(core, p, from_afar(core)).await
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, RpcError> + Send + 'static) -> Result<T, RpcError> {
