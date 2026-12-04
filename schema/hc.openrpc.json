@@ -247,6 +247,39 @@
         ],
         "type": "object"
       },
+      "FileUnwatchResult": {
+        "properties": {
+          "removed": {
+            "description": "It stopped: nobody else watched the same path.",
+            "type": "boolean"
+          },
+          "watch": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "watch",
+          "removed"
+        ],
+        "type": "object"
+      },
+      "FileWatchResult": {
+        "properties": {
+          "path": {
+            "description": "The folder or file looked at.",
+            "type": "string"
+          },
+          "watch": {
+            "description": "Names this watch in its `file` events, in `events.subscribe {watches}` and in file.unwatch.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "watch",
+          "path"
+        ],
+        "type": "object"
+      },
       "FirstMessage": {
         "properties": {
           "reason": {
@@ -3833,6 +3866,132 @@
       }
     },
     {
+      "description": "Look at a folder or file here or on a machine (`on`) every second: subscribers get a `file` event naming the paths that were added, changed or removed (at most 5,000 entries, not inside .git). The same path watched twice is one watch held twice.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "file.watch",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "On another machine (see `hc machine ls`); its events arrive with `machine`.",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "On another machine (see `hc machine ls`); its events arrive with `machine`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "A folder or file: absolute, or from the core's folder (with `on`, that machine's home).",
+          "name": "path",
+          "required": true,
+          "schema": {
+            "description": "A folder or file: absolute, or from the core's folder (with `on`, that machine's home).",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/FileWatchResult"
+        }
+      }
+    },
+    {
+      "description": "Let go of a watch; it stops once every file.watch on its path has been let go.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "file.unwatch",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "on",
+          "required": false,
+          "schema": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "name": "watch",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/FileUnwatchResult"
+        }
+      }
+    },
+    {
       "description": "Read an opaque JSON document and its version (zero when never written). Optional on selects another machine.",
       "errors": [
         {
@@ -4058,6 +4217,19 @@
               "string",
               "null"
             ]
+          }
+        },
+        {
+          "description": "File watches by id (repeatable, see file.watch). Naming narrows like documents.",
+          "name": "watches",
+          "required": false,
+          "schema": {
+            "default": [],
+            "description": "File watches by id (repeatable, see file.watch). Naming narrows like documents.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         }
       ],

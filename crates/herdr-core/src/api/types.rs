@@ -468,6 +468,10 @@ pub struct SubscribeParams {
     #[arg(long = "doc", value_name = "NAME")]
     #[serde(default)]
     pub docs: Vec<String>,
+    /// File watches by id (repeatable, see file.watch). Naming narrows like documents.
+    #[arg(long = "watch", value_name = "ID")]
+    #[serde(default)]
+    pub watches: Vec<String>,
 }
 
 #[derive(Serialize, JsonSchema)]

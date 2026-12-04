@@ -30,6 +30,9 @@ pub struct Filter {
     /// (`piher.cmd.t7`, `piher.*`). Empty hears every document event, as it always
     /// has, but only while no terminal is selected: a document concerns no terminal.
     pub docs: Vec<String>,
+    /// File watches this subscriber asked for, by id; empty hears every watch
+    /// while nothing else narrows it. Naming watches narrows like naming documents.
+    pub watches: Vec<String>,
     /// A core that dialed in: only what is here. What it hears from us it
     /// passes on, so two machines that added each other would echo forever.
     pub here_only: bool,
@@ -52,7 +55,7 @@ impl Filter {
     /// asked for, or every one when it asked for none and selected no terminal.
     fn wants_doc(&self, name: &str) -> bool {
         if self.docs.is_empty() {
-            return self.all_terminals();
+            return self.all_terminals() && self.watches.is_empty();
         }
         self.docs.iter().any(|pattern| match pattern.strip_suffix('*') {
             Some(prefix) => name.starts_with(prefix),
@@ -63,14 +66,22 @@ impl Filter {
     /// Whether a lost document stream concerns it: a document reader (it named
     /// names) or a subscriber that hears everything.
     fn wants_documents(&self) -> bool {
-        !self.docs.is_empty() || self.all_terminals()
+        !self.docs.is_empty() || (self.all_terminals() && self.watches.is_empty())
+    }
+
+    /// Whether it hears the file events of watch `id`.
+    fn wants_watch(&self, id: &str) -> bool {
+        match self.watches.is_empty() {
+            true => self.docs.is_empty() && self.all_terminals(),
+            false => self.watches.iter().any(|w| w == id),
+        }
     }
 
     /// Whether it wants terminal facts at all. Naming anything narrows, as it does
     /// in every other dimension of this filter, so naming documents and no terminal
     /// asks for documents alone; naming both asks for both.
     fn wants_terminals(&self) -> bool {
-        self.docs.is_empty() || !self.all_terminals()
+        (self.docs.is_empty() && self.watches.is_empty()) || !self.all_terminals()
     }
 }
 
@@ -84,6 +95,10 @@ pub(crate) enum Target<'a> {
     /// A document fact concerns a name, not a terminal: `record` is `Null`.
     Doc {
         name: &'a str,
+    },
+    /// A file watch's changes concern its id, not a terminal.
+    File {
+        watch: &'a str,
     },
 }
 
@@ -184,6 +199,14 @@ impl Core {
         self.deliver_event(st, params, Target::Doc { name });
     }
 
+    pub fn file_event(&self, st: &mut State, watch: &str, data: Value, machine: Option<&str>) {
+        let mut params = json!({"type": "file", "data": data});
+        if let Some(machine) = machine {
+            params["machine"] = machine.into();
+        }
+        self.deliver_event(st, params, Target::File { watch });
+    }
+
     fn deliver_event(&self, st: &mut State, mut params: Value, target: Target<'_>) {
         st.events.seq += 1;
         params["seq"] = st.events.seq.into();
@@ -205,6 +228,7 @@ impl Core {
                     (was.is_some() && sub.filter.wants_terminals() && sub.filter.matches(record)).then_some(record),
                 ),
                 Target::Doc { name } => (sub.filter.wants_doc(name), false, None),
+                Target::File { watch } => (sub.filter.wants_watch(watch), false, None),
             };
             if !now && !before {
                 return true;

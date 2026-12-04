@@ -115,6 +115,7 @@ Options:
       --children-of <CHILDREN_OF>  Only children of this terminal
       --label <K=V>                Only terminals carrying all of these labels (repeatable)
       --doc <NAME>                 Documents by name (repeatable); a name ending in `*` is a prefix. Naming narrows, so documents alone hear only them — name a terminal for both
+      --watch <ID>                 File watches by id (repeatable, see file.watch). Naming narrows like documents
   -h, --help                       Print help
 ```
 

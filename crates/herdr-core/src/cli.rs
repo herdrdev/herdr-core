@@ -854,8 +854,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("machine rename", "machine.rename"),
     ("machine rm", "machine.rm"),
 ];
-/// Methods without a command: handshake, opaque document storage, and the
-/// pieces of a put between cores.
+/// Methods without a command: handshake, opaque document storage, the
+/// pieces of a put between cores, and file watches (their events need a subscriber).
 pub const API_ONLY: &[&str] = &[
     "hello",
     "doc.get",
@@ -864,6 +864,8 @@ pub const API_ONLY: &[&str] = &[
     "terminal.put_chunk",
     "terminal.put_finish",
     "terminal.put_abort",
+    "file.watch",
+    "file.unwatch",
 ];
 
 #[cfg(test)]
