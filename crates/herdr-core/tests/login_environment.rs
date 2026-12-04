@@ -46,7 +46,8 @@ fn failed_login_profile_cleans_up_its_background_child() {
 #[test]
 fn login_profile_output_is_bounded_while_it_runs() {
     for redirect in ["", " >&2"] {
-        let s = ssh_session(&format!("head -c 4194304 /dev/zero{redirect}\ntouch \"$HOME/overrun\"\n"));
+        let path = runner_path();
+        let s = ssh_session(&format!("{path}head -c 4194304 /dev/zero{redirect}\ntouch \"$HOME/overrun\"\n"));
         assert_eq!(value(&s), "");
         assert!(!s.root.join("overrun").exists(), "writer ran beyond the capture budget");
         let log = std::fs::read_to_string(s.root.join("state/herdr-core/test/core.log")).unwrap();
@@ -86,7 +87,7 @@ fn holder_recaptures_login_environment_after_a_crash() {
 
 fn ssh_session(profile: &str) -> Session {
     let mut s = Session::new();
-    s.env.extend([("SSH_CONNECTION".into(), "test".into()), ("SHELL".into(), "/bin/bash".into())]);
+    s.env.extend([("SSH_CONNECTION".into(), "test".into()), ("SHELL".into(), bash().to_str().unwrap().into())]);
     std::fs::write(s.root.join(".bash_profile"), profile).unwrap();
     s
 }
@@ -162,7 +163,7 @@ fn failing_login_profile_falls_back_and_logs_the_shell_and_reason() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(out.stdout, b"caller");
     let log = std::fs::read_to_string(s.root.join("state/herdr-core/test/core.log")).unwrap();
-    assert!(log.contains("/bin/bash") && log.contains("17"), "{log}");
+    assert!(log.contains(bash().to_str().unwrap()) && log.contains("17"), "{log}");
     assert!(!log.contains("private-profile-output"), "{log}");
 }
 
@@ -224,11 +225,11 @@ fn systemd_autostart_overlays_login_exports_on_the_user_manager_environment() {
 
 #[test]
 fn a_login_profile_cannot_block_machine_start_forever() {
-    let mut s = ssh_session("sleep 30\n");
+    let mut s = ssh_session(&format!("{}sleep 30\n", runner_path()));
     s.env.push(("LOGIN_TEST".into(), "inherited".into()));
     let start = std::time::Instant::now();
     assert_eq!(value(&s), "");
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
     let log = std::fs::read_to_string(s.root.join("state/herdr-core/test/core.log")).unwrap();
-    assert!(log.contains("/bin/bash") && log.contains("exceeded 5 s"), "{log}");
+    assert!(log.contains(bash().to_str().unwrap()) && log.contains("exceeded 5 s"), "{log}");
 }

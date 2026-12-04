@@ -175,13 +175,9 @@ fn can_resume() -> bool {
     unsafe { libc::geteuid() != 0 }
 }
 
-fn bash() -> &'static Path {
-    Path::new("/bin/bash")
-}
-
 #[test]
 fn a_shared_state_directory_disables_resume_without_changing_its_mode() {
-    let f = Fixture::new(bash());
+    let f = Fixture::new(&bash());
     let s = &f.session;
     let existing = can_resume().then(|| {
         let t = f.start("replay-clear", true);
@@ -212,7 +208,7 @@ fn a_pane_discards_its_resume_record_when_state_becomes_shared() {
     if !can_resume() {
         return;
     }
-    let f = Fixture::new(bash());
+    let f = Fixture::new(&bash());
     let s = &f.session;
     let t = f.start("replay-clear", true);
     wait_until("saved command", || f.has_word(&t));
@@ -233,7 +229,7 @@ fn a_surviving_owner_is_not_started_a_second_time() {
     if !can_resume() {
         return;
     }
-    let f = Fixture::new(bash());
+    let f = Fixture::new(&bash());
     let s = &f.session;
     let t = f.start("survive", true);
     wait_until("owner can survive holder loss", || s.root.join("trigger").exists() && f.has_word(&t));
@@ -256,7 +252,7 @@ fn a_first_process_resume_survives_shutdown_signals_only() {
     std::thread::scope(|scope| {
         for signal in [libc::SIGKILL, libc::SIGTERM, libc::SIGHUP] {
             scope.spawn(move || {
-                let f = Fixture::new(bash());
+                let f = Fixture::new(&bash());
                 let s = &f.session;
                 let t = f.start("normal", true);
                 wait_until("saved command", || f.has_word(&t));
@@ -303,7 +299,7 @@ fn restart_preserves_the_program_and_stop_restores_a_first_process() {
     if !can_resume() {
         return;
     }
-    let f = Fixture::new(bash());
+    let f = Fixture::new(&bash());
     let s = &f.session;
     let t = f.start("normal", true);
     wait_until("saved command", || f.has_word(&t));
@@ -329,7 +325,7 @@ fn explicit_clear_and_unseen_clear_on_adoption_remove_the_resume_command() {
         return;
     }
     for mode in ["clear", "replay-clear"] {
-        let f = Fixture::new(bash());
+        let f = Fixture::new(&bash());
         let s = &f.session;
         let t = f.start(mode, false);
         if mode == "replay-clear" {
@@ -351,7 +347,7 @@ fn owner_exit_grace_and_rapid_resume_loss() {
     if !can_resume() {
         return;
     }
-    let f = Fixture::new(bash());
+    let f = Fixture::new(&bash());
     let s = &f.session;
     let t = f.start("normal", false);
     wait_until("saved command", || f.has_word(&t));
@@ -374,7 +370,7 @@ fn long_gone_owner_missing_cwd_missing_executable_and_kill() {
     std::thread::scope(|scope| {
         for mode in ["long-gone", "missing-cwd", "missing-exe", "kill"] {
             scope.spawn(move || {
-                let f = Fixture::new(bash());
+                let f = Fixture::new(&bash());
                 let s = &f.session;
                 let t = f.start(mode, false);
                 wait_until("saved command", || f.has_word(&t));
