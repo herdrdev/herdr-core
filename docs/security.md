@@ -26,6 +26,7 @@ Other programs running as your account are part of the trust boundary.
 
 On Windows, core uses named pipes. Their access rules allow the current account and SYSTEM.
 The integrity label prevents a lower-integrity process from controlling an elevated core.
+A core started over SSH by an administrator runs unelevated, like one started from the desktop: its terminals do not get administrator rights.
 State files use the filesystem's directory permissions; core does not install a separate Windows state-directory ACL.
 
 Do not expose the socket or forward the raw API to people you would not trust with a shell on that machine.

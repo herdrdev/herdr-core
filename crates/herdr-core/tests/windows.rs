@@ -549,17 +549,15 @@ fn an_ssh_client_uses_an_existing_core_instead_of_starting_another() {
 }
 
 #[test]
-fn implicit_ssh_start_reports_desktop_conflict_or_starts_headless() {
+fn an_ssh_start_runs_the_core_and_its_terminals_unelevated() {
+    // Run elevated (CI's runners are), this is the real check: an elevated
+    // SSH login starts a Medium core the desktop can reach.
     let s = Session::new();
     let out = cmd(&s.name, &s.root).env("SSH_CLIENT", "10.0.0.1 50000 22").args(["ls"]).output().unwrap();
-    if out.status.success() {
-        assert!(s.json(&["server", "status"])["pid"].is_number());
-    } else {
-        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
-        assert!(error["error"]["message"].as_str().unwrap().contains("desktop session"), "{error}");
-        assert!(error["error"]["hint"].as_str().unwrap().contains("open Herdr on that Windows machine"), "{error}");
-        assert_ne!(s.out(&["server", "status"]).0, 0, "refused startup left a core");
-    }
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (code, groups) = s.out(&["exec", "whoami /groups"]);
+    assert_eq!(code, 0, "{groups}");
+    assert!(groups.contains("S-1-16-8192") && !groups.contains("S-1-16-12288"), "not Medium: {groups}");
 }
 
 #[test]

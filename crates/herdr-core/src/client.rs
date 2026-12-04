@@ -94,7 +94,6 @@ fn connect_starting(paths: &Paths, explicit: bool) -> Result<Stream, RpcError> {
     if let Some(err) = listening_elsewhere(paths) {
         return Err(err);
     }
-    platform::may_autostart(explicit)?;
     spawn_core(paths, explicit)
 }
 

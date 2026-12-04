@@ -288,10 +288,6 @@ pub struct Listener {
     next: std::sync::Mutex<Option<Pipe>>,
 }
 
-pub fn may_autostart(explicit: bool) -> Result<(), crate::rpc::RpcError> {
-    if explicit { Ok(()) } else { super::windows_session::check_autostart() }
-}
-
 pub fn status_may_start_core() -> bool {
     false
 }
@@ -711,7 +707,9 @@ pub fn file_identity(m: &std::fs::Metadata) -> String {
 /// stdin/stdout to NUL and stderr to `log`. It inherits only those two
 /// handles: std's spawn hands down every inheritable one, and a pipe of an
 /// ssh session living on in the daemon keeps that session from ending.
+/// From an elevated SSH login it starts unelevated (`windows_session`).
 pub fn spawn_detached(cmd: Command, log: File, clean: bool) -> io::Result<()> {
+    let token = super::windows_session::ssh_start_token()?;
     let mut env: BTreeMap<String, String> = if clean { BTreeMap::new() } else { std::env::vars().collect() };
     for (k, v) in cmd.get_envs() {
         let k = k.to_string_lossy().into_owned();
@@ -753,19 +751,36 @@ pub fn spawn_detached(cmd: Command, log: File, clean: bool) -> io::Result<()> {
         si.StartupInfo.hStdError = handles[1];
         let mut pi: PROCESS_INFORMATION = zeroed();
         let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS;
-        let mut start = |flags| {
-            CreateProcessW(
-                null(),
-                line.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                flags,
-                block.as_mut_ptr().cast(),
-                null(),
-                &si.StartupInfo,
-                &mut pi,
-            ) != 0
+        let mut start = |flags| match &token {
+            Some(token) => {
+                CreateProcessAsUserW(
+                    token.as_raw_handle() as HANDLE,
+                    null(),
+                    line.as_mut_ptr(),
+                    null(),
+                    null(),
+                    1,
+                    flags,
+                    block.as_mut_ptr().cast(),
+                    null(),
+                    &si.StartupInfo,
+                    &mut pi,
+                ) != 0
+            }
+            None => {
+                CreateProcessW(
+                    null(),
+                    line.as_mut_ptr(),
+                    null(),
+                    null(),
+                    1,
+                    flags,
+                    block.as_mut_ptr().cast(),
+                    null(),
+                    &si.StartupInfo,
+                    &mut pi,
+                ) != 0
+            }
         };
         let mut started = set != 0 && start(flags | CREATE_BREAKAWAY_FROM_JOB);
         // A job that won't let us leave. Under ssh, one that kills on close
