@@ -256,11 +256,10 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
             break;
         }
     }
-    let conn = Arc::new(Conn::default());
-    let mut writer = tokio::spawn(write_frames(core.clone(), conn.clone(), write));
     // Another core dialing in says who it is in its hello.
     let hello: Value = serde_json::from_str(&line).unwrap_or_default();
-    crate::remote::peer_joined(&core, &conn, &hello["params"]);
+    let conn = crate::remote::peer_joined(&core, &hello["params"]);
+    let mut writer = tokio::spawn(write_frames(core.clone(), conn.clone(), write));
     // It ends when it closes, can't be written to, or stopped reading so long
     // that its replies passed `MAX_CONTROL`.
     let result = tokio::select! {
@@ -393,7 +392,7 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
                 // A peer's reply to a call of ours, not a call.
                 if let Ok(reply) = serde_json::from_slice::<Value>(&payload)
                     && reply.get("method").is_none()
-                    && crate::remote::reply_in(core, conn, reply)
+                    && crate::remote::reply_in(conn, reply)
                 {
                     continue;
                 }

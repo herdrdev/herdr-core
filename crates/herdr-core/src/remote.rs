@@ -685,15 +685,19 @@ fn save_peers(core: &Core, st: &State) {
     }
 }
 
-/// A core dialed in on `conn`: calls to it go out on the same connection,
-/// and whatever waited in its outbox goes now.
-pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) {
-    let (Some(id), Some(name)) = (hello["core"]["id"].as_str(), hello["core"]["name"].as_str()) else { return };
+/// Make a framed connection from its hello. If a core dialed in, calls to it
+/// go out on the same connection, and whatever waited in its outbox goes now.
+pub fn peer_joined(core: &Core, hello: &Value) -> Arc<Conn> {
+    let (Some(id), Some(name)) = (hello["core"]["id"].as_str(), hello["core"]["name"].as_str()) else {
+        return Arc::new(Conn::default());
+    };
     let (frames, mut out) = mpsc::unbounded_channel::<Vec<u8>>();
     let line = Line::new(frames, hello);
-    let c = conn.clone();
+    let conn = Arc::new(Conn::for_peer(id.into(), line.clone()));
+    let c = Arc::downgrade(&conn);
     tokio::spawn(async move {
         while let Some(frame) = out.recv().await {
+            let Some(c) = c.upgrade() else { break };
             c.with(|o| o.control(frame));
         }
     });
@@ -709,21 +713,19 @@ pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) {
     for message in std::mem::take(&mut peer.outbox) {
         line.message(&message);
     }
-    if let Some((_, old)) = st.peer_lines.insert(id.into(), (conn_key(conn), line)) {
+    if let Some(old) = st.peer_lines.insert(id.into(), line) {
         old.close();
     }
     save_peers(core, &st);
+    conn
 }
 
 /// A call from a peer: its callers (`<its id>/t3`) as this core calls them.
 pub fn from_peer(core: &Core, conn: Option<&Arc<Conn>>, mut params: Value) -> Value {
-    let Some(conn) = conn else { return params };
-    let st = core.lock();
-    let key = conn_key(conn);
-    let Some((id, (_, line))) = st.peer_lines.iter().find(|(_, (k, _))| *k == key) else { return params };
+    let Some((id, line)) = conn.and_then(|c| c.peer.as_ref()) else { return params };
     negotiate_resize(line, &mut params);
-    if let (Some(rest), Some(peer)) =
-        (params["caller"].as_str().and_then(|c| c.strip_prefix(&format!("{id}/"))), st.peers.get(id))
+    if let Some(rest) = params["caller"].as_str().and_then(|c| c.strip_prefix(&format!("{id}/")))
+        && let Some(peer) = core.lock().peers.get(id)
     {
         params["caller"] = format!("{}/{rest}", peer.name).into();
     }
@@ -731,26 +733,24 @@ pub fn from_peer(core: &Core, conn: Option<&Arc<Conn>>, mut params: Value) -> Va
 }
 
 /// Whether `conn` is a core that dialed in.
-pub fn is_peer(core: &Core, conn: &Arc<Conn>) -> bool {
-    let key = conn_key(conn);
-    core.lock().peer_lines.values().any(|(k, _)| *k == key)
+pub fn is_peer(conn: &Conn) -> bool {
+    conn.peer.is_some()
 }
 
-pub fn peer_left(core: &Core, conn: &Arc<Conn>) {
-    let key = conn_key(conn);
-    core.lock().peer_lines.retain(|_, (k, line)| {
-        if *k == key {
-            line.close();
-        }
-        *k != key
-    });
+pub fn peer_left(core: &Core, conn: &Conn) {
+    let Some((id, line)) = &conn.peer else { return };
+    let mut st = core.lock();
+    if st.peer_lines.get(id).is_some_and(|current| Arc::ptr_eq(current, line)) {
+        st.peer_lines.remove(id);
+        line.close();
+    }
 }
 
 /// A reply from a peer to one of our calls. False: not a peer's connection.
-pub fn reply_in(core: &Core, conn: &Arc<Conn>, reply: Value) -> bool {
-    let key = conn_key(conn);
-    let line = core.lock().peer_lines.values().find(|(k, _)| *k == key).map(|(_, l)| l.clone());
-    line.map(|l| l.take_reply(reply)).is_some()
+pub fn reply_in(conn: &Conn, reply: Value) -> bool {
+    let Some((_, line)) = &conn.peer else { return false };
+    line.take_reply(reply);
+    true
 }
 
 /// Notes for a parent on a peer: over its line now, else kept until it is back.
@@ -761,7 +761,7 @@ pub fn tell_peer(core: &Core, st: &mut State, parent: &str, notes: &[String]) {
     };
     let message = json!({"jsonrpc": "2.0", "method": "notes", "params": {"parent": local, "text": notes.join("\n")}});
     match st.peer_lines.get(&id) {
-        Some((_, line)) => line.message(&message),
+        Some(line) => line.message(&message),
         None => {
             st.peers.get_mut(&id).expect("found").outbox.push(message);
             save_peers(core, st);
@@ -785,7 +785,7 @@ pub fn orphaned_afar(core: &Core, st: &mut State, parent: u32) {
 /// From a peer: its terminal `parent` finished. Children here that asked to
 /// die with it end.
 pub async fn orphaned(core: &Arc<Core>, conn: Option<&Arc<Conn>>, params: &Value) -> Result<Value, RpcError> {
-    let from_peer = conn.is_some_and(|c| core.lock().peer_lines.values().any(|(k, _)| *k == conn_key(c)));
+    let from_peer = conn.is_some_and(|c| is_peer(c));
     let Some(address) = params["parent"].as_str().filter(|_| from_peer).and_then(|p| peer_address(core, p)) else {
         return Err(RpcError::new("denied", "only a core that dialed in says its terminals finished", ""));
     };
@@ -1060,7 +1060,7 @@ pub async fn forward_to(core: &Core, to: &To, method: &str, params: Value) -> Re
     match to {
         To::Machine(m) => forward(core, m, method, params).await,
         To::Peer { id, name } => {
-            let found = core.lock().peer_lines.get(id).map(|(_, l)| l.clone());
+            let found = core.lock().peer_lines.get(id).cloned();
             let line = found
                 .ok_or_else(|| RpcError::new("unavailable", format!("{name} is not connected"), "try again later"))?;
             let calls_me = core.lock().peers.get(id).map(|p| p.calls_me.clone()).unwrap_or_default();
