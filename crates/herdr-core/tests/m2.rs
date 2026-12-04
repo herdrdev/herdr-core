@@ -499,6 +499,27 @@ fn a_late_reply_from_the_viewers_terminal_never_reaches_the_program() {
 }
 
 #[test]
+fn a_reply_split_after_the_first_probe_never_reaches_the_program() {
+    let s = Session::new();
+    let got = s.root.join("split-reply");
+    let inner = run(&s, &["sh", "-c", &format!("stty raw -echo; echo inner-ready; cat > {}", got.display())]);
+    let bin = s.bin.display().to_string();
+    let outer = run(&s, &[&bin, "attach", &inner]);
+    let mut v = Viewer::attach(&s, &outer, 90, 25, json!({}));
+    v.shows("inner-ready");
+    // The first probe lasts 500 ms. Its reply, split after ESC, must still
+    // be held while the rest is on its way.
+    std::thread::sleep(Duration::from_millis(700));
+    v.typed(b"\x1b");
+    std::thread::sleep(Duration::from_millis(150));
+    v.typed(b"]11;rgb:1111/1111/1111\x1b\\x");
+    wait_until("typed", || std::fs::read(&got).is_ok_and(|g| !g.is_empty()));
+    v.typed(b"\x1c");
+    v.until("client exit", |v| v.closed.is_some());
+    assert_eq!(std::fs::read(&got).unwrap(), b"x");
+}
+
+#[test]
 fn a_terminated_attach_gives_the_terminal_back() {
     let s = Session::new();
     let inner = run(&s, &["sleep", "100"]);
