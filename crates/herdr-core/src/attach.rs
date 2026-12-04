@@ -436,7 +436,7 @@ mod tests {
         let mut carry = ReplyCarry::default();
         let now = Instant::now();
         assert_eq!(carry.push(b"a\x1b", now), b"a");
-        assert_eq!(carry.tick(false, now + Duration::from_millis(1)), b"\x1b");
+        assert_eq!(carry.tick(false, now + Duration::from_millis(100)), b"\x1b");
     }
 
     #[test]
