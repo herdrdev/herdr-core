@@ -179,8 +179,8 @@ impl Shared {
             if !is_core || !snap.book.members.contains_key(&id) {
                 continue;
             }
-            let require_observed = !snap.addr.loopback();
-            let observed = if require_observed {
+            let loopback = snap.addr.loopback();
+            let observed = if !loopback {
                 let mut direct = Vec::new();
                 if let Some(conn) = conn {
                     for path in conn.paths().iter() {
@@ -196,11 +196,14 @@ impl Shared {
             addresses = addresses
                 .into_iter()
                 .map(|addr| SocketAddr::new(addr.ip().to_canonical(), addr.port()))
-                .filter(|addr| snap.addr.valid_hint(*addr) && (!require_observed || observed.contains(&addr.ip())))
-                .take(32)
+                .filter(|addr| {
+                    snap.addr.valid_hint(*addr)
+                        && (loopback || net::is_private_ip(addr.ip()) || observed.contains(&addr.ip()))
+                })
                 .collect();
-            addresses.sort_unstable();
+            addresses.sort_unstable_by_key(|addr| (!observed.contains(&addr.ip()), !net::tailnet(addr.ip()), *addr));
             addresses.dedup();
+            addresses.truncate(16);
             self.pending_hints.lock().unwrap_or_else(|p| p.into_inner()).insert(id, addresses);
         }
     }

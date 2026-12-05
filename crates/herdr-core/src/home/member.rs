@@ -333,7 +333,9 @@ impl Home {
                 } else {
                     addresses.updated().await.map_err(error)?
                 };
-                let mut hints: Vec<SocketAddr> = address.ip_addrs().copied().take(32).collect();
+                let mut hints: Vec<SocketAddr> = address.ip_addrs().copied().collect();
+                hints.sort_unstable_by_key(|addr| (!net::tailnet(addr.ip()), *addr));
+                hints.truncate(32);
                 for address in self.endpoint.bound_sockets() {
                     if address.ip().is_loopback() && !hints.contains(&address) {
                         hints.push(address);
