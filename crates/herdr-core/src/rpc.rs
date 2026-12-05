@@ -82,6 +82,29 @@ pub fn response(id: Value, result: Result<Value, RpcError>) -> Value {
     }
 }
 
+/// Text in a reply past which writing it out moves to a blocking thread.
+const BULKY: usize = 64 << 10;
+
+/// `write(reply)`: the bytes that go on the wire. The core serves every
+/// connection on one thread, and writing out an exec's 8 MB of output takes
+/// tens of milliseconds, so a reply that large is written (and dropped) on a
+/// blocking thread; a small one at once.
+pub async fn bytes_of(reply: Value, write: impl FnOnce(&Value) -> Vec<u8> + Send + 'static) -> Vec<u8> {
+    if text_bytes(&reply) < BULKY {
+        return write(&reply);
+    }
+    tokio::task::spawn_blocking(move || write(&reply)).await.expect("writing a reply never panics")
+}
+
+fn text_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        Value::Array(items) => items.iter().map(text_bytes).sum(),
+        Value::Object(fields) => fields.iter().map(|(k, v)| k.len() + text_bytes(v)).sum(),
+        _ => 0,
+    }
+}
+
 fn ref_name(schema: &Value) -> Option<&str> {
     schema.get("$ref")?.as_str()?.strip_prefix("#/$defs/")
 }
@@ -201,3 +224,20 @@ macro_rules! methods {
     };
 }
 pub(crate) use methods;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The core serves every connection on one thread: an exec's 8 MB of
+    /// output must not hold it while it is written out (other calls wait).
+    #[tokio::test]
+    async fn a_bulky_reply_is_written_off_the_thread_that_serves_connections() {
+        let thread = || format!("{:?}", std::thread::current().id()).into_bytes();
+        let here = thread();
+        let small = bytes_of(json!({"result": {"code": 0}}), move |_| thread()).await;
+        assert_eq!(small, here, "a small reply is written at once");
+        let bulky = bytes_of(json!({"result": {"stdout": "a".repeat(8 << 20)}}), move |_| thread()).await;
+        assert_ne!(bulky, here, "an 8 MB one on another thread");
+    }
+}

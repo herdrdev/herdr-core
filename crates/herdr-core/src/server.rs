@@ -216,7 +216,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         let handling = handle(&core, None, Some(&plain), line.as_bytes());
         // An exec ends when its caller goes away.
         let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
-        let handled = match request["method"].as_str() {
+        let mut handled = match request["method"].as_str() {
             Some("machine.exec") => tokio::select! {
                 handled = handling => handled,
                 () = closed(&mut read, &mut ahead) => return Ok(()),
@@ -243,8 +243,8 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
                 None => handling.await,
             },
         };
-        let wrote = match &handled.reply {
-            Some(reply) => write.write_all(format!("{reply}\n").as_bytes()).await,
+        let wrote = match handled.reply.take() {
+            Some(reply) => write.write_all(&rpc::bytes_of(reply, |r| format!("{r}\n").into_bytes()).await).await,
             None => Ok(()),
         };
         // Even if the caller is gone: `hc server stop` typed in one of our
@@ -614,11 +614,13 @@ impl Handled {
     }
 }
 
-async fn finish_handled(core: &Core, conn: &Conn, handled: Handled, peer_ended: bool) {
-    if !peer_ended && let Some(reply) = &handled.reply {
+async fn finish_handled(core: &Core, conn: &Conn, mut handled: Handled, peer_ended: bool) {
+    if !peer_ended && let Some(reply) = handled.reply.take() {
+        let channel = reply["result"]["channel"].as_u64();
+        let frame = rpc::bytes_of(reply, |r| wire::encode(0, wire::DATA, r.to_string().as_bytes())).await;
         conn.with(|out| {
-            out.control(wire::encode(0, wire::DATA, reply.to_string().as_bytes()));
-            if let Some(channel) = reply["result"]["channel"].as_u64() {
+            out.control(frame);
+            if let Some(channel) = channel {
                 out.resume(channel as u32);
             }
         });
