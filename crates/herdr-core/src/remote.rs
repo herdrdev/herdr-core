@@ -69,6 +69,8 @@ pub struct Line {
     mirror: Mutex<(u64, Option<u32>, Vec<u8>)>,
     /// What the core there said it can do (its `hello`).
     features: Vec<String>,
+    instance: Option<String>,
+    calls_me: Option<String>,
     closed: AtomicBool,
     /// Puts in pieces take turns on it.
     bulk: put::Lane,
@@ -81,6 +83,8 @@ impl Line {
         let features = hello["features"].as_array().into_iter().flatten();
         Arc::new(Line {
             features: features.filter_map(|f| f.as_str().map(String::from)).collect(),
+            instance: hello["instance"].as_str().filter(|s| !s.is_empty()).map(String::from),
+            calls_me: hello["calls_you"].as_str().map(String::from),
             frames,
             closed: AtomicBool::new(false),
             pending: Mutex::default(),
@@ -246,7 +250,7 @@ pub struct MachineView {
 }
 
 pub fn view(st: &State, m: &Machine) -> MachineView {
-    let (state, since_ms, why) = match st.lines.get(&m.id) {
+    let (state, since_ms, why) = match st.lines.get(&m.route_key()) {
         None | Some(LineState::Connecting) => ("connecting", None, None),
         Some(LineState::Connected(_)) => ("connected", None, None),
         Some(LineState::NeedsLogin { since_ms }) => ("needs_login", Some(*since_ms), None),
@@ -262,7 +266,7 @@ fn reconnect_max() -> Duration {
 
 /// Keeps the line to every added machine up.
 pub fn start_all(core: &Arc<Core>) {
-    let ids: Vec<String> = core.lock().machines.iter().map(|m| m.id.clone()).collect();
+    let ids: Vec<String> = core.lock().machines.iter().map(Machine::route_key).collect();
     for id in ids {
         keep_up(core, id);
     }
@@ -280,6 +284,7 @@ pub fn keep_up(core: &Arc<Core>, id: String) {
 }
 
 pub fn forget(core: &Core, st: &mut State, id: &str) {
+    st.machine_outbox.remove(id);
     st.mirror_bytes.remove(id);
     for (address, record) in st.mirrors.remove(id).unwrap_or_default() {
         core.deliver(st, "removed", &address, json!({}), &record, Some(&record));
@@ -303,7 +308,7 @@ async fn supervise(core: Arc<Core>, id: String) {
     let mut backoff = Duration::from_millis(250);
     let mut login_backoff = Duration::ZERO;
     loop {
-        let Some(m) = core.lock().machines.iter().find(|m| m.id == id).cloned() else { return };
+        let Some(m) = core.lock().machines.iter().find(|m| m.route_key() == id).cloned() else { return };
         let down = |st: &mut State, why: String| {
             let since_ms = match st.lines.get(&id) {
                 Some(
@@ -321,7 +326,7 @@ async fn supervise(core: Arc<Core>, id: String) {
             st.lines.insert(id.clone(), state);
             core.changed.notify_waiters();
         };
-        let hello = json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::FEATURES});
+        let hello = json!({"framed": true, "core": core.info, "calls_you": m.name, "instance":core.instance, "features": crate::api::FEATURES});
         let dialed = if m.is_home() {
             match core.home() {
                 Some(home) => home.dial(&core, &m, hello).await,
@@ -338,10 +343,14 @@ async fn supervise(core: Arc<Core>, id: String) {
                 backoff = Duration::from_millis(250);
                 login_backoff = Duration::ZERO;
                 // It may have been updated since it was added.
-                if let Some(v) = d.hello["version"].as_str().filter(|v| *v != m.version) {
+                if let Some(v) = d.hello["version"]
+                    .as_str()
+                    .filter(|v| *v != m.version || d.hello["instance"].as_str() != m.instance.as_deref())
+                {
                     let mut st = core.lock();
-                    if let Some(saved) = st.machines.iter_mut().find(|x| x.id == id) {
+                    if let Some(saved) = st.machines.iter_mut().find(|x| x.route_key() == id) {
                         saved.version = v.into();
+                        saved.instance = d.hello["instance"].as_str().map(String::from);
                     }
                     if d.home.is_none() {
                         crate::machines::save(&core.paths.state, &st.machines);
@@ -390,7 +399,7 @@ async fn refresh_status(core: &Arc<Core>, m: &Machine, line: &Arc<Line>, interva
     loop {
         if let Ok(status) = line.call(&m.name, "server.status", json!({}), Duration::from_secs(2)).await {
             let mut st = core.lock();
-            let Some(saved) = st.machines.iter_mut().find(|saved| saved.id == m.id) else { return };
+            let Some(saved) = st.machines.iter_mut().find(|saved| saved.route_key() == m.route_key()) else { return };
             saved.keeps_running_after_logout = status["keeps_running_after_logout"].as_bool();
             saved.logout_linger_user = status["logout_linger_user"].as_str().map(String::from);
         }
@@ -404,8 +413,8 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     let line = Line::new(frames, &d.hello);
     {
         let mut st = core.lock();
-        st.lines.insert(m.id.clone(), LineState::Connected(line.clone()));
-        for message in st.machine_outbox.remove(&m.id).unwrap_or_default() {
+        st.lines.insert(m.route_key(), LineState::Connected(line.clone()));
+        for message in st.machine_outbox.remove(&m.route_key()).unwrap_or_default() {
             line.message(&message);
         }
     }
@@ -555,8 +564,8 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     // retry must not pick this dead line up again).
     {
         let mut st = core.lock();
-        if matches!(st.lines.get(&m.id), Some(LineState::Connected(l)) if Arc::ptr_eq(l, &line)) {
-            st.lines.insert(m.id.clone(), LineState::Connecting);
+        if matches!(st.lines.get(&m.route_key()), Some(LineState::Connected(l)) if Arc::ptr_eq(l, &line)) {
+            st.lines.insert(m.route_key(), LineState::Connecting);
         }
     }
     // Calls still waiting on it fail now ("lost the line"), not at their deadline.
@@ -639,7 +648,10 @@ fn json_bytes(v: &Value) -> usize {
 /// some): subscribers here hear what appeared, changed or went.
 fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
     let mut st = core.lock();
-    let Some(name) = st.machines.iter().find(|current| current.id == m.id).map(|m| m.name.clone()) else { return };
+    let Some(name) = st.machines.iter().find(|current| current.route_key() == m.route_key()).map(|m| m.name.clone())
+    else {
+        return;
+    };
     let mut fresh = std::collections::BTreeMap::new();
     let mut total_bytes = 0usize;
     for t in terminals {
@@ -664,15 +676,15 @@ fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
         total_bytes += entry_bytes;
         fresh.insert(address, t);
     }
-    let old = st.mirrors.remove(&m.id).unwrap_or_default();
+    let old = st.mirrors.remove(&m.route_key()).unwrap_or_default();
     for (address, record) in old.iter().filter(|(a, _)| !fresh.contains_key(*a)) {
         core.deliver(&mut st, "removed", address, json!({}), record, Some(record));
     }
     for (address, record) in fresh.iter().filter(|(a, r)| old.get(*a) != Some(*r)) {
         core.deliver(&mut st, "created", address, record.clone(), record, None);
     }
-    st.mirror_bytes.insert(m.id.clone(), total_bytes);
-    st.mirrors.insert(m.id.clone(), fresh);
+    st.mirror_bytes.insert(m.route_key(), total_bytes);
+    st.mirrors.insert(m.route_key(), fresh);
 }
 
 pub fn rename_mirror(core: &Core, st: &mut State, id: &str, old: &str, new: &str) {
@@ -729,7 +741,10 @@ fn mirror_events(core: &Core, m: &Machine, line: &Line, payload: &[u8]) -> bool 
 
 fn mirror_event(core: &Core, m: &Machine, p: Value) {
     let mut st = core.lock();
-    let Some(name) = st.machines.iter().find(|current| current.id == m.id).map(|m| m.name.clone()) else { return };
+    let Some(name) = st.machines.iter().find(|current| current.route_key() == m.route_key()).map(|m| m.name.clone())
+    else {
+        return;
+    };
     let kind = p["type"].as_str().unwrap_or_default().to_owned();
     if kind == "doc" {
         // Only this machine, not docs it in turn watches on a third core.
@@ -748,9 +763,9 @@ fn mirror_event(core: &Core, m: &Machine, p: Value) {
     let address = format!("{name}/{raw}");
     let p = localize_in(core, &st, &name, &[], p);
     let mut data = p["data"].clone();
-    let used_bytes = st.mirror_bytes.get(&m.id).copied().unwrap_or(0);
+    let used_bytes = st.mirror_bytes.get(&m.route_key()).copied().unwrap_or(0);
     let (record, was, next_bytes) = {
-        let mirror = st.mirrors.entry(m.id.clone()).or_default();
+        let mirror = st.mirrors.entry(m.route_key()).or_default();
         match kind.as_str() {
             "created" | "restarted" => {
                 if !data.is_object() {
@@ -794,7 +809,7 @@ fn mirror_event(core: &Core, m: &Machine, p: Value) {
             }
         }
     };
-    st.mirror_bytes.insert(m.id.clone(), next_bytes);
+    st.mirror_bytes.insert(m.route_key(), next_bytes);
     core.deliver(&mut st, &kind, &address, data, &record, was.as_ref());
 }
 

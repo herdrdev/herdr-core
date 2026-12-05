@@ -330,6 +330,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "instance": {
+            "description": "Random for each running core process.",
+            "type": "string"
+          },
           "keeps_running_after_logout": {
             "description": "True: systemd lingering is enabled; false: programs stop at last logout.\nNull: unsupported, not applicable or unknown.",
             "type": [
@@ -366,6 +370,7 @@
           }
         },
         "required": [
+          "instance",
           "generation",
           "version",
           "core",
@@ -681,6 +686,13 @@
             "description": "The other core's permanent id.",
             "type": "string"
           },
+          "instance": {
+            "description": "Most recently observed process nonce, used to distinguish another SSH route from a copied disk.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "keeps_running_after_logout": {
             "default": null,
             "description": "Last observed systemd logout protection; null for old or unsupported cores.",
@@ -764,6 +776,13 @@
           "id": {
             "description": "The other core's permanent id.",
             "type": "string"
+          },
+          "instance": {
+            "description": "Most recently observed process nonce, used to distinguish another SSH route from a copied disk.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "keeps_running_after_logout": {
             "default": null,
@@ -1805,6 +1824,18 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Instance of the dialing core, shared by its simultaneous SSH routes.",
+          "name": "instance",
+          "required": false,
+          "schema": {
+            "description": "Instance of the dialing core, shared by its simultaneous SSH routes.",
+            "type": [
+              "string",
               "null"
             ]
           }

@@ -169,6 +169,8 @@ pub(super) fn seconds(s: Option<f64>) -> Result<Option<Duration>, RpcError> {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct HelloParams {
+    /// Instance of the dialing core, shared by its simultaneous SSH routes.
+    pub instance: Option<String>,
     /// Protocol generation the caller speaks.
     pub generation: Option<u32>,
     /// Switch this connection to framed mode after the reply.
@@ -186,6 +188,8 @@ pub struct HelloParams {
 
 #[derive(Serialize, JsonSchema)]
 pub struct HelloResult {
+    /// Random for each running core process.
+    pub instance: String,
     pub generation: u32,
     pub version: String,
     pub core: CoreInfo,

@@ -66,6 +66,20 @@ hc machine add user@host --name sandbox --session scratch
 
 Sessions separate terminals and state, not permissions. See [security](security.md).
 
+## Reach the same core from two networks
+
+Give each SSH address its own name. Both entries reach the same terminals.
+
+```sh
+hc machine add me@192.0.2.20 --name laptop-lan
+hc machine add me@198.51.100.20 --name laptop-vpn
+hc run --on laptop-vpn --bg 'sleep 60'
+```
+
+Choose the route by name. Each entry has its own connection status and can be
+removed separately. Adding the second address requires both cores to support
+this feature and the first entry to have seen the current remote core process.
+
 ## Use another way in
 
 A custom connection command receives a shell line as its last argument.

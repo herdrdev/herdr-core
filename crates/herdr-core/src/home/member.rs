@@ -236,6 +236,7 @@ impl Home {
                     temporary: member.policy.expires_at.is_some(),
                     session: None,
                     id: info.id.clone(),
+                    instance: None,
                     host: info.name.clone(),
                     version: String::new(),
                     keeps_running_after_logout: None,

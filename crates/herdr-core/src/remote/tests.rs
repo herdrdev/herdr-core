@@ -66,12 +66,13 @@ async fn removing_or_replacing_a_machine_drops_its_status_poll() {
             home: None,
             hello: json!({}),
         };
+        let route = machine.route_key();
         let owner = core.clone();
         let task = tokio::spawn(async move { hold(&owner, &machine, dialed).await });
-        core.lock().line_tasks.insert("away".into(), task.abort_handle());
+        core.lock().line_tasks.insert(route.clone(), task.abort_handle());
         let line = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if let Some(LineState::Connected(line)) = core.lock().lines.get("away")
+                if let Some(LineState::Connected(line)) = core.lock().lines.get(&route)
                     && !lock(&line.pending).is_empty()
                 {
                     break line.clone();
@@ -85,9 +86,9 @@ async fn removing_or_replacing_a_machine_drops_its_status_poll() {
         drop(line);
         {
             let mut st = core.lock();
-            forget(&core, &mut st, "away");
+            forget(&core, &mut st, &route);
             if replacement {
-                st.lines.insert("away".into(), LineState::Connecting);
+                st.lines.insert(route.clone(), LineState::Connecting);
             } else {
                 st.machines.clear();
             }
@@ -163,6 +164,7 @@ async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
             temporary: false,
             session: None,
             id: "remote".into(),
+            instance: None,
             host: "away".into(),
             version: "test".into(),
             keeps_running_after_logout: None,
@@ -180,7 +182,7 @@ async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
                 line: Line::new(old_frames, &json!({"features": ["automatic_input"]})),
                 there: 9,
                 conn: conn.clone(),
-                machine: machine.id.clone(),
+                machine: machine.route_key(),
                 terminal: "t1".into(),
                 params: json!({"terminal": "t1"}),
                 size_pending: false,
@@ -295,7 +297,7 @@ async fn reattach_applies_missed_sizes_without_replaying_delivered_activity() {
                 line: via.clone(),
                 there: ch,
                 conn: conn.clone(),
-                machine: machine.id.clone(),
+                machine: machine.route_key(),
                 terminal: target.into(),
                 params: json!({"terminal": target, "cols": 80, "rows": 24}),
                 size_pending: false,
@@ -400,6 +402,7 @@ async fn failed_reattach_drains_pending_data_before_close() {
         temporary: false,
         session: None,
         id: "remote".into(),
+        instance: None,
         host: "away".into(),
         version: "test".into(),
         keeps_running_after_logout: None,
@@ -423,7 +426,7 @@ async fn failed_reattach_drains_pending_data_before_close() {
             line: old_line,
             there: 9,
             conn: conn.clone(),
-            machine: machine.id.clone(),
+            machine: machine.route_key(),
             terminal: "t1".into(),
             params: json!({"terminal": "t1"}),
             size_pending: false,
@@ -474,6 +477,7 @@ fn remote_misses_and_renames_keep_subscribers_on_the_current_machine() {
         temporary: false,
         session: None,
         id: "remote".into(),
+        instance: None,
         host: "rohan".into(),
         version: "test".into(),
         keeps_running_after_logout: None,
@@ -514,7 +518,7 @@ fn remote_misses_and_renames_keep_subscribers_on_the_current_machine() {
             Sink::Framed { conn: conn.clone(), channel: 1 },
         );
         st.machines[0].name = "renamed".into();
-        rename_mirror(&core, &mut st, &machine.id, "rohan", "renamed");
+        rename_mirror(&core, &mut st, &machine.route_key(), "rohan", "renamed");
     }
     let mut bytes = Vec::new();
     conn.with(|out| {
@@ -537,7 +541,7 @@ fn remote_misses_and_renames_keep_subscribers_on_the_current_machine() {
     mirror_events(&core, &machine, &line, b"{\"method\":\"event\",\"params\":{\"type\":\"status\",\"terminal\":\"t1\",\"data\":{\"status\":{\"state\":\"blocked\"}}}}\n");
     let status: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
     assert_eq!(status["params"]["terminal"], "renamed/t1");
-    assert_eq!(core.lock().mirrors[&machine.id]["renamed/t1"]["status"]["state"], "blocked");
+    assert_eq!(core.lock().mirrors[&machine.route_key()]["renamed/t1"]["status"]["state"], "blocked");
     core.lock().machines.clear();
     mirror_event(&core, &machine, json!({"type": "doc", "data": {"name": "app", "version": 1}}));
     assert!(rx.try_recv().is_err(), "removed machines must not emit doc events");
@@ -861,7 +865,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
     );
     {
         let st = core.lock();
-        let m = &st.mirrors[&sandbox.id];
+        let m = &st.mirrors[&sandbox.route_key()];
         assert_eq!(m.len(), 1);
         assert!(m.contains_key("sandbox/t3"));
     }
@@ -873,9 +877,9 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
     // Non-object created/restarted data must be ignored rather than panicking.
     mirror_event(&core, &sandbox, json!({"type": "created", "terminal": "t9", "data": [1, 2, 3]}));
     mirror_event(&core, &sandbox, json!({"type": "restarted", "terminal": "t9", "data": "bad"}));
-    assert!(!core.lock().mirrors[&sandbox.id].contains_key("t1"));
-    assert!(!core.lock().mirrors[&sandbox.id].contains_key("here/t1"));
-    assert!(!core.lock().mirrors[&sandbox.id].contains_key("sandbox/t9"));
+    assert!(!core.lock().mirrors[&sandbox.route_key()].contains_key("t1"));
+    assert!(!core.lock().mirrors[&sandbox.route_key()].contains_key("here/t1"));
+    assert!(!core.lock().mirrors[&sandbox.route_key()].contains_key("sandbox/t9"));
     // Retained-byte budget caps total mirrored data per machine.
     let big_title = "x".repeat(600_000);
     for i in 10..20 {
@@ -885,8 +889,11 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
             json!({"type": "created", "terminal": format!("t{i}"), "data": {"address": format!("t{i}"), "title": big_title}}),
         );
     }
-    assert!(core.lock().mirror_bytes[&sandbox.id] <= MAX_MIRROR_TOTAL_BYTES);
-    assert!(core.lock().mirrors[&sandbox.id].len() < 10, "retained mirror byte budget must reject excess records");
+    assert!(core.lock().mirror_bytes[&sandbox.route_key()] <= MAX_MIRROR_TOTAL_BYTES);
+    assert!(
+        core.lock().mirrors[&sandbox.route_key()].len() < 10,
+        "retained mirror byte budget must reject excess records"
+    );
     let huge = vec![b'x'; MAX_MIRROR_LINE_BYTES + 1];
     assert!(!mirror_events(&core, &sandbox, &line, &huge), "oversized newline-free mirror buffer must close line");
 
@@ -944,7 +951,7 @@ async fn tell_peer_frames_each_child_note_separately() {
             "peer-1".into(),
             Peer { name: "desk".into(), calls_me: "box".into(), outbox: Vec::new(), home: true },
         );
-        st.peer_lines.insert("peer-1".into(), (1, pline));
+        st.peer_lines.insert("peer-1".into(), vec![(1, pline)]);
         route::tell_peer(&core, &mut st, "desk/t1", &["<hc>note-1</hc>".into(), "<hc>note-2</hc>".into()]);
     }
     let f1 = prx.try_recv().expect("first child note frame");

@@ -495,7 +495,12 @@ fn a_login_banner_does_not_get_in_the_way() {
 fn adding_says_what_went_wrong_and_saves_nothing() {
     let rohan = Session::new();
     let mut s = Session::new();
-    s.env.push(fake_ssh(&s, &[("rohan", &rohan), ("self", &s)]));
+    let copy = Session::new();
+    rohan.json(&["server", "status"]);
+    let state = "state/herdr-core/test";
+    std::fs::create_dir_all(copy.root.join(state)).unwrap();
+    std::fs::copy(rohan.root.join(state).join("core.json"), copy.root.join(state).join("core.json")).unwrap();
+    s.env.push(fake_ssh(&s, &[("rohan-copy", &copy), ("rohan", &rohan), ("self", &s)]));
     s.json(&["machine", "add", "rohan"]);
     let kind = |args: &[&str]| s.err(&[&["--json", "machine"], args].concat()).1["error"]["kind"].clone();
 
@@ -508,11 +513,32 @@ fn adding_says_what_went_wrong_and_saves_nothing() {
     assert_eq!(kind(&["add", "rohan", "--name", "again"]), "already_added");
     // The same core reached at another address: a copy of rohan's disk.
     let (_, copy) = s.err(&["--json", "machine", "add", "can@rohan-copy", "--name", "copy"]);
-    assert!(copy["error"]["message"].as_str().unwrap().contains("looks like a copy of rohan"), "{copy}");
+    assert!(copy["error"]["message"].as_str().unwrap().contains("answers as rohan's core"), "{copy}");
     for bad in ["Rohan", "t7", "a b", "-x", ""] {
         assert_eq!(kind(&["add", "rohan", &format!("--name={bad}")]), "invalid_params", "{bad:?}");
     }
     assert_eq!(kind(&["rename", "nope", "x"]), "machine_unknown");
     assert_eq!(kind(&["rm", "nope"]), "machine_unknown");
     assert_eq!(s.json(&["machine", "ls"])["machines"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn two_named_ssh_routes_reach_the_same_terminals() {
+    let remote = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("lan", &remote), ("vpn", &remote)]));
+    for name in ["lan", "vpn"] {
+        s.json(&["machine", "add", &format!("me@{name}"), "--name", name]);
+    }
+    let address = run(&s, &["--on", "lan", "sleep", "60"]);
+    let local = address.strip_prefix("lan/").unwrap();
+    let vpn = format!("vpn/{local}");
+    assert_eq!(get(&s, &vpn)["address"], vpn);
+    // On the next connection only the VPN address still resolves.
+    fake_ssh(&s, &[("vpn", &remote)]);
+    s.hc(&["server", "restart"]);
+    assert_eq!(s.err(&["--json", "get", &address]).1["error"]["kind"], "unavailable");
+    assert_eq!(get(&s, &vpn)["address"], vpn);
+    s.json(&["machine", "rm", "lan"]);
+    assert_eq!(get(&s, &vpn)["address"], vpn);
 }

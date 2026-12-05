@@ -24,6 +24,7 @@ use persistence::RegistryWriter;
 
 pub struct Core {
     pub info: CoreInfo,
+    pub instance: String,
     pub(crate) home: Mutex<Option<Arc<crate::home::Home>>>,
     pub(crate) home_enrollment: crate::home::Enrollment,
     pub login_session: Option<platform::LoginSession>,
@@ -95,7 +96,7 @@ pub struct State {
     pub relayed: HashMap<(usize, u32), crate::remote::Relayed>,
     /// Cores that dialed in, by id (kept), and the line to each while connected.
     pub peers: std::collections::BTreeMap<String, crate::remote::Peer>,
-    pub peer_lines: HashMap<String, (usize, Arc<crate::remote::Line>)>,
+    pub peer_lines: HashMap<String, Vec<(usize, Arc<crate::remote::Line>)>>,
     /// Notes from other machines for parents here, until typed.
     pub afar_notes: HashMap<u32, Vec<crate::notes::AfarNote>>,
     /// Monotonic sequence number for queued `afar_notes`.
@@ -241,6 +242,7 @@ impl Core {
             info,
             home: Default::default(),
             home_enrollment: Default::default(),
+            instance: platform::random_hex(),
             login_session: platform::login_session(),
             started: Instant::now(),
             stop: Notify::new(),
