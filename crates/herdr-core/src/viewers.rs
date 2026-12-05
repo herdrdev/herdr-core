@@ -562,13 +562,13 @@ impl Core {
     }
 }
 
-/// DA1 must follow already queued viewer answers, even after their relay wait ended.
+/// DA1 and `0n` must follow already queued viewer answers, even after their relay wait ended.
 /// Prompt queries and other screen replies remain immediate.
 fn ordered_replies(gate: &mut crate::input::Gate, replies: &[u8]) -> Vec<u8> {
     let mut now = Vec::with_capacity(replies.len());
     let mut i = 0;
     while i < replies.len() {
-        if let Some(n) = crate::relay::da1_len(&replies[i..]) {
+        if let Some(n) = crate::relay::end_marker_len(&replies[i..]) {
             now.extend(gate.viewer(&replies[i..i + n], false));
             i += n;
         } else {
