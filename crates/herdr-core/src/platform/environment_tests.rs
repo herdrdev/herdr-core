@@ -92,6 +92,18 @@ fn windows_path_keys_are_matched_without_case() {
     assert_eq!(env.get(std::ffi::OsStr::new("Path")), Some(&std::ffi::OsString::from("saved")));
 }
 
+#[cfg(windows)]
+#[test]
+fn a_restart_does_not_restore_windows_openssh_descriptor_state() {
+    let env = super::restored_environment(
+        [(super::OPENSSH_FD_STATE.into(), "sshd".into()), ("HC_VALUE".into(), "saved".into())],
+        Vec::new(),
+        false,
+    );
+    assert!(!env.keys().any(|key| key.eq_ignore_ascii_case(super::OPENSSH_FD_STATE)), "{env:?}");
+    assert_eq!(env.get(std::ffi::OsStr::new("HC_VALUE")), Some(&std::ffi::OsString::from("saved")));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn a_restart_refreshes_only_a_dead_saved_ssh_agent_socket() {
