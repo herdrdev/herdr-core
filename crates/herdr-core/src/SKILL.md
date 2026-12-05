@@ -22,10 +22,8 @@ of them and take over. Exact flags: `hc <command> --help`.
 - **Waiting.** `hc wait` returns when something happens: a child's news, a
   message to you, a program exiting, or a line you're waiting for. Never use
   sleep or polling loops.
-- **Machines.** Another computer you reach over SSH (`hc machine add`), or a
-  device in your Home. The same commands work there with `--on <machine>`.
-- **Home.** One always-on machine that your devices join once. After that
-  they reach each other directly, in both directions, without SSH.
+- **Machines.** Another computer you reach over SSH (`hc machine add`).
+  The same commands work there with `--on <machine>`.
 
 ## Delegate work and collect it
 
@@ -104,36 +102,6 @@ hc ls --on vps                          # terminal addresses like vps/t7
 hc exec --on vps git status             # short command, exact output
 hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
 ```
-
-## Set up a Home
-
-On the always-on machine, start the Home, then join each device with a
-one-use invite. You can do all of it from your laptop:
-
-```sh
-hc machine add vps                       # once, installs hc there if needed
-hc run --on vps hc home init             # private: LAN/tailnet only. --ip/--host: public
-hc run --on vps hc home invite           # prints a one-use code
-hc join <code>                           # run on each device that should join
-```
-
-Members reach each other directly. An SSH entry for the same machine wins
-over the Home path until you remove it (`hc machine rm vps`).
-
-**Sandbox for an agent.** Add a throwaway machine for a limited time. By
-default it can't open terminals on your other machines; it can only report
-back to the terminal that started work there. This limits hc only, not the
-network: real isolation also needs firewall or tailnet rules.
-
-```sh
-hc home add sandbox-host --temp --ttl 1h   # ssh runs from the machine you type this on
-hc run --bg --on sandbox-host claude "<task>. Report with hc send $HC_TERMINAL_ID."
-hc home rm sandbox-host
-```
-
-By default every device in a Home can run commands on every other one,
-including the Home. Use `--temp` or `hc home access` for anything you don't
-fully trust.
 
 ## Clean up and stay safe
 

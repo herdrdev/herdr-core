@@ -89,12 +89,13 @@ enum Cmd {
         action: MachineCmd,
     },
     /// Run a Home and manage its members.
+    #[command(hide = true)]
     Home {
         #[command(subcommand)]
         action: crate::home::HomeCmd,
     },
     /// Join a Home with an invite code or over SSH.
-    #[command(after_help = "JSON result fields\n  joined (member name), key (member key).")]
+    #[command(hide = true, after_help = "JSON result fields\n  joined (member name), key (member key).")]
     Join(crate::home::Join),
     /// Follow fact changes as they happen (one JSON line each when piped).
     Events(SubscribeParams),
