@@ -101,8 +101,8 @@ methods! { Ctx<'_>;
         "Templates by name and description, so you can pick a role without knowing its command.",
         errors [];
     "terminal.list" => terminal_list, ListParams => ListResult,
-        "Live terminals (all with `all`), optionally filtered by labels.",
-        errors [];
+        "Live terminals (all with `all`), optionally filtered by labels or scoped to one machine.",
+        errors ["invalid_params", "machine_unknown", "unavailable", "needs_update", "denied"];
     "terminal.get" => terminal_get, TerminalParams => Public,
         "One terminal's facts, live or finished.",
         errors ["not_found", "machine_unknown", "denied"];
@@ -304,7 +304,7 @@ async fn terminal_list(core: Ctx<'_>, p: ListParams) -> Result<ListResult, RpcEr
         let hidden = if p.all { 0 } else { matching.iter().filter(|t| !t.is_live()).count() };
         let terminals: Vec<serde_json::Value> =
             matching.into_iter().filter(|t| p.all || t.is_live()).cloned().map(|t| json!(Public(t))).collect();
-        let machines = if afar { Vec::new() } else { st.machines.clone() };
+        let machines = if afar || p.on.is_some() { Vec::new() } else { st.machines.clone() };
         (terminals, hidden, machines)
     };
     // Each machine at once, each given a moment: a slow one never holds up the list.

@@ -568,11 +568,12 @@ List live terminals
 Usage: hc ls [OPTIONS]
 
 Options:
-      --all          Include finished terminals
-      --json         JSON output even in a terminal
-      --label <K=V>  Only terminals carrying all of these labels (repeatable)
-      --table        Print a table even when output is piped
-  -h, --help         Print help
+      --all           Include finished terminals
+      --json          JSON output even in a terminal
+      --on <MACHINE>  List terminals on another machine (see `hc machine ls`)
+      --label <K=V>   Only terminals carrying all of these labels (repeatable)
+      --table         Print a table even when output is piped
+  -h, --help          Print help
 ```
 
 ## hc machine

@@ -394,6 +394,10 @@ pub struct ListParams {
     #[arg(long)]
     #[serde(default)]
     pub all: bool,
+    /// List terminals on another machine (see `hc machine ls`).
+    #[arg(long, value_name = "MACHINE")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
     /// Only terminals carrying all of these labels (repeatable).
     #[arg(long = "label", value_name = "K=V")]
     #[serde(default, with = "label_map")]
@@ -403,7 +407,8 @@ pub struct ListParams {
 
 #[derive(Serialize, JsonSchema)]
 pub struct ListResult {
-    /// This machine's terminals, then each connected machine's (`machine/t7`).
+    /// The requested machine's terminals (`machine/t7`), or this machine's
+    /// terminals followed by each connected machine's.
     #[schemars(with = "Vec<Public>")]
     pub terminals: Vec<serde_json::Value>,
     /// Finished terminals left out (see `all`).

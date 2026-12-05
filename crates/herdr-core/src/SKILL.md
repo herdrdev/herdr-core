@@ -100,6 +100,7 @@ use hc for files there.
 ```sh
 hc machine add vps                       # an ssh host; --via <cmd> for anything else
 hc run --on vps --cwd /srv/app cargo test
+hc ls --on vps                          # terminal addresses like vps/t7
 hc exec --on vps git status             # short command, exact output
 hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
 ```

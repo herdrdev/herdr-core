@@ -267,6 +267,37 @@ fn addresses(list: &Value) -> Vec<String> {
 }
 
 #[test]
+fn lists_only_the_requested_machine() {
+    let (rohan, s) = with_rohan();
+    run(&s, &["--name", "local", "sleep", "100"]);
+    let live = run(&rohan, &["--name", "remote", "sleep", "100"]);
+    let finished = run(&rohan, &["--label", "kind=job", "true"]);
+    rohan.json(&["wait", &finished]);
+    let live = format!("rohan/{live}");
+    let finished = format!("rohan/{finished}");
+
+    let list = s.json(&["ls", "--on", "rohan"]);
+    assert_eq!(addresses(&list), [live.as_str()]);
+    assert_eq!(list["hidden_finished"], 1);
+    assert_eq!(get(&s, &live)["name"], "remote");
+
+    let list = s.json(&["ls", "--on", "rohan", "--all", "--label", "kind=job"]);
+    assert_eq!(addresses(&list), [finished.as_str()]);
+
+    let table = s.hc(&["ls", "--all", "--on", "rohan", "--table"]);
+    assert!(table.status.success(), "{}", String::from_utf8_lossy(&table.stderr));
+    let table = String::from_utf8(table.stdout).unwrap();
+    assert!(table.contains(&live) && table.contains(&finished) && !table.contains("local"), "{table}");
+}
+
+#[test]
+fn listing_an_unknown_machine_reports_the_routing_error() {
+    let s = Session::new();
+    let (_, error) = s.err(&["ls", "--on", "missing"]);
+    assert_eq!(error["error"]["kind"], "machine_unknown");
+}
+
+#[test]
 fn two_machines_that_added_each_other_list_at_once() {
     let (mut rohan, mut s) = (Session::new(), Session::new()); // s stops first: it would dial rohan back up
     s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
