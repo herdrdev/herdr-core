@@ -331,7 +331,9 @@ pub(crate) fn report(st: &mut State, instance: &str, seq: u32, report: PrivacyRe
         } else {
             let mut by_key: BTreeMap<String, PrivacyFolderReport> = prior
                 .as_ref()
-                .map(|(_, _, prior)| prior.folders.iter().map(|folder| (folder.folder.key.clone(), folder.clone())).collect())
+                .map(|(_, _, prior)| {
+                    prior.folders.iter().map(|folder| (folder.folder.key.clone(), folder.clone())).collect()
+                })
                 .unwrap_or_default();
             for folder in &report.folders {
                 by_key.insert(folder.folder.key.clone(), folder.clone());
@@ -679,7 +681,7 @@ mod tests {
     fn stale_reports_never_overwrite_newer_state_but_still_answer() {
         let mut st = State::default();
         report(&mut st, "h1", 5, answer(vec![folder_report("downloads", PrivacyAccess::Accessible)]));
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         st.privacy.waiting.insert(("h1".into(), 3), PendingProbe { answer: tx, full: true });
         report(&mut st, "h1", 3, answer(vec![folder_report("downloads", PrivacyAccess::Poisoned)]));
         assert_eq!(access_of(&st, "downloads"), Some(PrivacyAccess::Accessible));

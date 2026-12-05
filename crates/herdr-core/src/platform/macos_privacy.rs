@@ -2,7 +2,9 @@
 //! reset lives in `privacy.rs`; this file only observes folders, resolves the
 //! responsible executable identity, and invokes `/usr/bin/tccutil` when asked.
 
-use crate::privacy::{PrivacyAccess, PrivacyFolder, PrivacyFolderReport, PrivacyReport, ResponsibleClient, UnlinkedProcess};
+use crate::privacy::{
+    PrivacyAccess, PrivacyFolder, PrivacyFolderReport, PrivacyReport, ResponsibleClient, UnlinkedProcess,
+};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -71,7 +73,7 @@ fn read_folder(path: &Path) -> io::Result<()> {
 /// macOS stamps such a file with a per-file `com.apple.macl` grant, which is
 /// exactly why this succeeds while the poisoned folder verdict denies reads.
 fn write_probe(dir: &Path) -> io::Result<()> {
-    let file = dir.join(format!(".hc-privacy-probe-{}-{}", std::process::id(), super::random_hex()));
+    let file = dir.join(format!(".hc-privacy-probe-{}-{}", std::process::id(), crate::platform::random_hex()));
     let result = (|| {
         {
             let mut created = std::fs::OpenOptions::new().write(true).create_new(true).open(&file)?;
@@ -194,7 +196,13 @@ fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
     let written = unsafe {
-        libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size)
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
     };
     (written >= size).then_some(info)
 }
@@ -359,7 +367,11 @@ mod tests {
 
     #[test]
     fn write_probe_creates_reads_back_and_cleans_up() {
-        let dir = std::env::temp_dir().join(format!("hc-privacy-test-{}-{}", std::process::id(), super::random_hex()));
+        let dir = std::env::temp_dir().join(format!(
+            "hc-privacy-test-{}-{}",
+            std::process::id(),
+            crate::platform::random_hex()
+        ));
         std::fs::create_dir(&dir).unwrap();
         write_probe(&dir).unwrap();
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "the probe file is removed");
@@ -376,7 +388,11 @@ mod tests {
 
     #[test]
     fn unlinked_detects_a_process_whose_binary_was_deleted() {
-        let dir = std::env::temp_dir().join(format!("hc-unlinked-test-{}-{}", std::process::id(), super::random_hex()));
+        let dir = std::env::temp_dir().join(format!(
+            "hc-unlinked-test-{}-{}",
+            std::process::id(),
+            crate::platform::random_hex()
+        ));
         std::fs::create_dir(&dir).unwrap();
         let exe = dir.join("sleeper");
         std::fs::copy("/bin/sleep", &exe).unwrap();
