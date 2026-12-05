@@ -657,9 +657,12 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 .collect();
             unlinked.sort_unstable();
             unlinked.dedup();
-            if !unlinked.is_empty() {
+            // Without a poisoned fingerprint these processes are a
+            // possibility, not an observation — rebuilding under a running
+            // dev server must not nag people who are unaffected.
+            if !unlinked.is_empty() && !poisoned.is_empty() {
                 human.push_str(&format!(
-                    "\nwarning: {} still run a deleted executable; restart their terminals — they re-poison the macOS privacy cache",
+                    "\nwarning: {} still run a deleted executable; restart their terminals — they can re-poison the macOS privacy cache",
                     unlinked.join(", ")
                 ));
             }

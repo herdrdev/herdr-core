@@ -141,11 +141,11 @@ fully trust.
 - Never stop or restart the user's core (`hc server ...`) unless asked; it
   affects every terminal.
 - On macOS, reads in ~/Downloads, ~/Documents or ~/Desktop failing with
-  permission errors while writes still work means a poisoned kernel privacy
-  cache, not a real denial — `hc server status` warns about it. Tell your
+  permission errors while writes still work match the poisoned kernel
+  privacy-cache fingerprint — `hc server status` warns about it. Tell your
   user to run `hc server heal` and answer the macOS prompt. Don't run it
   yourself unless they ask, and never in a loop: a deliberate "Don't Allow"
-  looks identical to the probe, and resetting removes the grant.
+  presents the same fingerprint, and resetting removes the grant.
 - Tests that need their own core use their own `HC_SESSION` and scratch
   XDG folders.
 - Errors come as `{error: {kind, message, hint}}`; the hint says what to do.

@@ -138,7 +138,12 @@ Two limits to know:
   for example — re-poisons the cache when it touches a protected folder,
   because macOS cannot build its attribution chain. Probes report such
   processes in the same status output; restarting their terminals is the fix,
-  not another reset.
+  not another reset. Detection covers unlinked and renamed-away executables;
+  a binary replaced atomically in place keeps its cached path and is missed.
+- Because probes read folders a terminal has only `cd`ed into, the background
+  probe itself can raise the macOS permission prompt on a folder nobody has
+  granted yet — the same prompt the terminal's own first `ls` there would
+  raise. Denying it is harmless: the probe simply reports no access.
 
 Client identification is best-effort from the responsible process's bundle or
 signing identifier. Ad-hoc signed binaries carry no usable identity and are

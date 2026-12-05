@@ -33,11 +33,31 @@ pub(super) fn describe_privacy_heal(result: &Value) -> String {
     };
     let resets: Vec<_> = result["resets"].as_array().into_iter().flatten().map(reset).collect();
     let what = if resets.is_empty() { "the poisoned services".into() } else { resets.join(", ") };
+    let mut unlinked: Vec<String> = result["reports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|holder| holder["unlinked"].as_array().into_iter().flatten())
+        .filter_map(|process| {
+            let pid = process["pid"].as_u64()?;
+            let name = process["name"].as_str().unwrap_or("?");
+            Some(format!("{name} (pid {pid})"))
+        })
+        .collect();
+    unlinked.sort_unstable();
+    unlinked.dedup();
+    // A deleted-executable process re-poisons the cache right after the
+    // reset — the person must restart its terminal, not reset again.
+    let reminder = if unlinked.is_empty() {
+        String::new()
+    } else {
+        format!("; restart the terminals of {}, which can re-poison the cache", unlinked.join(", "))
+    };
     if result["recovered"] == true {
-        format!("macOS privacy access recovered; reset {what}")
+        format!("macOS privacy access recovered; reset {what}{reminder}")
     } else {
         format!(
-            "reset {what}; access is not verified yet — answer the macOS permission prompt, then run hc server status"
+            "reset {what}; access is not verified yet — answer the macOS permission prompt, then run hc server status{reminder}"
         )
     }
 }

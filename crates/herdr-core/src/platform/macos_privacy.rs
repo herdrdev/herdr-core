@@ -37,9 +37,10 @@ fn outcome(result: &io::Result<()>) -> IoOutcome {
     }
 }
 
-/// Only this exact combination is the poisoned kernel cache. A plain denial
-/// must never be reset: the write probe then fails too, or the first error is
-/// not EPERM, or even stat cannot be performed.
+/// Only this exact combination is the poisoned-cache fingerprint. It cannot
+/// be distinguished from a deliberate "Don't Allow" at the syscall level —
+/// fresh files punch through a folder denial either way — so it only ever
+/// informs a warning; resetting is always the person's own decision.
 fn classify(read: IoOutcome, stat: IoOutcome, write: Option<IoOutcome>) -> PrivacyAccess {
     match read {
         IoOutcome::Success => return PrivacyAccess::Accessible,
@@ -149,18 +150,20 @@ fn children_of(pid: u32) -> Vec<u32> {
     pids.into_iter().filter(|pid| *pid > 0).map(|pid| pid as u32).collect()
 }
 
-/// Every process below the holder, breadth-first. The holder is the ancestor
+/// Every process below the holder, breadth-first so the scan cap cuts deep
+/// leaf processes rather than whole sibling panes. The holder is the ancestor
 /// of everything terminal programs run, so this covers the whole tree macOS
 /// can hold it responsible for.
 fn descendants(root: u32) -> Vec<u32> {
     let mut seen = Vec::new();
-    let mut queue = vec![root];
-    while let Some(pid) = queue.pop() {
+    let mut known = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::from([root]);
+    while let Some(pid) = queue.pop_front() {
         for child in children_of(pid) {
-            if child != root && !seen.contains(&child) {
+            if child != root && known.insert(child) {
                 seen.push(child);
                 if seen.len() < SCAN_CAP {
-                    queue.push(child);
+                    queue.push_back(child);
                 }
             }
         }
@@ -175,12 +178,12 @@ fn exe_path(pid: u32) -> io::Result<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let mut buf = [0u8; 4096];
     let len = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    if len < 0 {
+    // Verified empirically on macOS 26: proc_pidpath never returns negative.
+    // A zero return covers every failure with errno discriminating — ENOENT
+    // when the executable was unlinked, ESRCH when the process just exited.
+    if len <= 0 {
         return Err(io::Error::last_os_error());
     }
-    // A zero-length answer is not an error: the kernel has no path for this
-    // executable because it was unlinked (verified empirically on macOS 26).
-    // errno is meaningless there, so it must not be read as one.
     let end = buf.iter().position(|b| *b == 0).unwrap_or(len as usize);
     Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..end])))
 }
@@ -194,6 +197,30 @@ fn cstr(bytes: &[libc::c_char]) -> String {
 /// xnu sys/proc.h: a zombie's executable is gone already, but it is not
 /// poisoning anything — it is waiting for its parent to reap it.
 const SZOMB: u32 = 5;
+
+/// The decision half of the unlinked scan, pure so it tests without
+/// processes. `exe` is the executable probe: the resolved path and whether
+/// it still exists, or the errno when the kernel resolves nothing. Answers
+/// the executable path to report — None when the kernel has none — or None
+/// for the outer option when this process is not a re-poisoning suspect.
+fn classify_process(status: u32, exe: &Result<(String, bool), i32>) -> Option<Option<String>> {
+    if status == SZOMB {
+        return None;
+    }
+    match exe {
+        Ok((_, true)) => None,
+        // The kernel still resolves a path but nothing lives there: the
+        // binary was renamed away or replaced non-atomically underneath the
+        // running process.
+        Ok((path, false)) => Some(Some(path.clone())),
+        // ENOENT: the kernel has no path at all — the executable was
+        // unlinked in place. ESRCH means the process exited between the
+        // scan and the probe, EPERM that we may not look — neither is a
+        // suspect.
+        Err(errno) if *errno == libc::ENOENT => Some(None),
+        Err(_) => None,
+    }
+}
 
 fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
@@ -223,27 +250,20 @@ fn process_name(info: &libc::proc_bsdinfo) -> Option<String> {
 /// resolves no path for them, or the path it resolves no longer exists. tccd
 /// cannot build an attribution chain for such a process and caches a denial
 /// for its whole responsible tree — the re-poisoning loop of herdr-core#508.
+/// Limit (verified empirically): an atomic replace at the same path keeps the
+/// kernel's cached path valid, so in-place updates are not detected — only
+/// unlink and rename-away are.
 pub fn unlinked(root: u32) -> Vec<UnlinkedProcess> {
     descendants(root)
         .into_iter()
         .filter_map(|pid| {
             let info = process_info(pid)?;
-            if info.pbi_status == SZOMB {
-                return None;
-            }
-            let executable = match exe_path(pid) {
-                Ok(path) if path.exists() => return None,
-                Ok(path) => Some(path.display().to_string()),
-                // proc_pidpath answers ENOENT for a process whose executable
-                // was unlinked underneath it; ESRCH means it just exited.
-                Err(error) if error.raw_os_error() == Some(libc::ENOENT) => None,
-                Err(_) => return None,
+            let exe = match exe_path(pid) {
+                Ok(path) => Ok((path.display().to_string(), path.exists())),
+                Err(error) => Err(error.raw_os_error().unwrap_or(0)),
             };
-            Some(UnlinkedProcess {
-                pid,
-                name: process_name(&info).unwrap_or_else(|| "?".into()),
-                executable: executable.filter(|path| !path.is_empty()),
-            })
+            let executable = classify_process(info.pbi_status, &exe)?;
+            Some(UnlinkedProcess { pid, name: process_name(&info).unwrap_or_else(|| "?".into()), executable })
         })
         .collect()
 }
@@ -393,9 +413,29 @@ mod tests {
     // The end-to-end shape of unlinked() — spawn a copy of a binary, delete
     // it underneath the running process, detect it — was verified empirically
     // on macOS 26 during development: proc_listchildpids returns a pid count
-    // (not bytes), proc_pidpath answers length zero (not an error) for the
-    // unlinked executable, and proc_pidinfo keeps answering for the rest of
-    // the process's life. It is not a unit test because the only reliable
-    // fixture is a copy of the test binary itself, which the suite's watchdog
-    // reaps before the scan can observe it.
+    // (not bytes), proc_pidpath answers length zero for every failure with
+    // errno discriminating unlinked (ENOENT) from exited (ESRCH), and
+    // proc_pidinfo keeps answering for the rest of the process's life. It is
+    // not a unit test because the only reliable fixture is a copy of the test
+    // binary itself, which the suite's watchdog reaps before the scan can
+    // observe it; the decision logic is tested through classify_process.
+
+    #[test]
+    fn classify_process_flags_only_genuinely_unlinked_executables() {
+        const RUNNING: u32 = 3; // SSLEEP — any non-zombie state
+        let present = Ok(("/bin/sleep".to_string(), true));
+        let missing = Ok(("/tmp/build/server".to_string(), false));
+        let unlinked = Err(libc::ENOENT);
+        let exited = Err(libc::ESRCH);
+        let denied = Err(libc::EPERM);
+        // Not suspects: zombies, processes whose executable exists, exited or
+        // unreadable processes.
+        assert_eq!(classify_process(SZOMB, &missing), None);
+        assert_eq!(classify_process(RUNNING, &present), None);
+        assert_eq!(classify_process(RUNNING, &exited), None);
+        assert_eq!(classify_process(RUNNING, &denied), None);
+        // Suspects: path resolved but gone (renamed away), or no path at all.
+        assert_eq!(classify_process(RUNNING, &missing), Some(Some("/tmp/build/server".to_string())));
+        assert_eq!(classify_process(RUNNING, &unlinked), Some(None));
+    }
 }

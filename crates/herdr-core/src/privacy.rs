@@ -289,10 +289,18 @@ async fn probe_planned(
     Ok(reports)
 }
 
+/// Probe state only describes holders the current plan covers. A holder
+/// whose terminals all left the protected folders keeps nothing — otherwise
+/// warnings would outlive the very usage they describe.
+fn retain_planned(st: &mut State, plan: &BTreeMap<String, Vec<PrivacyFolder>>) {
+    st.privacy.latest.retain(|holder, _| plan.contains_key(holder));
+}
+
 /// Probe the protected folders live terminals use, per holder. Empty means
 /// nothing is protected right now, not that no holder answered.
 pub(crate) async fn probe(core: &Arc<Core>) -> Result<Vec<HolderPrivacyReport>, RpcError> {
     let plan = probe_plan(core);
+    retain_planned(&mut core.lock(), &plan);
     if plan.is_empty() {
         return Ok(Vec::new());
     }
@@ -345,23 +353,30 @@ pub(crate) fn report(st: &mut State, instance: &str, seq: u32, report: PrivacyRe
             if !was.contains(folder.folder.key.as_str()) {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "core: macOS privacy cache poisoned: {} cannot be read while fresh writes still succeed (holder pid {}); run `hc server heal`",
+                    "core: macOS privacy cache looks poisoned: {} cannot be read while fresh writes still succeed (holder pid {}); run `hc server heal`",
                     folder.folder.path,
                     pid
                 );
             }
         }
+        // Deleted-executable warnings only speak up alongside an actual
+        // poisoned fingerprint: without one they are a possibility, not an
+        // observation, and rebuilding under a long-running dev server would
+        // nag people who are not affected at all.
+        let any_poisoned = merged.folders.iter().any(|folder| folder.access == PrivacyAccess::Poisoned);
         let stale: BTreeSet<u32> = prior
             .as_ref()
             .map(|(_, _, prior)| prior.unlinked.iter().map(|process| process.pid).collect())
             .unwrap_or_default();
         for process in merged.unlinked.iter().filter(|process| !stale.contains(&process.pid)) {
-            let _ = writeln!(
-                std::io::stderr(),
-                "core: pid {} ({}) runs a deleted executable, which re-poisons the macOS privacy cache; restart its terminal",
-                process.pid,
-                process.name
-            );
+            if any_poisoned {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "core: pid {} ({}) runs a deleted executable, which can re-poison the macOS privacy cache; restart its terminal",
+                    process.pid,
+                    process.name
+                );
+            }
         }
         st.privacy.latest.insert(instance.into(), (now_ms(), seq, merged));
     }
@@ -415,9 +430,11 @@ fn poisoned(reports: &[HolderPrivacyReport]) -> Vec<Target> {
 /// identifiers like `herdr_core-<hash>` that ad-hoc signed binaries carry;
 /// feeding one of those to `tccutil reset` would reset nothing real.
 fn valid_client(client: &str) -> bool {
+    let mut parts = client.split('.');
     client.len() <= 256
-        && client.contains('.')
         && client.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && parts.clone().count() >= 2
+        && parts.all(|part| !part.is_empty() && !part.starts_with('-'))
 }
 
 fn client_error(detail: String) -> RpcError {
@@ -631,8 +648,13 @@ mod tests {
             "dev.herdr.core;rm",
             "dev/herdr/core",
             "dev.herdr.core\n",
+            // Degenerate dot shapes are not reverse-DNS identifiers.
+            ".",
+            "..",
+            ".a",
+            "a.",
+            "-a.b",
             // Linker identifiers of ad-hoc signed binaries have no dot.
-            "aout",
             "herdr_core-629c69bcddc1771c",
         ] {
             assert!(!valid_client(bad), "{bad:?}");
@@ -687,6 +709,21 @@ mod tests {
         assert_eq!(access_of(&st, "downloads"), Some(PrivacyAccess::Accessible));
         assert!(rx.try_recv().is_ok(), "the waiter still gets its answer");
         assert!(st.privacy.waiting.is_empty());
+    }
+
+    #[test]
+    fn retain_planned_drops_phantoms_of_departed_usage() {
+        let mut st = State::default();
+        report(&mut st, "h1", 1, answer(vec![folder_report("downloads", PrivacyAccess::Poisoned)]));
+        report(&mut st, "h2", 1, answer(vec![folder_report("documents", PrivacyAccess::Poisoned)]));
+        // Only h2 still uses a protected folder; h1's warning must not outlive its usage.
+        let plan = BTreeMap::from([("h2".to_string(), vec![folder("documents")])]);
+        retain_planned(&mut st, &plan);
+        assert_eq!(access_of(&st, "downloads"), None, "h1 state is dropped");
+        assert!(st.privacy.latest.contains_key("h2"), "h2 state survives");
+        // And an entirely empty plan clears everything.
+        retain_planned(&mut st, &BTreeMap::new());
+        assert!(st.privacy.latest.is_empty());
     }
 
     #[test]
