@@ -387,6 +387,7 @@ pub(crate) fn probe_privacy(folders: &[crate::privacy::PrivacyFolder]) -> crate:
                     detail: Some("unsupported platform".into()),
                 })
                 .collect(),
+            unlinked: Vec::new(),
         }
     }
 }

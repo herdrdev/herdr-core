@@ -42,6 +42,9 @@ pub struct Core {
     pub(crate) sweeps: Arc<std::sync::atomic::AtomicUsize>,
     /// Holder startup and goodbye cannot cross, or a stop could leave a new holder behind.
     holder_start: Mutex<()>,
+    /// One macOS privacy heal at a time: overlapping resets can remove the
+    /// grant the person just approved for the first one.
+    pub(crate) privacy_heal: tokio::sync::Mutex<()>,
     /// The registry changed in a way a crash may lose: `save_soon` writes it shortly.
     dirty: std::sync::atomic::AtomicBool,
     save_due: Notify,
@@ -257,6 +260,7 @@ impl Core {
             jobs_rx: Mutex::new(Some(jobs_rx)),
             sweeps: Default::default(),
             holder_start: Default::default(),
+            privacy_heal: Default::default(),
             dirty: Default::default(),
             save_due: Notify::new(),
             image_due: Notify::new(),

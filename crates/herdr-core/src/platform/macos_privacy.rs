@@ -2,10 +2,14 @@
 //! reset lives in `privacy.rs`; this file only observes folders, resolves the
 //! responsible executable identity, and invokes `/usr/bin/tccutil` when asked.
 
-use crate::privacy::{PrivacyAccess, PrivacyFolder, PrivacyFolderReport, PrivacyReport, ResponsibleClient};
+use crate::privacy::{PrivacyAccess, PrivacyFolder, PrivacyFolderReport, PrivacyReport, ResponsibleClient, UnlinkedProcess};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// The scan never walks further than this, so a hostile or broken process
+/// tree cannot turn a five-minute probe into real work.
+const SCAN_CAP: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IoOutcome {
@@ -125,7 +129,112 @@ fn probe_one(folder: &PrivacyFolder) -> PrivacyFolderReport {
 }
 
 pub fn probe(folders: &[PrivacyFolder]) -> PrivacyReport {
-    PrivacyReport { folders: folders.iter().map(probe_one).collect() }
+    PrivacyReport { folders: folders.iter().map(probe_one).collect(), unlinked: unlinked(std::process::id()) }
+}
+
+fn children_of(pid: u32) -> Vec<u32> {
+    let bytes = unsafe { libc::proc_listchildpids(pid as libc::pid_t, std::ptr::null_mut(), 0) };
+    if bytes <= 0 {
+        return Vec::new();
+    }
+    let mut pids = vec![0i32; bytes as usize / 4 + 16];
+    let capacity = (pids.len() * 4) as i32;
+    let bytes = unsafe { libc::proc_listchildpids(pid as libc::pid_t, pids.as_mut_ptr().cast(), capacity) };
+    if bytes <= 0 {
+        return Vec::new();
+    }
+    pids.truncate(bytes as usize / 4);
+    pids.into_iter().filter(|pid| *pid > 0).map(|pid| pid as u32).collect()
+}
+
+/// Every process below the holder, breadth-first. The holder is the ancestor
+/// of everything terminal programs run, so this covers the whole tree macOS
+/// can hold it responsible for.
+fn descendants(root: u32) -> Vec<u32> {
+    let mut seen = Vec::new();
+    let mut queue = vec![root];
+    while let Some(pid) = queue.pop() {
+        for child in children_of(pid) {
+            if child != root && !seen.contains(&child) {
+                seen.push(child);
+                if seen.len() < SCAN_CAP {
+                    queue.push(child);
+                }
+            }
+        }
+        if seen.len() >= SCAN_CAP {
+            break;
+        }
+    }
+    seen
+}
+
+fn exe_path(pid: u32) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = [0u8; 4096];
+    let len = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if len <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(len as usize);
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..end])))
+}
+
+fn cstr(bytes: &[libc::c_char]) -> String {
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    let raw: Vec<u8> = bytes[..end].iter().map(|c| *c as u8).collect();
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+/// xnu sys/proc.h: a zombie's executable is gone already, but it is not
+/// poisoning anything — it is waiting for its parent to reap it.
+const SZOMB: u32 = 5;
+
+fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let written = unsafe {
+        libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size)
+    };
+    (written >= size).then_some(info)
+}
+
+fn process_name(info: &libc::proc_bsdinfo) -> Option<String> {
+    let name = cstr(&info.pbi_name);
+    if !name.is_empty() {
+        return Some(name);
+    }
+    let comm = cstr(&info.pbi_comm);
+    (!comm.is_empty()).then_some(comm)
+}
+
+/// Live descendants of `root` whose executable file is gone: the kernel
+/// resolves no path for them, or the path it resolves no longer exists. tccd
+/// cannot build an attribution chain for such a process and caches a denial
+/// for its whole responsible tree — the re-poisoning loop of herdr-core#508.
+pub fn unlinked(root: u32) -> Vec<UnlinkedProcess> {
+    descendants(root)
+        .into_iter()
+        .filter_map(|pid| {
+            let info = process_info(pid)?;
+            if info.pbi_status == SZOMB {
+                return None;
+            }
+            let executable = match exe_path(pid) {
+                Ok(path) if path.exists() => return None,
+                Ok(path) => Some(path.display().to_string()),
+                // proc_pidpath answers ENOENT for a process whose executable
+                // was unlinked underneath it; ESRCH means it just exited.
+                Err(error) if error.raw_os_error() == Some(libc::ENOENT) => None,
+                Err(_) => return None,
+            };
+            Some(UnlinkedProcess {
+                pid,
+                name: process_name(&info).unwrap_or_else(|| "?".into()),
+                executable: executable.filter(|path| !path.is_empty()),
+            })
+        })
+        .collect()
 }
 
 type Responsible = unsafe extern "C" fn(libc::pid_t) -> libc::pid_t;
@@ -171,10 +280,20 @@ fn identifier_in_codesign(text: &str) -> Option<String> {
         .map(Into::into)
 }
 
+/// The signing identifier, unless the binary is ad-hoc signed: those carry
+/// the linker's identifier (`a.out`, `herdr_core-<hash>`), and TCC keys them
+/// by cdhash rather than identifier, so resetting one would reset nothing.
+fn identifier_from_signed_output(text: &str) -> Option<String> {
+    if text.lines().any(|line| line.strip_prefix("Signature=").is_some_and(|sig| sig.trim() == "adhoc")) {
+        return None;
+    }
+    identifier_in_codesign(text)
+}
+
 fn codesign_identifier(exe: &Path) -> Option<String> {
     let out = Command::new("/usr/bin/codesign").arg("-dv").arg(exe).output().ok()?;
-    identifier_in_codesign(&String::from_utf8_lossy(&out.stderr))
-        .or_else(|| identifier_in_codesign(&String::from_utf8_lossy(&out.stdout)))
+    identifier_from_signed_output(&String::from_utf8_lossy(&out.stderr))
+        .or_else(|| identifier_from_signed_output(&String::from_utf8_lossy(&out.stdout)))
 }
 
 fn executable_identifier(exe: &Path) -> Option<String> {
@@ -226,5 +345,47 @@ mod tests {
         let text = "Executable=/Applications/Herdr Core.app/Contents/MacOS/herdr-core\nIdentifier=dev.herdr.core\nFormat=app bundle\n";
         assert_eq!(identifier_in_codesign(text).as_deref(), Some("dev.herdr.core"));
         assert_eq!(identifier_in_codesign("Identifier=\n"), None);
+    }
+
+    #[test]
+    fn adhoc_signed_binaries_yield_no_identifier() {
+        let linker = "Executable=/tmp/herdr-core\nIdentifier=herdr_core-629c69bcddc1771c\nFormat=Mach-O thin (arm64)\nSignature=adhoc\n";
+        assert_eq!(identifier_from_signed_output(linker), None);
+        let aout = "Executable=/opt/homebrew/bin/gh\nIdentifier=a.out\nSignature=adhoc\n";
+        assert_eq!(identifier_from_signed_output(aout), None);
+        let signed = "Executable=/Applications/Herdr Core.app/Contents/MacOS/herdr-core\nIdentifier=dev.herdr.core\nSignature=Developer ID Application: Example\n";
+        assert_eq!(identifier_from_signed_output(signed).as_deref(), Some("dev.herdr.core"));
+    }
+
+    #[test]
+    fn write_probe_creates_reads_back_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("hc-privacy-test-{}-{}", std::process::id(), super::random_hex()));
+        std::fs::create_dir(&dir).unwrap();
+        write_probe(&dir).unwrap();
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "the probe file is removed");
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn descendants_finds_spawned_children() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let found = descendants(std::process::id());
+        let _ = child.kill();
+        assert!(found.contains(&child.id()));
+    }
+
+    #[test]
+    fn unlinked_detects_a_process_whose_binary_was_deleted() {
+        let dir = std::env::temp_dir().join(format!("hc-unlinked-test-{}-{}", std::process::id(), super::random_hex()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("sleeper");
+        std::fs::copy("/bin/sleep", &exe).unwrap();
+        let mut child = Command::new(&exe).arg("30").spawn().unwrap();
+        std::fs::remove_file(&exe).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let found = unlinked(std::process::id());
+        let _ = child.kill();
+        let _ = std::fs::remove_dir(&dir);
+        assert!(found.iter().any(|process| process.pid == child.id()), "found: {found:?}");
     }
 }

@@ -112,33 +112,45 @@ that parent's limit and cause its reverse send to time out.
 
 ## macOS privacy access
 
-On macOS, core slowly probes `~/Downloads`, `~/Documents` and `~/Desktop` when a
-live terminal works in them. It looks only for the poisoned kernel TCC-cache
-fingerprint: directory reading fails with `EPERM` while `stat` succeeds and a
-fresh probe file can still be written and read back. `hc server status` warns
-when that fingerprint appears, and `core.log` names the affected folder.
+On macOS, core slowly probes `~/Downloads`, `~/Documents` and `~/Desktop` in
+each holder whose live terminals work in them. It looks for the poisoned
+kernel TCC-cache fingerprint: directory reading fails with `EPERM` while
+`stat` succeeds and a fresh probe file can still be written and read back.
+`hc server status` warns when that fingerprint appears, and `core.log` names
+the affected folder.
 
 Run `hc server heal` to verify the fingerprint again, reset only the affected
 folder service with `tccutil`, and verify access in the same holder privacy
-context. A plain lack of permission is never reset. macOS may prompt once after
-the reset; answer the prompt as yourself. Client identification is best-effort
-from the responsible process's bundle or signing identifier. If it cannot be
-determined, set the responsible client's bundle id explicitly:
+context. The reset removes the grant, and macOS may prompt once after it;
+answer the prompt as yourself.
+
+There is no automatic healing, on purpose: at the syscall level the fingerprint
+cannot be told apart from a deliberate "Don't Allow", because fresh files punch
+through a folder denial either way. Only you know which one it is, so the reset
+happens when you run the heal — that is what makes it safe.
+
+Two limits to know:
+
+- With Full Disk Access there may be no per-folder grant for the reset to
+  remove; whether healing recovers access in that configuration is unverified.
+  If it does not, restarting the responsible application remains the remedy.
+- A process running a deleted executable — a pane still on a pre-update binary,
+  for example — re-poisons the cache when it touches a protected folder,
+  because macOS cannot build its attribution chain. Probes report such
+  processes in the same status output; restarting their terminals is the fix,
+  not another reset.
+
+Client identification is best-effort from the responsible process's bundle or
+signing identifier. Ad-hoc signed binaries carry no usable identity and are
+never guessed; if detection fails, set the responsible client's bundle id
+explicitly:
 
 ```toml
 tcc_client = "dev.herdr.core"
 ```
 
-Automatic healing is available but off by default because resetting a TCC grant
-can remove it and prompt again:
-
-```toml
-tcc_auto_heal = true
-```
-
-Probes cover the terminal's launch, current and last foreground working folders.
-An unbundled or replaced executable can make client detection impossible; the
-heal command reports that instead of guessing.
+Probes cover each terminal's launch, current and last foreground working
+folders, scoped to the holder that runs it.
 
 ## Agents run agents
 

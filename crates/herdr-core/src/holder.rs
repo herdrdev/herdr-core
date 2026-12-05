@@ -88,7 +88,7 @@ struct Holder {
     draining: std::sync::atomic::AtomicBool,
     /// Serialized privacy probes: a TCC prompt may block one for a while, and
     /// the holder's command reader must never wait for it.
-    privacy_probe: std::sync::mpsc::Sender<(u32, proto::PrivacyProbe)>,
+    privacy_probe: std::sync::mpsc::SyncSender<(u32, proto::PrivacyProbe)>,
 }
 
 /// Runs a holder on `socket` (each holder has its own; the core picks the path).
@@ -104,7 +104,9 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .map_or(Duration::from_secs(3), Duration::from_millis);
-    let (privacy_probe, privacy_requests) = std::sync::mpsc::channel();
+    // One probe queued behind the one running: a TCC prompt can block a probe
+    // for hours, and queuing more behind it only piles up stale work.
+    let (privacy_probe, privacy_requests) = std::sync::mpsc::sync_channel(1);
     let holder = Arc::new(Holder {
         login_session,
         state: Mutex::new(State {
@@ -304,7 +306,11 @@ impl Holder {
                 }
                 proto::PRIVACY_PROBE => {
                     if let Ok(request) = proto::parse::<proto::PrivacyProbe>(&payload) {
-                        let _ = self.privacy_probe.send((id, request));
+                        // Busy means a probe is still out, likely on a prompt:
+                        // drop this one and let the core's next round retry.
+                        if self.privacy_probe.try_send((id, request)).is_err() {
+                            let _ = writeln!(io::stderr(), "holder: privacy probe dropped; one is still running");
+                        }
                     }
                 }
                 proto::RELEASE => {

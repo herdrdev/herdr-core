@@ -11,14 +11,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 /// Slow enough to be noiseless beside a terminal stream, fast enough that a
 /// worktree under a protected folder is not left unreadable for long.
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-const AUTO_HEAL_GAP: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PrivacyFolder {
@@ -34,8 +33,11 @@ pub struct PrivacyFolder {
 pub enum PrivacyAccess {
     /// Directory contents can be read.
     Accessible,
-    /// The exact kernel-cache fingerprint: listing fails with EPERM while
-    /// stat succeeds and a newly-created file can be written and read back.
+    /// The kernel-cache fingerprint: listing fails with EPERM while stat
+    /// succeeds and a newly-created file can be written and read back. A
+    /// deliberate "Don't Allow" can present the same fingerprint at the
+    /// syscall level (fresh files punch through a folder denial), so only
+    /// the person knows which one it is — resetting is always their call.
     Poisoned,
     /// Access is denied without the poisoning fingerprint.
     Denied,
@@ -52,9 +54,25 @@ pub struct PrivacyFolderReport {
     pub detail: Option<String>,
 }
 
+/// A live descendant of the holder whose executable file is gone. macOS
+/// cannot build its TCC attribution chain, which is what re-poisons the
+/// kernel cache right after a recovery (herdr-core#508). The fix is not a
+/// reset: restart the terminal that runs it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnlinkedProcess {
+    pub pid: u32,
+    /// The process name even when its path is already unresolvable.
+    pub name: String,
+    /// Its last executable path, when the kernel still resolves one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PrivacyReport {
     pub folders: Vec<PrivacyFolderReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinked: Vec<UnlinkedProcess>,
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -64,6 +82,8 @@ pub struct HolderPrivacyReport {
     pub holder_pid: u32,
     pub at_ms: u64,
     pub folders: Vec<PrivacyFolderReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinked: Vec<UnlinkedProcess>,
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -95,16 +115,23 @@ pub(crate) struct ResponsibleClient {
     pub identifier: Option<String>,
 }
 
+/// A probe the core is waiting on. `full` means it covered every folder the
+/// holder's terminals use, so folders missing from its answer are no longer
+/// in use and drop out of the recorded state; anything else merges per folder.
+struct PendingProbe {
+    answer: oneshot::Sender<PrivacyReport>,
+    full: bool,
+}
+
 pub struct PrivacyState {
     next_probe: u32,
-    waiting: HashMap<(String, u32), oneshot::Sender<PrivacyReport>>,
+    waiting: HashMap<(String, u32), PendingProbe>,
     latest: BTreeMap<String, (u64, u32, PrivacyReport)>,
-    auto_healed: HashMap<String, Instant>,
 }
 
 impl Default for PrivacyState {
     fn default() -> Self {
-        Self { next_probe: 1, waiting: HashMap::new(), latest: BTreeMap::new(), auto_healed: HashMap::new() }
+        Self { next_probe: 1, waiting: HashMap::new(), latest: BTreeMap::new() }
     }
 }
 
@@ -146,10 +173,14 @@ pub(crate) fn folders_in_use(home: &Path, cwds: &[String]) -> Vec<PrivacyFolder>
         .collect()
 }
 
-fn terminal_cwds(core: &Core) -> Vec<String> {
-    let st = core.lock();
-    let mut cwds = BTreeSet::new();
+/// Live-terminal working folders, grouped by the holder answerable for them.
+/// Probing is scoped this way: a holder is never asked about folders none of
+/// its terminals use, so one busy corner cannot prompt or block the rest.
+fn cwds_by_holder(st: &State) -> BTreeMap<String, Vec<String>> {
+    let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for terminal in st.reg.terminals.values().filter(|t| t.is_live()) {
+        let Some(holder) = terminal.holder.clone() else { continue };
+        let cwds = grouped.entry(holder).or_default();
         cwds.insert(terminal.cwd.clone());
         if let Some(cwd) = &terminal.last_cwd {
             cwds.insert(cwd.clone());
@@ -158,12 +189,18 @@ fn terminal_cwds(core: &Core) -> Vec<String> {
             cwds.insert(foreground.cwd.clone());
         }
     }
-    cwds.into_iter().collect()
+    grouped.into_iter().map(|(holder, cwds)| (holder, cwds.into_iter().collect())).collect()
 }
 
-fn folders_to_probe(core: &Core) -> Vec<PrivacyFolder> {
-    let Some(home) = std::env::var_os("HOME") else { return Vec::new() };
-    folders_in_use(Path::new(&home), &terminal_cwds(core))
+/// The probe plan: which protected folders each holder must answer for.
+fn probe_plan(core: &Core) -> BTreeMap<String, Vec<PrivacyFolder>> {
+    let Some(home) = std::env::var_os("HOME") else { return BTreeMap::new() };
+    let home = Path::new(&home);
+    cwds_by_holder(&core.lock())
+        .into_iter()
+        .map(|(holder, cwds)| (holder, folders_in_use(home, &cwds)))
+        .filter(|(_, folders)| !folders.is_empty())
+        .collect()
 }
 
 struct ProbeWait {
@@ -173,26 +210,26 @@ struct ProbeWait {
     answer: oneshot::Receiver<PrivacyReport>,
 }
 
-/// Queue one probe in every holder that declared support. The holder does the
-/// filesystem IO because its process is the responsible privacy subject whose
-/// kernel cache terminal programs use.
-fn send_probe(core: &Arc<Core>, folders: Vec<PrivacyFolder>) -> Vec<ProbeWait> {
-    if folders.is_empty() {
+/// Queue one probe per holder in the plan. The holder does the filesystem IO
+/// because its process is the responsible privacy subject whose kernel cache
+/// terminal programs use.
+fn send_probe(core: &Arc<Core>, plan: BTreeMap<String, Vec<PrivacyFolder>>, full: bool) -> Vec<ProbeWait> {
+    if plan.is_empty() {
         return Vec::new();
     }
     let mut st = core.lock();
     let seq = st.privacy.next_probe;
     st.privacy.next_probe = st.privacy.next_probe.wrapping_add(1).max(1);
-    let frame = proto::json_frame(proto::PRIVACY_PROBE, seq, &proto::PrivacyProbe { folders });
-    let links: Vec<(String, u32)> =
-        st.holders.iter().filter(|link| link.privacy_probe).map(|link| (link.instance.clone(), link.pid)).collect();
     let mut waits = Vec::new();
-    for (instance, pid) in links {
+    for (instance, folders) in plan {
+        let Some(index) = st.holders.iter().position(|link| link.instance == instance && link.privacy_probe) else {
+            continue;
+        };
+        let frame = proto::json_frame(proto::PRIVACY_PROBE, seq, &proto::PrivacyProbe { folders });
         let (tx, answer) = oneshot::channel();
-        st.privacy.waiting.insert((instance.clone(), seq), tx);
-        if let Some(link) = st.holders.iter().find(|link| link.instance == instance) {
-            link.send(&frame);
-        }
+        st.privacy.waiting.insert((instance.clone(), seq), PendingProbe { answer: tx, full });
+        let pid = st.holders[index].pid;
+        st.holders[index].send(&frame);
         waits.push(ProbeWait { instance, pid, seq, answer });
     }
     waits
@@ -210,8 +247,12 @@ fn no_probe() -> RpcError {
     )
 }
 
-async fn probe_folders(core: &Arc<Core>, folders: Vec<PrivacyFolder>) -> Result<Vec<HolderPrivacyReport>, RpcError> {
-    let waits = send_probe(core, folders);
+async fn probe_planned(
+    core: &Arc<Core>,
+    plan: BTreeMap<String, Vec<PrivacyFolder>>,
+    full: bool,
+) -> Result<Vec<HolderPrivacyReport>, RpcError> {
+    let waits = send_probe(core, plan, full);
     if waits.is_empty() {
         return Err(no_probe());
     }
@@ -242,19 +283,20 @@ async fn probe_folders(core: &Arc<Core>, folders: Vec<PrivacyFolder>) -> Result<
             holder_pid: wait.pid,
             at_ms: now_ms(),
             folders: answer.folders,
+            unlinked: answer.unlinked,
         });
     }
     Ok(reports)
 }
 
-/// Probe the protected folders live terminals use. Empty means nothing is
-/// protected right now, not that no holder answered.
+/// Probe the protected folders live terminals use, per holder. Empty means
+/// nothing is protected right now, not that no holder answered.
 pub(crate) async fn probe(core: &Arc<Core>) -> Result<Vec<HolderPrivacyReport>, RpcError> {
-    let folders = folders_to_probe(core);
-    if folders.is_empty() {
+    let plan = probe_plan(core);
+    if plan.is_empty() {
         return Ok(Vec::new());
     }
-    probe_folders(core, folders).await
+    probe_planned(core, plan, true).await
 }
 
 /// Forget a holder that left, and wake any probe waiting for it.
@@ -263,39 +305,66 @@ pub(crate) fn remove_holder(st: &mut State, instance: &str) {
     st.privacy.waiting.retain(|(holder, _), _| holder != instance);
 }
 
-/// Records a holder's answer. Detection logging happens on transitions only;
-/// `server.status` carries the latest state for clients.
+fn poisoned_keys(report: &PrivacyReport) -> BTreeSet<&str> {
+    report
+        .folders
+        .iter()
+        .filter(|folder| folder.access == PrivacyAccess::Poisoned)
+        .map(|folder| folder.folder.key.as_str())
+        .collect()
+}
+
+/// Records a holder's answer. A full answer replaces the holder's state (what
+/// it does not cover is no longer in use); a targeted answer — verification
+/// after a reset — merges per folder so the rest of the state survives.
+/// Detection logging happens on transitions only; `server.status` carries
+/// the latest state for clients.
 pub(crate) fn report(st: &mut State, instance: &str, seq: u32, report: PrivacyReport) {
+    let full = st.privacy.waiting.get(&(instance.into(), seq)).is_some_and(|pending| pending.full);
     let prior = st.privacy.latest.get(instance).cloned();
     let pid = st.holders.iter().find(|link| link.instance == instance).map_or(0, |link| link.pid);
     let fresh = prior.as_ref().is_none_or(|(_, prior_seq, _)| seq >= *prior_seq);
-    let was: BTreeSet<&str> = prior
-        .as_ref()
-        .filter(|_| fresh)
-        .map(|(_, _, report)| {
-            report
-                .folders
-                .iter()
-                .filter(|folder| folder.access == PrivacyAccess::Poisoned)
-                .map(|folder| folder.folder.key.as_str())
-                .collect()
-        })
-        .unwrap_or_default();
-    for folder in report.folders.iter().filter(|folder| fresh && folder.access == PrivacyAccess::Poisoned) {
-        if !was.contains(folder.folder.key.as_str()) {
+    if fresh {
+        let was = prior.as_ref().map(|(_, _, prior)| poisoned_keys(prior)).unwrap_or_default();
+        let folders: Vec<PrivacyFolderReport> = if full {
+            report.folders.clone()
+        } else {
+            let mut by_key: BTreeMap<String, PrivacyFolderReport> = prior
+                .as_ref()
+                .map(|(_, _, prior)| prior.folders.iter().map(|folder| (folder.folder.key.clone(), folder.clone())).collect())
+                .unwrap_or_default();
+            for folder in &report.folders {
+                by_key.insert(folder.folder.key.clone(), folder.clone());
+            }
+            by_key.into_values().collect()
+        };
+        let merged = PrivacyReport { folders, unlinked: report.unlinked.clone() };
+        for folder in merged.folders.iter().filter(|folder| folder.access == PrivacyAccess::Poisoned) {
+            if !was.contains(folder.folder.key.as_str()) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "core: macOS privacy cache poisoned: {} cannot be read while fresh writes still succeed (holder pid {}); run `hc server heal`",
+                    folder.folder.path,
+                    pid
+                );
+            }
+        }
+        let stale: BTreeSet<u32> = prior
+            .as_ref()
+            .map(|(_, _, prior)| prior.unlinked.iter().map(|process| process.pid).collect())
+            .unwrap_or_default();
+        for process in merged.unlinked.iter().filter(|process| !stale.contains(&process.pid)) {
             let _ = writeln!(
                 std::io::stderr(),
-                "core: macOS privacy cache poisoned: {} cannot be read while fresh writes still succeed (holder pid {}); run `hc server heal`",
-                folder.folder.path,
-                pid
+                "core: pid {} ({}) runs a deleted executable, which re-poisons the macOS privacy cache; restart its terminal",
+                process.pid,
+                process.name
             );
         }
+        st.privacy.latest.insert(instance.into(), (now_ms(), seq, merged));
     }
-    if fresh {
-        st.privacy.latest.insert(instance.into(), (now_ms(), seq, report.clone()));
-    }
-    if let Some(tx) = st.privacy.waiting.remove(&(instance.into(), seq)) {
-        let _ = tx.send(report);
+    if let Some(pending) = st.privacy.waiting.remove(&(instance.into(), seq)) {
+        let _ = pending.answer.send(report);
     }
 }
 
@@ -310,6 +379,7 @@ pub(crate) fn latest(st: &State) -> Vec<HolderPrivacyReport> {
                 holder_pid: link.pid,
                 at_ms: *at_ms,
                 folders: report.folders.clone(),
+                unlinked: report.unlinked.clone(),
             })
         })
         .collect()
@@ -339,9 +409,12 @@ fn poisoned(reports: &[HolderPrivacyReport]) -> Vec<Target> {
     targets
 }
 
+/// Bundle-identifier shape: reverse-DNS tokens. The dot rules out linker
+/// identifiers like `herdr_core-<hash>` that ad-hoc signed binaries carry;
+/// feeding one of those to `tccutil reset` would reset nothing real.
 fn valid_client(client: &str) -> bool {
-    !client.is_empty()
-        && client.len() <= 256
+    client.len() <= 256
+        && client.contains('.')
         && client.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
@@ -376,12 +449,14 @@ async fn reset_one(service: String, client: String) -> PrivacyResetResult {
     PrivacyResetResult { service, client, ok: error.is_none(), error }
 }
 
-fn target_folders(targets: &[Target]) -> Vec<PrivacyFolder> {
-    let mut folders = BTreeMap::new();
+/// Verification coverage after a reset, scoped to the holders that own each
+/// poisoned folder — never a broadcast to unrelated holders.
+fn target_plan(targets: &[Target]) -> BTreeMap<String, Vec<PrivacyFolder>> {
+    let mut plan: BTreeMap<String, BTreeMap<String, PrivacyFolder>> = BTreeMap::new();
     for target in targets {
-        folders.entry(target.folder.key.clone()).or_insert_with(|| target.folder.clone());
+        plan.entry(target.holder.clone()).or_default().insert(target.folder.key.clone(), target.folder.clone());
     }
-    folders.into_values().collect()
+    plan.into_iter().map(|(holder, folders)| (holder, folders.into_values().collect())).collect()
 }
 
 fn recovered(targets: &[Target], after: &[HolderPrivacyReport]) -> bool {
@@ -437,7 +512,7 @@ async fn heal_after_probe(core: &Arc<Core>, before: Vec<HolderPrivacyReport>) ->
     }
 
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let after = probe_folders(core, target_folders(&targets)).await.map_err(|error| {
+    let after = probe_planned(core, target_plan(&targets), false).await.map_err(|error| {
         RpcError::new(
             "unavailable",
             format!("privacy access was reset, but verification failed: {}", error.message),
@@ -448,63 +523,35 @@ async fn heal_after_probe(core: &Arc<Core>, before: Vec<HolderPrivacyReport>) ->
 }
 
 /// Verify the fingerprint, reset only the observed poisoned folder services,
-/// then verify again in the same holder privacy context.
+/// then verify again in the same holder privacy context. One heal at a time:
+/// an overlapping reset can remove the grant the person just approved.
 pub async fn heal(core: &Arc<Core>) -> Result<PrivacyHealResult, RpcError> {
     if !crate::platform::privacy_supported() {
         return Err(RpcError::new("unavailable", "macOS privacy recovery is supported only on macOS", ""));
     }
+    let Ok(_in_flight) = core.privacy_heal.try_lock() else {
+        return Err(RpcError::new(
+            "unavailable",
+            "a macOS privacy heal is already running",
+            "wait for it; a permission prompt may be holding it",
+        ));
+    };
     let before = probe(core).await?;
     heal_after_probe(core, before).await
 }
 
 impl Core {
     /// Probe on a slow timer. The probe itself is a directory listing; only an
-    /// EPERM there triggers the one-file write/read fingerprint check.
+    /// EPERM there triggers the one-file write/read fingerprint check. The
+    /// first round waits a little so the foreground observer can settle.
     pub async fn watch_privacy(self: Arc<Self>) {
         if !crate::platform::privacy_supported() {
             return;
         }
+        tokio::time::sleep(Duration::from_secs(15)).await;
         loop {
-            if let Ok(reports) = probe(&self).await {
-                self.maybe_auto_heal(reports).await;
-            }
+            let _ = probe(&self).await;
             tokio::time::sleep(PROBE_INTERVAL).await;
-        }
-    }
-
-    async fn maybe_auto_heal(self: &Arc<Self>, reports: Vec<HolderPrivacyReport>) {
-        if !self.settings().tcc_auto_heal.unwrap_or(false) {
-            return;
-        }
-        let now = Instant::now();
-        let mut due = Vec::new();
-        {
-            let mut st = self.lock();
-            for report in &reports {
-                for folder in report.folders.iter().filter(|folder| folder.access == PrivacyAccess::Poisoned) {
-                    let key = format!("{}:{}", report.holder, folder.folder.key);
-                    let due_at =
-                        st.privacy.auto_healed.get(&key).is_none_or(|at| now.duration_since(*at) >= AUTO_HEAL_GAP);
-                    if due_at {
-                        due.push((key, folder.folder.path.clone()));
-                    }
-                }
-            }
-            for (key, _) in &due {
-                st.privacy.auto_healed.insert(key.clone(), now);
-            }
-        }
-        if due.is_empty() {
-            return;
-        }
-        let folders = due.iter().map(|(_, path)| path.as_str()).collect::<Vec<_>>().join(", ");
-        let _ = writeln!(std::io::stderr(), "core: attempting configured macOS privacy auto-heal for {folders}");
-        match heal_after_probe(self, reports).await {
-            Ok(result) if result.recovered => eprintln!("core: macOS privacy auto-heal recovered access"),
-            Ok(_) => {
-                eprintln!("core: macOS privacy auto-heal reset access; verification is waiting for a grant or prompt")
-            }
-            Err(error) => eprintln!("core: macOS privacy auto-heal failed: {}", error.message),
         }
     }
 }
@@ -512,6 +559,30 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn folder(key: &str) -> PrivacyFolder {
+        PrivacyFolder { key: key.into(), path: format!("/home/alice/{key}"), service: format!("Service{}", key) }
+    }
+
+    fn folder_report(key: &str, access: PrivacyAccess) -> PrivacyFolderReport {
+        PrivacyFolderReport { folder: folder(key), access, detail: None }
+    }
+
+    fn answer(folders: Vec<PrivacyFolderReport>) -> PrivacyReport {
+        PrivacyReport { folders, unlinked: Vec::new() }
+    }
+
+    fn holder_report(folders: Vec<PrivacyFolderReport>) -> HolderPrivacyReport {
+        HolderPrivacyReport { holder: "h1".into(), holder_pid: 10, at_ms: 1, folders, unlinked: Vec::new() }
+    }
+
+    fn access_of(st: &State, key: &str) -> Option<PrivacyAccess> {
+        st.privacy
+            .latest
+            .get("h1")
+            .and_then(|(_, _, report)| report.folders.iter().find(|folder| folder.folder.key == key))
+            .map(|folder| folder.access)
+    }
 
     #[test]
     fn protected_folders_are_matched_from_nested_and_unrelated_cwds() {
@@ -529,11 +600,101 @@ mod tests {
     }
 
     #[test]
+    fn probe_plans_scope_folders_to_the_holder_whose_terminals_use_them() {
+        let mut st = State::default();
+        let mut reg = crate::terminals::Registry::default();
+        for (cwd, holder) in [("/home/alice/Documents", "h1"), ("/home/alice/Downloads", "h2"), ("/tmp", "h2")] {
+            let id = reg
+                .create(
+                    crate::terminals::NewTerminal { argv: vec!["sh".into()], cwd: cwd.into(), ..Default::default() },
+                    0,
+                )
+                .unwrap();
+            reg.terminals.get_mut(&id).unwrap().holder = Some(holder.into());
+        }
+        st.reg = reg;
+        let grouped = cwds_by_holder(&st);
+        assert_eq!(grouped.len(), 2);
+        assert!(grouped["h1"].iter().any(|cwd| cwd.contains("Documents")));
+        assert!(!grouped["h1"].iter().any(|cwd| cwd.contains("Downloads")));
+        assert!(grouped["h2"].iter().any(|cwd| cwd.contains("Downloads")));
+    }
+
+    #[test]
     fn tcc_clients_are_reverse_dns_like_tokens() {
         assert!(valid_client("dev.herdr.core") && valid_client("com.mitchellh.ghostty"));
-        for bad in ["", "dev herdr core", "dev.herdr.core;rm", "dev/herdr/core", "dev.herdr.core\n"] {
+        for bad in [
+            "",
+            "dev herdr core",
+            "dev.herdr.core;rm",
+            "dev/herdr/core",
+            "dev.herdr.core\n",
+            // Linker identifiers of ad-hoc signed binaries have no dot.
+            "aout",
+            "herdr_core-629c69bcddc1771c",
+        ] {
             assert!(!valid_client(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn targeted_reports_merge_per_folder_instead_of_replacing() {
+        let mut st = State::default();
+        report(
+            &mut st,
+            "h1",
+            1,
+            answer(vec![
+                folder_report("downloads", PrivacyAccess::Poisoned),
+                folder_report("documents", PrivacyAccess::Poisoned),
+            ]),
+        );
+        // Verification after a reset covers only the reset folder; the rest of
+        // the holder's state must survive it.
+        report(&mut st, "h1", 2, answer(vec![folder_report("downloads", PrivacyAccess::Accessible)]));
+        assert_eq!(access_of(&st, "downloads"), Some(PrivacyAccess::Accessible));
+        assert_eq!(access_of(&st, "documents"), Some(PrivacyAccess::Poisoned));
+    }
+
+    #[test]
+    fn full_reports_drop_folders_no_longer_in_use() {
+        let mut st = State::default();
+        report(
+            &mut st,
+            "h1",
+            1,
+            answer(vec![
+                folder_report("downloads", PrivacyAccess::Poisoned),
+                folder_report("documents", PrivacyAccess::Poisoned),
+            ]),
+        );
+        let (tx, _rx) = oneshot::channel();
+        st.privacy.waiting.insert(("h1".into(), 2), PendingProbe { answer: tx, full: true });
+        report(&mut st, "h1", 2, answer(vec![folder_report("documents", PrivacyAccess::Accessible)]));
+        assert_eq!(access_of(&st, "downloads"), None);
+        assert_eq!(access_of(&st, "documents"), Some(PrivacyAccess::Accessible));
+    }
+
+    #[test]
+    fn stale_reports_never_overwrite_newer_state_but_still_answer() {
+        let mut st = State::default();
+        report(&mut st, "h1", 5, answer(vec![folder_report("downloads", PrivacyAccess::Accessible)]));
+        let (tx, rx) = oneshot::channel();
+        st.privacy.waiting.insert(("h1".into(), 3), PendingProbe { answer: tx, full: true });
+        report(&mut st, "h1", 3, answer(vec![folder_report("downloads", PrivacyAccess::Poisoned)]));
+        assert_eq!(access_of(&st, "downloads"), Some(PrivacyAccess::Accessible));
+        assert!(rx.try_recv().is_ok(), "the waiter still gets its answer");
+        assert!(st.privacy.waiting.is_empty());
+    }
+
+    #[test]
+    fn remove_holder_forgets_its_state_and_probes() {
+        let mut st = State::default();
+        report(&mut st, "h1", 1, answer(vec![folder_report("downloads", PrivacyAccess::Poisoned)]));
+        let (tx, _rx) = oneshot::channel();
+        st.privacy.waiting.insert(("h1".into(), 2), PendingProbe { answer: tx, full: true });
+        remove_holder(&mut st, "h1");
+        assert!(st.privacy.latest.is_empty() && st.privacy.waiting.is_empty());
     }
 
     #[test]
@@ -545,11 +706,23 @@ mod tests {
         };
         let target = Target { holder: "h1".into(), holder_pid: 10, folder: folder.clone() };
         let mut report = PrivacyFolderReport { folder, access: PrivacyAccess::Denied, detail: None };
-        let after =
-            vec![HolderPrivacyReport { holder: "h1".into(), holder_pid: 10, at_ms: 1, folders: vec![report.clone()] }];
+        let after = vec![holder_report(vec![report.clone()])];
         assert!(!recovered(&[target.clone()], &after));
         report.access = PrivacyAccess::Accessible;
-        let after = vec![HolderPrivacyReport { holder: "h1".into(), holder_pid: 10, at_ms: 1, folders: vec![report] }];
+        let after = vec![holder_report(vec![report])];
         assert!(recovered(&[target], &after));
+    }
+
+    #[test]
+    fn verification_plans_group_target_folders_by_holder() {
+        let targets = vec![
+            Target { holder: "h1".into(), holder_pid: 10, folder: folder("downloads") },
+            Target { holder: "h1".into(), holder_pid: 10, folder: folder("documents") },
+            Target { holder: "h2".into(), holder_pid: 20, folder: folder("downloads") },
+        ];
+        let plan = target_plan(&targets);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan["h1"].len(), 2);
+        assert_eq!(plan["h2"].len(), 1);
     }
 }

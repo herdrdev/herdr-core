@@ -86,7 +86,7 @@ methods! { Ctx<'_>;
         "Planned restart (e.g. after an update): screens are saved, programs keep running, the next core adopts them.",
         errors ["invalid_params"];
     "server.privacy_heal" => server_privacy_heal, Empty => crate::privacy::PrivacyHealResult,
-        "macOS only: probe protected-folder access in holder context, reset only the exact poisoned kernel TCC-cache fingerprint with tccutil, then verify. A plain denial is never reset; access may prompt the person.",
+        "macOS only: probe protected-folder access in holder context, reset the observed poisoned kernel TCC-cache fingerprint with tccutil, then verify. The fingerprint cannot be told apart from a deliberate denial, so run this only when you mean the access: resetting removes the grant and macOS prompts again.",
         errors ["unavailable", "config"];
     "home.status" => home_status, Empty => HomeStatusResult,
         "This core's Home enrollment, control connection state, and local blocks.",

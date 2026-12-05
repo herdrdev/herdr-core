@@ -644,6 +644,25 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                     poisoned.join(", ")
                 ));
             }
+            let mut unlinked: Vec<String> = r["privacy"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|holder| holder["unlinked"].as_array().into_iter().flatten())
+                .filter_map(|process| {
+                    let pid = process["pid"].as_u64()?;
+                    let name = process["name"].as_str().unwrap_or("?");
+                    Some(format!("{name} (pid {pid})"))
+                })
+                .collect();
+            unlinked.sort_unstable();
+            unlinked.dedup();
+            if !unlinked.is_empty() {
+                human.push_str(&format!(
+                    "\nwarning: {} still run a deleted executable; restart their terminals — they re-poison the macOS privacy cache",
+                    unlinked.join(", ")
+                ));
+            }
             Out { json: r, human }
         }
         Cmd::Server { action: ServerCmd::Heal } => {
