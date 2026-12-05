@@ -279,6 +279,8 @@ paths start at your current folder. Prefer explicit paths for remote work.
 - `blocked` means a person is needed (permission or a question): read the
   screen and ask your user. `send` refuses unless `--force`; don't use it to
   bypass a permission decision. `error`: read why, then send or kill.
+- `send --if idle|working|done` types only while the status is exactly that;
+  otherwise it types nothing (`status_mismatch`). `blocked` still needs `--force`.
 - A command or app starting a stopped core uses the platform's default
   environment for new terminals, kept shells and exec. On Linux and macOS,
   the core captures exports from the non-interactive login shell in HOME,
