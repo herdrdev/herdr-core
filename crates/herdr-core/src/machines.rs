@@ -34,6 +34,9 @@ pub struct Machine {
     pub temporary: bool,
     /// The hc session there (null: its default).
     pub session: Option<String>,
+    /// Most recently observed process nonce, used to distinguish another SSH route from a copied disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
     /// The other core's permanent id.
     pub id: String,
     /// What that core calls itself (its hostname).
@@ -49,6 +52,11 @@ pub struct Machine {
 }
 
 impl Machine {
+    /// Local connection state belongs to a route, while grants and the handshake use the core id.
+    pub(crate) fn route_key(&self) -> String {
+        if self.is_home() || self.via { self.id.clone() } else { format!("ssh:{}:{}", self.id, self.target) }
+    }
+
     pub fn is_home(&self) -> bool {
         !self.via && crate::home::is_target(&self.target)
     }

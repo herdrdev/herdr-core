@@ -215,6 +215,9 @@ On Windows, `--via` is a program and its arguments (CommandLineToArgvW split,
 no shell), with the remote line appended as one argument, no console window;
 Unix stays an sh line. For WSL: `hc machine add --via 'wsl.exe -d Ubuntu -e sh -c' --name wsl`.
 
+For a core with LAN and VPN addresses, add each SSH target with its own
+`--name` and select the route with `--on <name>`. Both names reach its terminals.
+
 A machine whose SSH login fails shows `needs_login` and retries slowly (up to
 every 10 minutes); `hc machine login <name>` in a terminal reconnects now.
 

@@ -28,7 +28,7 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
         .lock()
         .relayed
         .iter()
-        .filter(|(_, r)| r.machine == m.id && !Arc::ptr_eq(&r.line, &line))
+        .filter(|(_, r)| r.machine == m.route_key() && !Arc::ptr_eq(&r.line, &line))
         .map(|(k, r)| (*k, r.active_at, r.params["size_control"] == true))
         .collect();
     // Negotiated passive attaches preserve the existing leader on a tie.
@@ -166,7 +166,7 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
                 line,
                 there,
                 conn: conn.clone(),
-                machine: m.id.clone(),
+                machine: m.route_key(),
                 terminal: r["terminal"]["address"]
                     .as_str()
                     .or_else(|| params["terminal"].as_str())

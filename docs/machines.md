@@ -68,31 +68,17 @@ Sessions separate terminals and state, not permissions. See [security](security.
 
 ## Reach the same core from two networks
 
-A machine entry points to one core and its terminals. If a laptop is reachable
-over both LAN and VPN, adding both addresses separately will report a duplicate
-core. Keep one machine entry and use its SSH alias to select the route.
+Give each SSH address its own name. Both entries reach the same terminals.
 
-For example, configure a single SSH alias and choose the LAN endpoint when its SSH port can be reached:
-
-```sshconfig
-Match originalhost laptop exec "nc -z -w 2 192.0.2.20 22"
-  HostName 192.0.2.20
-
-Host laptop
-  HostName 198.51.100.20
-  User me
-  HostKeyAlias laptop
+```sh
+hc machine add me@192.0.2.20 --name laptop-lan
+hc machine add me@198.51.100.20 --name laptop-vpn
+hc run --on laptop-vpn --bg 'sleep 60'
 ```
 
-Replace the example addresses and user with yours. The first matching
-`HostName` wins, so keep the `Match` block above the fallback. The probe
-requires an installed `nc` with `-z` and `-w` support. Both endpoints
-must present the same SSH host key, which SSH checks under `laptop`.
-
-Add the alias once with `hc machine add laptop`. The next SSH connection
-evaluates the route again. The TCP probe only checks whether it can open
-a connection to the LAN port. It won't retry over VPN if the port is
-reachable but the SSH handshake fails.
+Choose the route by name. Each entry has its own connection status and can be
+removed separately. Adding the second address requires both cores to support
+this feature and the first entry to have seen the current remote core process.
 
 ## Use another way in
 

@@ -216,6 +216,7 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
     }
     let (keeps_running_after_logout, logout_linger_user) = crate::platform::logout_linger();
     Ok(HelloResult {
+        instance: core.instance.clone(),
         generation: GENERATION,
         version: version(),
         core: core.info.clone(),
@@ -691,6 +692,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
         session: p.session,
         id,
         host: text("name"),
+        instance: hello["instance"].as_str().filter(|s| !s.is_empty()).map(String::from),
         version: hello["version"].as_str().unwrap_or_default().into(),
         keeps_running_after_logout: hello["keeps_running_after_logout"].as_bool(),
         logout_linger_user: hello["logout_linger_user"].as_str().map(String::from),
@@ -699,26 +701,34 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
         return Err(RpcError::invalid_params(format!("{} is this core", machine.target))
             .with_hint("add another machine, or another --session"));
     }
-    if let Some(m) = st.machines.iter().find(|m| m.id == machine.id) {
-        // Reached another way yet the same core: a copy of that machine's disk
-        // whose system kept its machine id (some container images).
-        if (m.target.as_str(), m.via) != (machine.target.as_str(), machine.via) {
-            return Err(RpcError::new(
-                "already_added",
-                format!("{} answers as {}'s core: it looks like a copy of {}", machine.target, m.name, m.name),
-                "on the copy, stop hc and delete its core.json in hc's state folder, then add it again",
-            ));
-        }
+    let mut existing = st.machines.iter().filter(|m| m.id == machine.id);
+    if let Some(m) = existing.clone().find(|m| m.target == machine.target && m.via == via) {
         return Err(RpcError::new(
             "already_added",
             format!("that core is already added as {}", m.name),
             format!("rename it: hc machine rename {} <name>", m.name),
         ));
     }
+    if let Some(first) = existing.clone().next() {
+        let same_process =
+            machine.instance.is_some() && existing.any(|m| !m.is_home() && !m.via && m.instance == machine.instance);
+        if via || !same_process || p.name.is_none() {
+            let hint = if same_process && !via {
+                "give the additional SSH address its own --name"
+            } else {
+                "for another SSH address, update both cores and reconnect the existing route before adding it"
+            };
+            return Err(RpcError::new(
+                "already_added",
+                format!("{} answers as {}'s core", machine.target, first.name),
+                hint,
+            ));
+        }
+    }
     st.machines.push(machine.clone());
     crate::machines::save(&core.paths.state, &st.machines);
     drop(st);
-    crate::remote::keep_up(core.core, machine.id.clone());
+    crate::remote::keep_up(core.core, machine.route_key());
     if let Some(home) = core.home() {
         home.sync_machines(core.core);
     }
@@ -772,10 +782,10 @@ async fn machine_connect(core: Ctx<'_>, p: MachineParams) -> Result<crate::remot
             .cloned()
             .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?
     };
-    let connected = matches!(core.lock().lines.get(&m.id), Some(crate::remote::LineState::Connected(_)));
+    let connected = matches!(core.lock().lines.get(&m.route_key()), Some(crate::remote::LineState::Connected(_)));
     if !connected {
-        crate::remote::keep_up(core.core, m.id.clone());
-        crate::remote::dialed(core, &m.id).await;
+        crate::remote::keep_up(core.core, m.route_key());
+        crate::remote::dialed(core, &m.route_key()).await;
     }
     Ok(crate::remote::view(&core.lock(), &m))
 }
@@ -793,7 +803,7 @@ async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::
     if p.new_name != p.machine {
         free_name(core, &st, &p.new_name)?;
     }
-    let id = st.machines[i].id.clone();
+    let id = st.machines[i].route_key();
     st.machines[i].name = p.new_name.clone();
     if p.new_name != p.machine {
         crate::remote::rename_mirror(core, &mut st, &id, &p.machine, &p.new_name);
@@ -813,7 +823,7 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
         return Err(RpcError::new("denied", "this machine is a member of the Home", "hc home rm"));
     }
     let gone = st.machines.remove(i);
-    crate::remote::forget(core, &mut st, &gone.id);
+    crate::remote::forget(core, &mut st, &gone.route_key());
     crate::machines::save(&core.paths.state, &st.machines);
     let last_on_target = !st.machines.iter().any(|m| m.target == gone.target);
     drop(st);

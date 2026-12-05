@@ -36,7 +36,7 @@ pub(crate) fn forget_home_peers(core: &Core, st: &mut State, permitted: &std::co
     }
     for id in removed {
         st.peers.remove(&id);
-        if let Some((_, line)) = st.peer_lines.remove(&id) {
+        for (_, line) in st.peer_lines.remove(&id).unwrap_or_default() {
             line.close();
         }
     }

@@ -56,15 +56,27 @@ pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) -> bool {
         || st.machines.iter().any(|m| m.name == name)
         || st.peers.iter().any(|(other, p)| other != id && p.name == name);
     let peer = st.peers.entry(id.into()).or_default();
+    let ssh = !peer.home && !conn.home;
     peer.home = conn.home;
     peer.name = if taken { id.into() } else { name };
     peer.calls_me = hello["calls_you"].as_str().unwrap_or(&core.info.name).into();
     for message in std::mem::take(&mut peer.outbox) {
         line.message(&message);
     }
-    if let Some((_, old)) = st.peer_lines.insert(id.into(), (conn_key(conn), line)) {
-        old.close();
-    }
+    let lines = st.peer_lines.entry(id.into()).or_default();
+    lines.retain(|(_, old)| {
+        let keep = ssh
+            && line.instance.is_some()
+            && line.instance == old.instance
+            && line.calls_me.is_some()
+            && old.calls_me.is_some()
+            && line.calls_me != old.calls_me;
+        if !keep {
+            old.close();
+        }
+        keep
+    });
+    lines.push((conn_key(conn), line));
     save_peers(core, &st);
     true
 }
@@ -74,7 +86,11 @@ pub fn from_peer(core: &Core, conn: Option<&Arc<Conn>>, mut params: Value) -> Va
     let Some(conn) = conn else { return params };
     let st = core.lock();
     let key = conn_key(conn);
-    let Some((id, (_, line))) = st.peer_lines.iter().find(|(_, (k, _))| *k == key) else { return params };
+    let Some((id, (_, line))) =
+        st.peer_lines.iter().find_map(|(id, lines)| lines.iter().find(|(k, _)| *k == key).map(|entry| (id, entry)))
+    else {
+        return params;
+    };
     negotiate_size(line, &mut params);
     if let (Some(rest), Some(peer)) =
         (params["caller"].as_str().and_then(|c| c.strip_prefix(&format!("{id}/"))), st.peers.get(id))
@@ -87,23 +103,26 @@ pub fn from_peer(core: &Core, conn: Option<&Arc<Conn>>, mut params: Value) -> Va
 /// Whether `conn` is a core that dialed in.
 pub fn is_peer(core: &Core, conn: &Arc<Conn>) -> bool {
     let key = conn_key(conn);
-    core.lock().peer_lines.values().any(|(k, _)| *k == key)
+    core.lock().peer_lines.values().flatten().any(|(k, _)| *k == key)
 }
 
 pub fn peer_left(core: &Core, conn: &Arc<Conn>) {
     let key = conn_key(conn);
-    core.lock().peer_lines.retain(|_, (k, line)| {
-        if *k == key {
-            line.close();
-        }
-        *k != key
+    core.lock().peer_lines.retain(|_, lines| {
+        lines.retain(|(k, line)| {
+            if *k == key {
+                line.close();
+            }
+            *k != key
+        });
+        !lines.is_empty()
     });
 }
 
 /// A reply from a peer to one of our calls. False: not a peer's connection.
 pub fn reply_in(core: &Core, conn: &Arc<Conn>, reply: Value) -> bool {
     let key = conn_key(conn);
-    let line = core.lock().peer_lines.values().find(|(k, _)| *k == key).map(|(_, l)| l.clone());
+    let line = core.lock().peer_lines.values().flatten().find(|(k, _)| *k == key).map(|(_, l)| l.clone());
     line.map(|l| l.take_reply(reply)).is_some()
 }
 
@@ -113,7 +132,7 @@ pub fn tell_peer(core: &Core, st: &mut State, parent: &str, notes: &[String]) {
     let Some(id) = st.peers.iter().find(|(id, p)| *id == prefix || p.name == prefix).map(|(id, _)| id.clone()) else {
         return;
     };
-    let line = st.peer_lines.get(&id).map(|(_, l)| l.clone());
+    let line = st.peer_lines.get(&id).and_then(|lines| lines.last()).map(|(_, l)| l.clone());
     let batch;
     let notes = if st.peers[&id].home {
         notes
@@ -147,7 +166,7 @@ pub fn orphaned_afar(core: &Core, st: &mut State, parent: u32) {
         .machines
         .iter()
         .filter(|m| crate::remote::grant_key(home_id, m).is_some_and(|k| afar.contains(&k)))
-        .map(|m| m.id.clone())
+        .map(Machine::route_key)
         .collect();
     for id in targets {
         match st.lines.get(&id) {
@@ -165,7 +184,7 @@ pub async fn orphaned(core: &Arc<Core>, conn: Option<&Arc<Conn>>, params: &Value
     let caller = conn.map(conn_key).ok_or_else(denied)?;
     let kids: Vec<u32> = {
         let mut st = core.lock();
-        if st.peer_lines.get(id).is_none_or(|(key, _)| *key != caller) {
+        if st.peer_lines.get(id).is_none_or(|lines| !lines.iter().any(|(key, _)| *key == caller)) {
             return Err(denied());
         }
         let peer = st.peers.get(id).ok_or_else(denied)?;
@@ -305,9 +324,9 @@ pub async fn dialed(core: &Core, id: &str) {
 
 /// The open line to `m` (waiting while it is first dialed), or why there is none.
 pub(super) async fn line(core: &Core, m: &Machine) -> Result<Arc<Line>, RpcError> {
-    dialed(core, &m.id).await;
+    dialed(core, &m.route_key()).await;
     let st = core.lock();
-    match st.lines.get(&m.id) {
+    match st.lines.get(&m.route_key()) {
         Some(LineState::Connected(line)) => Ok(line.clone()),
         Some(LineState::NeedsLogin { .. }) => Err(RpcError::new(
             "unavailable",
@@ -379,13 +398,15 @@ async fn forward_waiting(core: &Core, m: &Machine, method: &str, mut params: Val
     let caller = params["caller"].clone();
     let mut target = params["terminal"].as_str().map(String::from);
     loop {
-        if tokio::time::Instant::now() >= deadline || !core.lock().machines.iter().any(|x| x.id == m.id) {
+        if tokio::time::Instant::now() >= deadline
+            || !core.lock().machines.iter().any(|x| x.route_key() == m.route_key())
+        {
             return Err(first);
         }
         tokio::select! {
             biased;
             () = crate::server::request_cancelled() => return Err(crate::server::cancelled()),
-            () = dialed(core, &m.id) => {}
+            () = dialed(core, &m.route_key()) => {}
         }
         if line(core, m).await.is_err() {
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -439,10 +460,10 @@ pub async fn forward_to(core: &Core, to: &To, method: &str, params: Value) -> Re
     match to {
         To::Machine(m) => forward(core, m, method, params).await,
         To::Peer { id, name } => {
-            let found = core.lock().peer_lines.get(id).map(|(_, l)| l.clone());
+            let found = core.lock().peer_lines.get(id).and_then(|lines| lines.last()).map(|(_, l)| l.clone());
             let line = found
                 .ok_or_else(|| RpcError::new("unavailable", format!("{name} is not connected"), "try again later"))?;
-            let calls_me = core.lock().peers.get(id).map(|p| p.calls_me.clone()).unwrap_or_default();
+            let calls_me = line.calls_me.as_deref().unwrap_or(&core.info.name);
             // Reverse calls have no incoming heartbeat monitor: leave room for
             // a walked-away draft, but still bound a stuck peer. Its config may
             // differ: never shorten the default allowance using our local cap.
@@ -456,7 +477,7 @@ pub async fn forward_to(core: &Core, to: &To, method: &str, params: Value) -> Re
             };
             let deadline = deadline_for(core, method, &params) + draft;
             let reply = line.call(name, method, params, deadline).await?;
-            Ok(if method.starts_with("doc.") { reply } else { localize(core, name, &[calls_me.as_str()], reply) })
+            Ok(if method.starts_with("doc.") { reply } else { localize(core, name, &[calls_me], reply) })
         }
     }
 }
