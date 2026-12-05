@@ -709,7 +709,7 @@ mod tests {
         let target = Target { holder: "h1".into(), holder_pid: 10, folder: folder.clone() };
         let mut report = PrivacyFolderReport { folder, access: PrivacyAccess::Denied, detail: None };
         let after = vec![holder_report(vec![report.clone()])];
-        assert!(!recovered(&[target.clone()], &after));
+        assert!(!recovered(std::slice::from_ref(&target), &after));
         report.access = PrivacyAccess::Accessible;
         let after = vec![holder_report(vec![report])];
         assert!(recovered(&[target], &after));

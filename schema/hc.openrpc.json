@@ -425,6 +425,12 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "unlinked": {
+            "items": {
+              "$ref": "#/components/schemas/UnlinkedProcess"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -887,7 +893,7 @@
           },
           {
             "const": "poisoned",
-            "description": "The exact kernel-cache fingerprint: listing fails with EPERM while\nstat succeeds and a newly-created file can be written and read back.",
+            "description": "The kernel-cache fingerprint: listing fails with EPERM while stat\nsucceeds and a newly-created file can be written and read back. A\ndeliberate \"Don't Allow\" can present the same fingerprint at the\nsyscall level (fresh files punch through a folder denial), so only\nthe person knows which one it is — resetting is always their call.",
             "type": "string"
           },
           {
@@ -1798,6 +1804,32 @@
         ],
         "type": "object"
       },
+      "UnlinkedProcess": {
+        "description": "A live descendant of the holder whose executable file is gone. macOS\ncannot build its TCC attribution chain, which is what re-poisons the\nkernel cache right after a recovery (herdr-core#508). The fix is not a\nreset: restart the terminal that runs it.",
+        "properties": {
+          "executable": {
+            "description": "Its last executable path, when the kernel still resolves one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The process name even when its path is already unresolvable.",
+            "type": "string"
+          },
+          "pid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pid",
+          "name"
+        ],
+        "type": "object"
+      },
       "WaitResult": {
         "properties": {
           "children": {
@@ -2030,7 +2062,7 @@
       }
     },
     {
-      "description": "macOS only: probe protected-folder access in holder context, reset only the exact poisoned kernel TCC-cache fingerprint with tccutil, then verify. A plain denial is never reset; access may prompt the person.",
+      "description": "macOS only: probe protected-folder access in holder context, reset the observed poisoned kernel TCC-cache fingerprint with tccutil, then verify. The fingerprint cannot be told apart from a deliberate denial, so run this only when you mean the access: resetting removes the grant and macOS prompts again.",
       "errors": [
         {
           "code": -32000,
