@@ -36,7 +36,7 @@ env:
 
 jobs:
   # Fast formatting/advisory checks and Windows clippy from Linux
-  # (zig stubbed: type-checking needs no libghostty-vt).
+  # (type-checking needs no libghostty-vt, but ring builds C code).
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -47,8 +47,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: clippy, rustfmt
+          components: clippy, rustfmt, llvm-tools
           targets: x86_64-pc-windows-msvc
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: lint
@@ -59,10 +62,15 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           command: check
-      - run: mkdir -p vendor/ghostty
+      - run: git submodule update --init --depth 1 vendor/ghostty
+      - run: |
+          echo "$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin" >> "$GITHUB_PATH"
       - run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
         env:
           ZIG: ${{ github.workspace }}/scripts/zig-stub.sh
+          CC_x86_64_pc_windows_msvc: ${{ github.workspace }}/scripts/zig-cc-cross.sh
+          AR_x86_64_pc_windows_msvc: llvm-ar
+          AWS_LC_SYS_PREBUILT_NASM: "1"
 
   test:
     strategy:
@@ -78,6 +86,8 @@ jobs:
           - { os: windows, runner: windows-2022, target: x86_64-pc-windows-msvc, threads: 2 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    env:
+      CC_x86_64_unknown_linux_musl: ${{ github.workspace }}/scripts/zig-cc-cross.sh
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,7 +124,7 @@ jobs:
               name=$(basename "$t" .rs)
               [ "$name" = stitch ] || only+=(--test "$name")
             done
-            only+=(--lib --bins)
+            only+=(--lib --bins --test home)
           fi
           cargo test --locked --no-fail-fast --target ${{ matrix.target }} "${only[@]}" -- --test-threads ${{ matrix.threads }}
 

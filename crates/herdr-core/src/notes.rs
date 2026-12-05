@@ -51,11 +51,22 @@ fn last_lines(text: &str) -> Vec<String> {
     lines
 }
 
-/// A parent can take a note: a live agent not on a dialog (typing could answer
-/// it), with a program to type into. A working agent takes typed text as a
-/// message, like any steer.
-fn can_take_note(t: &Terminal) -> bool {
-    t.is_live() && t.reported && !blocked(t) && t.check_program().is_ok()
+/// A parent can take a note: a live agent with current status, not on a dialog
+/// (typing could answer it), with a program to type into. Never relies on the
+/// sticky `reported` flag, which stays true after an agent exits back to a shell.
+pub(crate) fn can_take_note(t: &Terminal) -> bool {
+    t.is_live() && t.status.is_some() && !blocked(t) && t.check_program().is_ok()
+}
+
+/// A queued remote note for a local parent terminal.
+/// Retained in `State.afar_notes` until delivered or pruned so total queued + in-flight
+/// notes stay bounded at `MAX_AFAR_NOTES_PER_PARENT`.
+#[derive(Clone)]
+pub struct AfarNote {
+    pub seq: u64,
+    pub text: String,
+    pub grant: String,
+    pub(crate) peer: Option<crate::home::Peer>,
 }
 
 /// `t7 reviewer`: address, then name or template.
@@ -66,11 +77,42 @@ pub fn who(t: &Terminal) -> String {
     }
 }
 
+/// Keeps the trailing lines that fit in `budget` bytes (trimming from the front
+/// so the final diagnostic survives). If even the last line alone exceeds `budget`,
+/// keeps its valid UTF-8 suffix.
+fn fit_tail_lines(lines: &[String], budget: usize) -> Vec<&str> {
+    if lines.is_empty() || budget == 0 {
+        return Vec::new();
+    }
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for line in lines.iter().rev() {
+        let sep = usize::from(!kept.is_empty());
+        if used + sep + line.len() <= budget {
+            kept.push(line.as_str());
+            used += sep + line.len();
+        } else {
+            if kept.is_empty() {
+                let mut start = line.len().saturating_sub(budget);
+                while start < line.len() && !line.is_char_boundary(start) {
+                    start += 1;
+                }
+                if start < line.len() {
+                    kept.push(&line[start..]);
+                }
+            }
+            break;
+        }
+    }
+    kept.reverse();
+    kept
+}
+
 /// What a child can't say itself: it is blocked, it hit an error, or it is
 /// gone. Everything else it reports with hc send. `address`: the child as
 /// its parent calls it (`rohan/t7` from another machine). `last`: the last
 /// lines of a plain program that ended, shown before where to read more.
-fn note(t: &Terminal, address: &str, last: &[String]) -> String {
+fn note(t: &Terminal, address: &str, last: &[String], max_bytes: Option<usize>) -> String {
     let status = t.status.as_ref();
     let (what, look) = if blocked(t) {
         let kind = status.and_then(|s| s.kind.as_deref()).unwrap_or("waiting");
@@ -89,16 +131,25 @@ fn note(t: &Terminal, address: &str, last: &[String]) -> String {
         (format!("exited ({how})"), "Read")
     };
     let name = t.name.as_ref().or(t.template.as_ref()).map(|n| format!(" {n}")).unwrap_or_default();
-    let gap = match last.is_empty() {
-        true => ". ".to_string(),
-        false => format!(". Last lines:\n{}\n", last.join("\n")),
+    let head = format!("<hc>{address}{name} {what}");
+    let tail = format!("{look}: hc read {address}</hc>");
+    let kept: Vec<&str> = match max_bytes {
+        Some(limit) => {
+            let overhead = head.len() + ". Last lines:\n\n".len() + tail.len();
+            fit_tail_lines(last, limit.saturating_sub(overhead))
+        }
+        None => last.iter().map(String::as_str).collect(),
     };
-    format!("<hc>{address}{name} {what}{gap}{look}: hc read {address}</hc>")
+    if kept.is_empty() {
+        format!("{head}. {tail}")
+    } else {
+        format!("{head}. Last lines:\n{}\n{tail}", kept.join("\n"))
+    }
 }
 
 impl Core {
     /// The note about child `id`, called `address` by its parent.
-    fn note_for(&self, st: &State, id: u32, address: &str) -> String {
+    fn note_for(&self, st: &State, id: u32, address: &str, max_bytes: Option<usize>) -> String {
         let t = &st.reg.terminals[&id];
         // Any end the parent hasn't seen is news, a success too: a background
         // build that worked is what it waits to hear. A plain program's shows its last lines.
@@ -106,7 +157,7 @@ impl Core {
             true => last_lines(&self.screen_text(st, id).unwrap_or_default()),
             false => Vec::new(),
         };
-        note(t, address, &last)
+        note(t, address, &last, max_bytes)
     }
 
     /// Something notable happened to `id` (a turn ended, it got stuck, it exited).
@@ -150,7 +201,7 @@ impl Core {
         let target = st.reg.terminals.get(&to);
         // A child on another machine calling back (`rohan/t7`), not a shell there (`rohan/ppid:12`).
         if let Some(afar) = from.filter(|f| f.rsplit_once('/').is_some_and(|(_, local)| parse_id(local).is_some()))
-            && target.is_some_and(|t| t.reported)
+            && target.is_some_and(|t| t.status.is_some())
         {
             return format!("<hc from=\"{afar}\">{text}</hc>");
         }
@@ -189,14 +240,21 @@ impl Core {
                 }
                 Job::NotesAfar(parent) => {
                     let mut st = self.lock();
-                    let Some(called) = crate::remote::called_there(&st, &parent) else { continue };
+                    let Some((called, home)) = crate::remote::called_there(&st, &parent) else { continue };
                     let kids = self.unseen(&st, &parent);
                     if kids.is_empty() {
                         continue;
                     }
                     let notes: Vec<String> = kids
                         .iter()
-                        .map(|id| self.note_for(&st, *id, &format!("{called}/{}", crate::terminals::address(*id))))
+                        .map(|id| {
+                            self.note_for(
+                                &st,
+                                *id,
+                                &format!("{called}/{}", crate::terminals::address(*id)),
+                                home.then_some(crate::remote::MAX_AFAR_NOTE_BYTES),
+                            )
+                        })
                         .collect();
                     for id in &kids {
                         let t = st.reg.terminals.get_mut(id).expect("listed");
@@ -257,50 +315,85 @@ impl Core {
     }
 
     /// One batch of notes, built at typing time so stale news is dropped.
+    /// Keeps pending remote notes in `State.afar_notes` until delivered so the per-parent
+    /// cap covers in-flight retries, and drops notes whose sender peer has ended.
     async fn type_note(&self, parent: u32) -> Result<bool, RpcError> {
         let quiet = crate::config::delivery(&self.paths.config).notes_quiet.unwrap_or_else(crate::input::quiet);
-        // Notes from other machines were decided there: type them as they are.
-        let afar = self.lock().afar_notes.remove(&parent).unwrap_or_default();
         let typed = self
             .type_in(parent, quiet, true, |st, t| {
                 if !can_take_note(t) {
                     return Err(RpcError::new("busy", "the parent got busy", ""));
                 }
                 let kids = self.unseen(st, &crate::terminals::address(parent));
-                if kids.is_empty() && afar.is_empty() {
-                    return Ok((Vec::new(), Vec::new()));
-                }
                 let mut text: Vec<String> =
-                    kids.iter().map(|id| self.note_for(st, *id, &st.reg.terminals[id].address)).collect();
-                text.extend(afar.iter().cloned());
-                let bracketed = st.screens.get(&parent).is_some_and(|s| s.dec_mode(2004));
+                    kids.iter().map(|id| self.note_for(st, *id, &st.reg.terminals[id].address, None)).collect();
+                let mut delivered_seqs = Vec::new();
+                let mut stale_seqs = Vec::new();
+                if let Some(notes) = st.afar_notes.get(&parent) {
+                    for note in notes {
+                        if !t.afar.contains(&note.grant) || note.peer.as_ref().is_some_and(crate::home::Peer::is_ended)
+                        {
+                            stale_seqs.push(note.seq);
+                            continue;
+                        }
+                        text.push(note.text.clone());
+                        delivered_seqs.push(note.seq);
+                    }
+                }
+                if kids.is_empty() && delivered_seqs.is_empty() {
+                    return Ok(((Vec::new(), delivered_seqs, stale_seqs), Vec::new()));
+                }
                 let told = kids.iter().map(|id| (*id, st.reg.terminals[id].news)).collect();
+                let bracketed = st.screens.get(&parent).is_some_and(|s| s.dec_mode(2004));
                 let steps = vec![
                     Step::Write(paste(bracketed, &text.join("\n"))),
                     Step::Pause(crate::input::PASTE_GAP),
                     Step::Write(b"\r".to_vec()),
                 ];
-                Ok((told, steps))
+                Ok(((told, delivered_seqs, stale_seqs), steps))
             })
             .await;
-        let told: Vec<(u32, u64)> = match typed {
-            Ok(told) => told,
+        let (told, delivered_seqs, stale_seqs) = match typed {
+            Ok(out) => out,
             Err(e) => {
-                if !afar.is_empty() {
-                    self.lock().afar_notes.entry(parent).or_default().splice(0..0, afar);
+                {
+                    let mut st = self.lock();
+                    let afar = st.reg.terminals.get(&parent).map(|t| t.afar.clone());
+                    if let Some(queue) = st.afar_notes.get_mut(&parent) {
+                        match afar {
+                            Some(afar) => queue.retain(|n| {
+                                afar.contains(&n.grant) && !n.peer.as_ref().is_some_and(crate::home::Peer::is_ended)
+                            }),
+                            None => queue.clear(),
+                        }
+                        if queue.is_empty() {
+                            st.afar_notes.remove(&parent);
+                        }
+                    }
+                }
+                if e.kind == "busy" {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 return Err(e);
             }
         };
-        let had_afar = !afar.is_empty();
+        let sent_afar = !delivered_seqs.is_empty();
         let mut st = self.lock();
+        if (!delivered_seqs.is_empty() || !stale_seqs.is_empty())
+            && let Some(queue) = st.afar_notes.get_mut(&parent)
+        {
+            queue.retain(|n| !delivered_seqs.contains(&n.seq) && !stale_seqs.contains(&n.seq));
+            if queue.is_empty() {
+                st.afar_notes.remove(&parent);
+            }
+        }
         for (id, news) in &told {
             if let Some(t) = st.reg.terminals.get_mut(id) {
                 t.noted = t.noted.max(*news);
             }
         }
         self.save(&st);
-        Ok(!told.is_empty() || had_afar)
+        Ok(!told.is_empty() || sent_afar)
     }
 }
 
@@ -327,36 +420,76 @@ mod tests {
         });
         t.status.as_mut().unwrap().state = "blocked".into();
         t.status.as_mut().unwrap().kind = Some("permission".into());
-        assert_eq!(note(t, "t1", &[]), "<hc>t1 reviewer is blocked (permission). See: hc read t1</hc>");
+        assert_eq!(note(t, "t1", &[], None), "<hc>t1 reviewer is blocked (permission). See: hc read t1</hc>");
         t.status.as_mut().unwrap().state = "error".into();
         t.status.as_mut().unwrap().msg = format!("rate limited\n{}", "x".repeat(500));
         assert_eq!(
-            note(t, "t1", &[]),
+            note(t, "t1", &[], None),
             "<hc>t1 reviewer hit an error: rate limited. See: hc read t1</hc>",
             "its first line"
         );
         t.status.as_mut().unwrap().msg.clear();
-        assert_eq!(note(t, "t1", &[]), "<hc>t1 reviewer hit an error. See: hc read t1</hc>");
+        assert_eq!(note(t, "t1", &[], None), "<hc>t1 reviewer hit an error. See: hc read t1</hc>");
         r.finish(id, Some(3), None, "exited", 1);
         assert_eq!(
-            note(&r.terminals[&id], "rohan/t1", &[]),
-            "<hc>rohan/t1 reviewer exited (exit 3). Read: hc read rohan/t1</hc>"
+            note(&r.terminals[&id], "vps/t1", &[], Some(crate::remote::MAX_AFAR_NOTE_BYTES)),
+            "<hc>vps/t1 reviewer exited (exit 3). Read: hc read vps/t1</hc>"
         );
         let last = last_lines("a\n\n  \nb\x1b[201~\tc\n");
         assert_eq!(last, ["a", "b[201~\tc"], "blanks and control characters dropped");
         assert_eq!(
-            note(&r.terminals[&id], "t1", &last),
+            note(&r.terminals[&id], "t1", &last, None),
             "<hc>t1 reviewer exited (exit 3). Last lines:\na\nb[201~\tc\nRead: hc read t1</hc>"
         );
+    }
+
+    #[test]
+    fn long_exit_note_trims_output_from_front_and_keeps_identity_diagnostic_and_read_hint() {
+        let mut r = Registry::default();
+        let id = r.create(NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0).unwrap();
+        r.finish(id, Some(1), None, "exited", 1);
+        let mut lines: Vec<String> = (1..=20).map(|i| format!("early-{i:02}: {}", "x".repeat(240))).collect();
+        lines.push("FINAL DIAGNOSTIC: build failed at main.rs:42".into());
+        // Local parent (`None`): keeps all lines under existing line-count/width limits without 4 KiB trimming.
+        let local = note(&r.terminals[&id], "t1", &lines, None);
+        assert!(local.len() > crate::remote::MAX_AFAR_NOTE_BYTES);
+        assert!(local.contains("early-01:"));
+        assert!(local.contains("FINAL DIAGNOSTIC: build failed at main.rs:42"));
+
+        // Remote parent (`Some(MAX_AFAR_NOTE_BYTES)`): trims from the front so identity, diagnostic, and read hint fit.
+        let rendered = note(&r.terminals[&id], "vps/t1", &lines, Some(crate::remote::MAX_AFAR_NOTE_BYTES));
+        assert!(rendered.len() <= crate::remote::MAX_AFAR_NOTE_BYTES, "len={}", rendered.len());
+        assert!(rendered.starts_with("<hc>vps/t1 exited (exit 1). Last lines:\n"));
+        assert!(rendered.contains("FINAL DIAGNOSTIC: build failed at main.rs:42"));
+        assert!(rendered.ends_with("\nRead: hc read vps/t1</hc>"));
+        assert!(!rendered.contains("early-01:"), "earliest lines should be trimmed from the front");
+
+        // Even a single oversized multibyte line keeps its valid UTF-8 suffix plus identity and read hint.
+        let huge_single = vec![format!("{}TAIL_OK", "é".repeat(3000))];
+        let rendered_huge = note(&r.terminals[&id], "vps/t1", &huge_single, Some(crate::remote::MAX_AFAR_NOTE_BYTES));
+        assert!(rendered_huge.len() <= crate::remote::MAX_AFAR_NOTE_BYTES);
+        assert!(rendered_huge.contains("TAIL_OK"));
+        assert!(rendered_huge.ends_with("\nRead: hc read vps/t1</hc>"));
     }
 
     #[test]
     fn a_kept_parent_without_a_program_takes_no_note_until_it_has_one() {
         let mut r = Registry::default();
         let id = r.create(NewTerminal { argv: vec!["x".into()], keep: true, ..Default::default() }, 0).unwrap();
+        let idle = crate::status::Status {
+            state: "idle".into(),
+            kind: None,
+            progress: None,
+            app: String::new(),
+            title: String::new(),
+            msg: String::new(),
+        };
         let t = r.terminals.get_mut(&id).unwrap();
         t.reported = true;
         t.pid = Some(42);
+        // Sticky `reported` without a live status (agent exited back to shell) must NOT take notes.
+        assert!(!can_take_note(t));
+        t.status = Some(idle.clone());
         assert!(can_take_note(t));
         for reason in ["signaled", "spawn_pending"] {
             t.pid = None;
@@ -366,8 +499,10 @@ mod tests {
         t.pid = Some(43);
         t.reason = None;
         t.reported = false; // a fresh shell, as recovery leaves it
+        t.status = None;
         assert!(!can_take_note(t));
         t.reported = true;
+        t.status = Some(idle);
         assert!(can_take_note(t), "its new program reported");
     }
 }

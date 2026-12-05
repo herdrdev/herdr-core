@@ -20,7 +20,7 @@ pub(super) enum MachineCmd {
     Rm(MachineParams),
 }
 
-fn linger_user(m: &Value) -> String {
+pub(super) fn linger_user(m: &Value) -> String {
     let user = m["logout_linger_user"].as_str().unwrap_or("<user>");
     if user.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c)) {
         user.to_owned()
@@ -89,12 +89,19 @@ pub(super) fn machine(
                     let session = m["session"].as_str().map(|x| format!(" session {x}")).unwrap_or_default();
                     let state = line_state(m);
                     let logout = if m["keeps_running_after_logout"] == false { "  ! stops at logout" } else { "" };
-                    format!(
-                        "{:<16} {state}{logout}  \x1b[2m{}{session} \u{b7} hc {}\x1b[22m",
+                    let target = if m["home"] == true { "Home".into() } else { s(&m["target"]) };
+                    let mut row = format!(
+                        "{:<16} {state}{logout}  \x1b[2m{target}{session} \u{b7} hc {}\x1b[22m",
                         s(&m["name"]),
-                        s(&m["target"]),
                         s(&m["version"])
-                    )
+                    );
+                    if let Some(member) = m["shadows_home"].as_str() {
+                        row.push_str(&format!(
+                            "\n  hides Home member {member}; run `hc machine rm {}` to switch to Home",
+                            s(&m["name"])
+                        ));
+                    }
+                    row
                 })
                 .collect();
             let human =
@@ -118,6 +125,11 @@ pub(super) fn machine(
                     "see `hc machine ls`",
                 ));
             };
+            if m["home"] == true {
+                let m = call("machine.connect", to(&p))?;
+                let human = format!("{}: {}", p.machine, line_state(&m));
+                return Ok(Out { json: m, human });
+            }
             crate::machines::login(paths, reach_of(m))?;
             let m = call("machine.connect", to(&p))?;
             let human = format!("logged in to {}: {}", p.machine, line_state(&m));
@@ -134,6 +146,9 @@ pub(super) fn machine(
                     "see `hc machine ls`",
                 ));
             };
+            if m["home"] == true {
+                return Err(RpcError::new("denied", "update this machine from a terminal there", "hc update"));
+            }
             let version = crate::machines::install(paths, reach_of(&m), m["session"].as_str())?;
             let human = format!("{} now runs {version}; its terminals kept running", p.machine);
             Out { json: json!({"machine": p.machine, "version": version}), human }

@@ -14,6 +14,9 @@ screen, scrolled by the mouse wheel, with a status row at the bottom.
   --fixed          ignore wheel scrolling, like a permission prompt
   --blocked        report a permission prompt
   --error          report status error
+  --picture N      N blank rows mid-transcript, like an inline image
+  --after K        K transcript lines after the picture (default: half)
+  --still-status   a status row that never changes
 """
 import os, re, sys, termios, time, tty, select
 
@@ -23,6 +26,8 @@ def value(name, default):
     return int(args[args.index(name) + 1]) if name in args else default
 
 lines = [f"line {i:03}" for i in range(1, value("--lines", 50) + 1)]
+cut = len(lines) - value("--after", len(lines) // 2)
+lines[cut:cut] = [""] * value("--picture", 0)
 slow = value("--slow", 0) / 1000
 cols, rows = os.get_terminal_size()
 view = rows - 1  # the last row is the status row
@@ -47,7 +52,7 @@ def frame():
             thumb = int((top / max(1, len(lines) - view)) * (view - 3))
             row += "┃" if thumb <= i < thumb + 3 else "│"
         body.append(row)
-    status = f"status wheels={wheels} keys={keys}"
+    status = "status" if flag("--still-status") else f"status wheels={wheels} keys={keys}"
     if flag("--blocked"):
         status += " approve shell? [Yes] No"
     if blink:
