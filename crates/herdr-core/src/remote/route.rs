@@ -405,10 +405,11 @@ async fn forward_waiting(core: &Core, m: &Machine, method: &str, mut params: Val
         {
             return Err(first);
         }
+        let route = m.route_key();
         tokio::select! {
             biased;
             () = crate::server::request_cancelled() => return Err(crate::server::cancelled()),
-            () = dialed(core, &m.route_key()) => {}
+            () = dialed(core, &route) => {}
         }
         if line(core, m).await.is_err() {
             tokio::time::sleep(Duration::from_millis(200)).await;
