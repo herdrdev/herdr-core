@@ -44,8 +44,8 @@ No terminal
 More
   templates                   list templates
   events                      follow changes live
-  server start|stop|status|restart
-                              stop parks kept terminals; next start resumes them or opens shells
+  server start|stop|status|restart|heal
+                              stop parks kept terminals; heal repairs macOS folder access
   update [--version X|--from <file>]   latest release, at least X, or a build
   connect                     the API over stdin/stdout (ssh box hc connect)
   schema                      the API as JSON Schema, for app builders

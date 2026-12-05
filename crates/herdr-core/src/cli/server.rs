@@ -8,6 +8,8 @@ pub(super) enum ServerCmd {
     Start,
     Stop,
     Status,
+    /// Repair macOS protected-folder access after the kernel TCC cache is poisoned.
+    Heal,
     /// Restart the core with its existing environment. Running programs stay alive.
     ///
     /// If the core is stopped, it starts with the platform's default environment.
@@ -17,6 +19,27 @@ pub(super) enum ServerCmd {
         #[arg(long)]
         fresh: bool,
     },
+}
+
+pub(super) fn describe_privacy_heal(result: &Value) -> String {
+    if result["needed"] != true {
+        if result["reports"].as_array().is_some_and(Vec::is_empty) {
+            return "no macOS protected-folder terminal use to probe".into();
+        }
+        return "no poisoned macOS privacy cache observed".into();
+    }
+    let reset = |reset: &Value| {
+        format!("{} for {}", reset["service"].as_str().unwrap_or("?"), reset["client"].as_str().unwrap_or("?"))
+    };
+    let resets: Vec<_> = result["resets"].as_array().into_iter().flatten().map(reset).collect();
+    let what = if resets.is_empty() { "the poisoned services".into() } else { resets.join(", ") };
+    if result["recovered"] == true {
+        format!("macOS privacy access recovered; reset {what}")
+    } else {
+        format!(
+            "reset {what}; access is not verified yet — answer the macOS permission prompt, then run hc server status"
+        )
+    }
 }
 
 pub(super) fn restart(paths: &Paths, fresh: bool) -> Result<(), RpcError> {

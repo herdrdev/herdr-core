@@ -192,6 +192,8 @@ mod macos_bundle;
 #[cfg(target_os = "macos")]
 mod macos_launchd;
 #[cfg(target_os = "macos")]
+mod macos_privacy;
+#[cfg(target_os = "macos")]
 mod macos_responsibility;
 #[cfg(target_os = "macos")]
 mod macos_session;
@@ -363,6 +365,54 @@ pub fn privacy_upgrade_notice(previous_exe: &std::path::Path) -> &'static str {
         return "; recreate terminals started before the Herdr Core.app upgrade if macOS privacy access is broken (they were not stopped)";
     }
     ""
+}
+
+pub(crate) fn privacy_supported() -> bool {
+    cfg!(target_os = "macos")
+}
+
+pub(crate) fn probe_privacy(folders: &[crate::privacy::PrivacyFolder]) -> crate::privacy::PrivacyReport {
+    #[cfg(target_os = "macos")]
+    {
+        macos_privacy::probe(folders)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::privacy::PrivacyReport {
+            folders: folders
+                .iter()
+                .map(|folder| crate::privacy::PrivacyFolderReport {
+                    folder: folder.clone(),
+                    access: crate::privacy::PrivacyAccess::Unknown,
+                    detail: Some("unsupported platform".into()),
+                })
+                .collect(),
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+pub(crate) fn privacy_client(pid: u32) -> std::io::Result<crate::privacy::ResponsibleClient> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_privacy::client(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "macOS privacy client unavailable"))
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+pub(crate) fn privacy_reset(service: &str, client: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_privacy::reset(service, client)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "macOS privacy reset unavailable"))
+    }
 }
 
 /// Keep the early shutdown watch alive for the core's lifetime.

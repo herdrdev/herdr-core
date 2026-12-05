@@ -86,6 +86,9 @@ struct Holder {
     socket: std::path::PathBuf,
     /// A newer build took over: exit once the last terminal is gone.
     draining: std::sync::atomic::AtomicBool,
+    /// Serialized privacy probes: a TCC prompt may block one for a while, and
+    /// the holder's command reader must never wait for it.
+    privacy_probe: std::sync::mpsc::Sender<(u32, proto::PrivacyProbe)>,
 }
 
 /// Runs a holder on `socket` (each holder has its own; the core picks the path).
@@ -101,6 +104,7 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .map_or(Duration::from_secs(3), Duration::from_millis);
+    let (privacy_probe, privacy_requests) = std::sync::mpsc::channel();
     let holder = Arc::new(Holder {
         login_session,
         state: Mutex::new(State {
@@ -117,9 +121,12 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
         paths,
         socket,
         draining: Default::default(),
+        privacy_probe,
     });
     let supervisor = holder.clone();
     std::thread::spawn(move || supervisor.supervise());
+    let probing = holder.clone();
+    std::thread::spawn(move || probing.privacy_worker(privacy_requests));
     for stream in listener.incoming() {
         let holder = holder.clone();
         let stream = stream?;
@@ -146,6 +153,16 @@ impl Holder {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// One worker serializes probes. A prompt can block the filesystem call,
+    /// while terminal IO and holder commands continue on their own threads.
+    fn privacy_worker(&self, requests: Receiver<(u32, proto::PrivacyProbe)>) {
+        for (seq, request) in requests {
+            let report = platform::probe_privacy(&request.folders);
+            let mut st = self.lock();
+            self.to_core(&mut st, &proto::json_frame(proto::PRIVACY_REPORT, seq, &report));
+        }
     }
 
     /// Queues a frame for the current core.
@@ -212,6 +229,7 @@ impl Holder {
                 build: crate::client::build_id(),
                 login_session: self.login_session,
                 draining: self.draining.load(std::sync::atomic::Ordering::SeqCst),
+                privacy_probe: platform::privacy_supported(),
                 previous: st.previous.into(),
                 terminals: ids
                     .iter()
@@ -283,6 +301,11 @@ impl Holder {
                     let mut st = self.lock();
                     let pgid = st.terms.get(&id).filter(|t| t.exit.is_none()).map_or(-1, |t| t.pty.foreground());
                     self.to_core(&mut st, &proto::json_frame(proto::FOREGROUND_IS, id, &proto::Foreground { pgid }));
+                }
+                proto::PRIVACY_PROBE => {
+                    if let Ok(request) = proto::parse::<proto::PrivacyProbe>(&payload) {
+                        let _ = self.privacy_probe.send((id, request));
+                    }
                 }
                 proto::RELEASE => {
                     if let Some(t) = self.lock().terms.remove(&id) {

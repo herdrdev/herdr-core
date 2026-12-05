@@ -404,6 +404,37 @@
         ],
         "type": "object"
       },
+      "HolderPrivacyReport": {
+        "properties": {
+          "at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "folders": {
+            "items": {
+              "$ref": "#/components/schemas/PrivacyFolderReport"
+            },
+            "type": "array"
+          },
+          "holder": {
+            "description": "The holder instance, matching `server.status`'s holder information.",
+            "type": "string"
+          },
+          "holder_pid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "holder",
+          "holder_pid",
+          "at_ms",
+          "folders"
+        ],
+        "type": "object"
+      },
       "HomeBlockResult": {
         "properties": {
           "blocked": {
@@ -844,6 +875,117 @@
           "host",
           "version",
           "state"
+        ],
+        "type": "object"
+      },
+      "PrivacyAccess": {
+        "oneOf": [
+          {
+            "const": "accessible",
+            "description": "Directory contents can be read.",
+            "type": "string"
+          },
+          {
+            "const": "poisoned",
+            "description": "The exact kernel-cache fingerprint: listing fails with EPERM while\nstat succeeds and a newly-created file can be written and read back.",
+            "type": "string"
+          },
+          {
+            "const": "denied",
+            "description": "Access is denied without the poisoning fingerprint.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "The probe could not classify what it observed.",
+            "type": "string"
+          }
+        ]
+      },
+      "PrivacyFolderReport": {
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/PrivacyAccess"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "description": "Stable short name: `downloads`, `documents` or `desktop`.",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "service": {
+            "description": "The `tccutil` service without the `kTCCService` prefix.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "path",
+          "service",
+          "access"
+        ],
+        "type": "object"
+      },
+      "PrivacyHealResult": {
+        "properties": {
+          "needed": {
+            "description": "Whether the exact poisoned-cache fingerprint was observed.",
+            "type": "boolean"
+          },
+          "recovered": {
+            "description": "Every poisoned holder/folder pair reads again. False also means a\npermission prompt or a missing grant may still need the person.",
+            "type": "boolean"
+          },
+          "reports": {
+            "items": {
+              "$ref": "#/components/schemas/HolderPrivacyReport"
+            },
+            "type": "array"
+          },
+          "resets": {
+            "items": {
+              "$ref": "#/components/schemas/PrivacyResetResult"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "needed",
+          "recovered",
+          "resets",
+          "reports"
+        ],
+        "type": "object"
+      },
+      "PrivacyResetResult": {
+        "properties": {
+          "client": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "service": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "service",
+          "client",
+          "ok"
         ],
         "type": "object"
       },
@@ -1315,6 +1457,13 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "privacy": {
+            "description": "Latest macOS protected-folder probes by holder. Empty on other\nplatforms, before the first probe, or when no live terminal uses one.",
+            "items": {
+              "$ref": "#/components/schemas/HolderPrivacyReport"
+            },
+            "type": "array"
           },
           "uptime_ms": {
             "format": "uint64",
@@ -1877,6 +2026,34 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/StopResult"
+        }
+      }
+    },
+    {
+      "description": "macOS only: probe protected-folder access in holder context, reset only the exact poisoned kernel TCC-cache fingerprint with tccutil, then verify. A plain denial is never reset; access may prompt the person.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "config"
+          },
+          "message": "config"
+        }
+      ],
+      "name": "server.privacy_heal",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PrivacyHealResult"
         }
       }
     },

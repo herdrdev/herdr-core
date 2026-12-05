@@ -85,6 +85,9 @@ methods! { Ctx<'_>;
     "server.restart" => server_restart, RestartParams => StopResult,
         "Planned restart (e.g. after an update): screens are saved, programs keep running, the next core adopts them.",
         errors ["invalid_params"];
+    "server.privacy_heal" => server_privacy_heal, Empty => crate::privacy::PrivacyHealResult,
+        "macOS only: probe protected-folder access in holder context, reset only the exact poisoned kernel TCC-cache fingerprint with tccutil, then verify. A plain denial is never reset; access may prompt the person.",
+        errors ["unavailable", "config"];
     "home.status" => home_status, Empty => HomeStatusResult,
         "This core's Home enrollment, control connection state, and local blocks.",
         errors ["denied", "internal"];
@@ -259,7 +262,12 @@ async fn server_status(core: Ctx<'_>, _: Empty) -> Result<StatusResult, RpcError
         installed_by: crate::client::installed_by().map(String::from),
         keeps_running_after_logout,
         logout_linger_user,
+        privacy: crate::privacy::latest(&st),
     })
+}
+
+async fn server_privacy_heal(core: Ctx<'_>, _: Empty) -> Result<crate::privacy::PrivacyHealResult, RpcError> {
+    crate::privacy::heal(core.core).await
 }
 
 async fn server_stop(core: Ctx<'_>, _: Empty) -> Result<StopResult, RpcError> {

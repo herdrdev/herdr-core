@@ -29,6 +29,12 @@ pub struct Config {
     pub history_mb: Option<f64>,
     /// After a kept program is lost, show its last saved screen above its replacement (default off).
     pub restore_screen: Option<bool>,
+    /// macOS only: let the core reset an observed poisoned TCC cache itself (default off).
+    /// This can remove a folder grant and make macOS prompt again.
+    pub tcc_auto_heal: Option<bool>,
+    /// macOS only: override the TCC client `hc server heal` resets. Normally
+    /// the responsible process's bundle/signing identifier is detected.
+    pub tcc_client: Option<String>,
     /// Where the core listens (default under $XDG_RUNTIME_DIR). `HC_SOCKET` wins.
     pub socket: Option<String>,
     /// Seconds another machine gets to answer a call (a wait gets its own

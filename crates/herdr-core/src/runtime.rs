@@ -117,6 +117,8 @@ pub struct State {
     pub mirror_bytes: HashMap<String, usize>,
     /// Puts arriving in pieces from other cores, by transfer handle.
     pub puts: HashMap<String, crate::put::Transfer>,
+    /// macOS protected-folder probe state, by holder.
+    pub privacy: crate::privacy::PrivacyState,
 }
 
 pub struct Link {
@@ -128,6 +130,8 @@ pub struct Link {
     pub instance: String,
     /// Same build as this core: new terminals go here.
     pub current: bool,
+    /// Understands protected-folder probe requests.
+    pub privacy_probe: bool,
     bye: mpsc::Sender<()>,
     bye_rx: Option<mpsc::Receiver<()>>,
 }

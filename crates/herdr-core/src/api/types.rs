@@ -233,6 +233,10 @@ pub struct StatusResult {
     pub keeps_running_after_logout: Option<bool>,
     /// Account for the administrator's loginctl enable-linger command.
     pub logout_linger_user: Option<String>,
+    /// Latest macOS protected-folder probes by holder. Empty on other
+    /// platforms, before the first probe, or when no live terminal uses one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub privacy: Vec<crate::privacy::HolderPrivacyReport>,
 }
 
 #[derive(Deserialize, JsonSchema)]

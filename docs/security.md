@@ -14,6 +14,9 @@ Templates are shell commands and opening instructions, not isolation rules.
 
 Do not run core as root or as an administrator unless you intend to give its clients that access.
 A status of blocked can prevent a normal send, but it is not an access boundary against another client.
+On macOS, the `server.privacy_heal` API can reset a protected-folder TCC service for the responsible client after the poisoned-cache fingerprint is observed.
+This cannot grant access by itself, but it can remove an existing grant and make macOS prompt again; clients already able to run commands through core can run `tccutil` directly, so it is not a new privilege boundary.
+Automatic healing is off unless `tcc_auto_heal = true` is configured.
 
 ## Who can connect
 

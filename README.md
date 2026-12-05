@@ -110,6 +110,36 @@ Reverse sends allow at least the default 60-second draft hold.
 A parent configured above 60 seconds can still outwait a child configured below
 that parent's limit and cause its reverse send to time out.
 
+## macOS privacy access
+
+On macOS, core slowly probes `~/Downloads`, `~/Documents` and `~/Desktop` when a
+live terminal works in them. It looks only for the poisoned kernel TCC-cache
+fingerprint: directory reading fails with `EPERM` while `stat` succeeds and a
+fresh probe file can still be written and read back. `hc server status` warns
+when that fingerprint appears, and `core.log` names the affected folder.
+
+Run `hc server heal` to verify the fingerprint again, reset only the affected
+folder service with `tccutil`, and verify access in the same holder privacy
+context. A plain lack of permission is never reset. macOS may prompt once after
+the reset; answer the prompt as yourself. Client identification is best-effort
+from the responsible process's bundle or signing identifier. If it cannot be
+determined, set the responsible client's bundle id explicitly:
+
+```toml
+tcc_client = "dev.herdr.core"
+```
+
+Automatic healing is available but off by default because resetting a TCC grant
+can remove it and prompt again:
+
+```toml
+tcc_auto_heal = true
+```
+
+Probes cover the terminal's launch, current and last foreground working folders.
+An unbundled or replaced executable can make client detection impossible; the
+heal command reports that instead of guessing.
+
 ## Agents run agents
 
 Give an agent `hc --skill`. It prints the agent docs in one read, including how to delegate, wait, report back, and clean up.
