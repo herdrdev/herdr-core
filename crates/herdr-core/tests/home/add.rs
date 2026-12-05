@@ -1,14 +1,72 @@
 use crate::*;
 
 #[test]
+fn noninteractive_home_ssh_opens_a_shared_login_in_the_cli() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut home = Home(Session::new());
+    let mut joiner = Session::new();
+    let target = Session::new();
+    home.0.env.push(common::fake_ssh(&home.0, &[("target", &target)]));
+    joiner.env.push(common::fake_ssh(&joiner, &[("owner", &home.0)]));
+    home.init(&["--ip", "127.0.0.1"]);
+    joiner.json(&["server", "start"]);
+
+    let caller_ssh = home.0.root.join("caller-ssh");
+    let log = home.0.root.join("caller-log");
+    std::fs::write(
+        &caller_ssh,
+        format!("#!/bin/sh\n[ \"$2\" = exit ] || exit 1\necho \"$1\" >> '{}'\n", log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&caller_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cli = |session: &Session, args: &[&str]| session.cmd().env("HC_SSH", &caller_ssh).args(args).output().unwrap();
+
+    let rejected = |session: &Session, args: &[&str]| {
+        let out = cli(session, args);
+        assert!(!out.status.success(), "{args:?}");
+        let reply: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert!(!log.exists(), "{args:?}: logged in before validating");
+        reply["error"]["message"].as_str().unwrap().to_owned()
+    };
+    let empty = Session::new();
+    assert_eq!(
+        rejected(&empty, &["home", "add", "target"]),
+        "no local Home runs here and no reachable Home host core was found; run this on the Home machine or on a device connected to it"
+    );
+    for options in
+        [&["--inbound", "bad selector"][..], &["--inbound", "missing"][..], &["--name", "BAD"][..], &["--temp"][..]]
+    {
+        rejected(&home.0, &[&["home", "add", "target"][..], options].concat());
+    }
+    let check = rpc(&home.0, "home.add", json!({"target": "nohc", "install": true, "check": true}));
+    assert_eq!(check["result"], json!({}), "{check}");
+    assert_eq!(rpc(&home.0, "home.invite", json!({"list": true}))["result"]["invites"], json!([]));
+    for (session, args) in [
+        (&joiner, &["join", "owner", "--name", "desk"][..]),
+        (&home.0, &["home", "add", "target", "--name", "target"][..]),
+    ] {
+        let out = cli(session, args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(
+        std::fs::read_to_string(log).unwrap(),
+        "owner
+target
+"
+    );
+}
+
+#[test]
 fn home_add_probes_native_windows_before_deciding_whether_to_install() {
     use std::os::unix::fs::PermissionsExt;
 
-    let mut home = Home::new();
+    let mut home = Home(Session::new());
     let ssh = home.0.root.join("probe-ssh");
     home.0.env.push(("HC_SSH".into(), ssh.display().to_string()));
+    home.init(&["--ip", "127.0.0.1"]);
     let missing = "echo 'herdr-core is not installed here' >&2; exit 1";
-    for (unix_error, code, native_reply, expected) in [
+    for (index, (unix_error, code, native_reply, expected)) in [
         (
             "Der Befehl 'sh' ist entweder falsch geschrieben oder konnte nicht gefunden werden.",
             9009,
@@ -26,7 +84,10 @@ fn home_add_probes_native_windows_before_deciding_whether_to_install() {
         ("Connection timed out", 255, missing, "Connection timed out"),
         ("Permission denied (publickey).", 1, missing, "wants a login"),
         (r#"{"error":{"kind":"unavailable","message":"Unix core error"}}"#, 1, missing, "Unix core error"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         std::fs::write(
             &ssh,
             format!(
@@ -37,7 +98,7 @@ fn home_add_probes_native_windows_before_deciding_whether_to_install() {
         )
         .unwrap();
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (_, error) = home.0.err(&["home", "add", "windows"]);
+        let (_, error) = home.0.err(&["home", "add", &format!("windows-{index}")]);
         assert!(error["error"]["message"].as_str().unwrap().contains(expected), "{unix_error}: {error}");
     }
 }
@@ -46,7 +107,7 @@ fn home_add_probes_native_windows_before_deciding_whether_to_install() {
 fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_argv() {
     use std::os::unix::fs::PermissionsExt;
 
-    let mut home = Home::new();
+    let mut home = Home(Session::new());
     // Place herdr-core in the isolated Home host's ~/.local/bin so remote `home add` via machine.exec finds it.
     let home_bin_dir = home.0.root.join(".local/bin");
     std::fs::create_dir_all(&home_bin_dir).unwrap();
@@ -56,16 +117,6 @@ fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_arg
     let box2 = Session::new();
     let box3 = Session::new();
     let mut desk = Session::new();
-    join(&desk, &home.invite(), &["--name", "desk"]);
-    let home_host_id = home.0.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_owned();
-    eventually(Duration::from_secs(8), || {
-        desk.json(&["machine", "ls"])["machines"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|m| m["id"] == home_host_id && m["state"] == "connected")
-    });
-
     // Wrap fake_ssh to log every SSH invocation's argv so we prove the invite token never travels in argv.
     let argv_log = home.0.root.join("ssh-argv.log");
     let wrap_ssh = |local: &Session, hosts: &[(&str, &Session)]| -> (String, String) {
@@ -80,8 +131,20 @@ fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_arg
         ("HC_SSH".into(), wrapper.display().to_string())
     };
 
-    // 1. Local `hc home add` on the Home host with --outbound off.
     home.0.env.push(wrap_ssh(&home.0, &[("box1", &box1)]));
+    desk.env.push(wrap_ssh(&desk, &[("box2", &box2)]));
+    home.init(&["--ip", "127.0.0.1"]);
+    join(&desk, &home.invite(), &["--name", "desk"]);
+    let home_host_id = home.0.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_owned();
+    eventually(Duration::from_secs(8), || {
+        desk.json(&["machine", "ls"])["machines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| m["id"] == home_host_id && m["state"] == "connected")
+    });
+
+    // 1. Local `hc home add` on the Home host with --outbound off.
     let added1 = home.0.json(&["home", "add", "box1", "--name", "box1", "--outbound", "off"]);
     assert_eq!(added1["added"], "box1");
     assert_eq!(added1["outbound_off"], true);
@@ -91,7 +154,6 @@ fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_arg
     assert_eq!(m1["policy"]["outbound_off"], true);
 
     // 2. Remote `hc home add` from `desk` (no local Home on desk) adding a --temp sandbox with --inbound desk.
-    desk.env.push(wrap_ssh(&desk, &[("box2", &box2)]));
     let added2 = desk.json(&["home", "add", "box2", "--name", "box2", "--temp", "--ttl", "1h", "--inbound", "desk"]);
     assert_eq!(added2["added"], "box2");
     assert_eq!(added2["temp"], true);
@@ -112,7 +174,7 @@ fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_arg
     assert!(!logged.is_empty());
     assert!(!logged.contains("herdr-home/0:"), "invite token leaked into ssh argv:\n{logged}");
 
-    // A missing hc is installed automatically.
+    // The local API only installs a missing hc when the caller opts in.
     let bare = Session::new();
     let bare_ssh = home.0.root.join("bare-target-ssh");
     let br = bare.root.display();
@@ -126,19 +188,16 @@ fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_arg
     .unwrap();
     std::fs::set_permissions(&bare_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let via_bare = format!("{} bare", bare_ssh.display());
-    let added_bare = home.0.json(&[
-        "home",
-        "add",
-        "--via",
-        &via_bare,
-        "--name",
-        "bare",
-        "--temp",
-        "--ttl",
-        "1h",
-        "--outbound",
-        "on",
-    ]);
+    let mut params = json!({
+        "via": via_bare, "name": "bare", "temp": true, "ttl": 3600, "outbound": "on"
+    });
+    let missing = rpc(&home.0, "home.add", params.clone());
+    assert_eq!(missing["error"]["data"]["kind"], "hc_missing", "{missing}");
+    assert!(!bare.root.join(".local/bin/herdr-core").exists());
+    params["install"] = true.into();
+    let reply = rpc(&home.0, "home.add", params);
+    let added_bare = &reply["result"];
+    assert!(added_bare["installed"].is_string(), "{reply}");
     assert_eq!(added_bare["added"], "bare");
     assert_eq!(added_bare["temp"], true);
     assert_eq!(added_bare["outbound_off"], false);

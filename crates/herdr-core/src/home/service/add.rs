@@ -1,25 +1,11 @@
-use super::{EnrollmentPolicy, InviteArgs, Location, book, invoke_invite, manage};
-use crate::home::net::error;
+use super::{Location, book, home_error, invoke_invite, manage};
+use crate::api::{EnrollmentPolicy, HomeAddParams, HomeInviteParams};
+use crate::home::{format_remote_err, net::error};
 use crate::machines::{self, Reach};
 use crate::paths::Paths;
-use clap::Args;
+use crate::rpc::RpcError;
 use serde_json::{Value, json};
-use std::io::{self, IsTerminal};
-
-#[derive(Args)]
-pub struct HomeAddArgs {
-    /// How ssh reaches it: `vps`, `can@10.0.0.7`, `can@10.0.0.7:2222`, a Host from ~/.ssh/config.
-    #[arg(required_unless_present = "via", conflicts_with = "via")]
-    pub(super) target: Option<String>,
-    /// Reach it with this command instead of ssh (same as `hc machine add --via`).
-    #[arg(long, value_name = "COMMAND")]
-    pub(super) via: Option<String>,
-    /// Name other Home members will see (default: the target's core name).
-    #[arg(long)]
-    pub(super) name: Option<String>,
-    #[command(flatten)]
-    policy: EnrollmentPolicy,
-}
+use std::io;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RemoteShell {
@@ -38,19 +24,6 @@ struct RemoteManager {
     home: book::HomeAddr,
     shell: RemoteShell,
     roster: Value,
-}
-
-fn at_terminal() -> bool {
-    io::stdin().is_terminal() && io::stderr().is_terminal()
-}
-
-fn format_remote_err(target: &str, err: crate::rpc::RpcError) -> io::Error {
-    let msg = if err.message.starts_with(&format!("{target}: ")) {
-        err.message
-    } else {
-        format!("{target}: {}", err.message)
-    };
-    if err.hint.trim().is_empty() { error(msg) } else { error(format!("{msg} ({})", err.hint.trim())) }
 }
 
 fn host_machine(stream: &crate::platform::Stream, host: &super::super::member::HomeHost) -> io::Result<Option<String>> {
@@ -83,13 +56,13 @@ fn connect_remote_home(paths: &Paths, no_host: impl FnOnce() -> io::Error) -> io
     let Some(host) = super::super::member::home_host_info(paths)? else {
         return Err(no_host());
     };
-    let stream = crate::client::connect_or_start(paths).map_err(super::rpc_io)?;
+    let unreachable = || error("no local Home runs here and this device cannot reach the Home host core");
+    let stream = crate::platform::connect(&paths.socket).map_err(|_| unreachable())?;
     let hello = crate::client::call(&stream, "hello", json!({})).map_err(super::rpc_io)?;
     if hello["core"]["id"].as_str() == Some(host.host_core_id.as_str()) {
         return Err(no_host());
     }
-    let machine = host_machine(&stream, &host)?
-        .ok_or_else(|| error("no local Home runs here and this device cannot reach the Home host core"))?;
+    let machine = host_machine(&stream, &host)?.ok_or_else(unreachable)?;
     let (shell, roster) = probe_remote_shell(&stream, &machine)?;
     Ok(RemoteManager { stream, machine, home: host.addr, shell, roster })
 }
@@ -245,10 +218,10 @@ fn inbound_args_for_mint(expected_inbound: &book::Inbound) -> Vec<String> {
 fn mint_invite(
     location: &Location,
     control: &HomeControl,
-    args: &HomeAddArgs,
+    args: &HomeAddParams,
     expected_inbound: &book::Inbound,
 ) -> io::Result<MintedInvite> {
-    let invite = InviteArgs {
+    let invite = HomeInviteParams {
         policy: EnrollmentPolicy { inbound: inbound_args_for_mint(expected_inbound), ..args.policy.clone() },
         ..Default::default()
     };
@@ -276,7 +249,7 @@ fn mint_invite(
 }
 
 impl HomeControl {
-    fn invite(&self, location: &Location, args: InviteArgs) -> io::Result<Value> {
+    fn invite(&self, location: &Location, args: HomeInviteParams) -> io::Result<Value> {
         match self {
             Self::Local => invoke_invite(location, &args),
             Self::Remote(remote) => remote.exec(&super::invite_cli_args(&args)?),
@@ -285,12 +258,12 @@ impl HomeControl {
 }
 
 fn cancel_unused_invite(location: &Location, control: &HomeControl, prefix: &str) -> io::Result<()> {
-    control.invite(location, InviteArgs { cancel: Some(prefix.into()), ..Default::default() })?;
+    control.invite(location, HomeInviteParams { cancel: Some(prefix.into()), ..Default::default() })?;
     Ok(())
 }
 
 fn check_invite_status(location: &Location, control: &HomeControl, id: &str) -> io::Result<Value> {
-    let out = control.invite(location, InviteArgs { status: Some(id.into()), ..Default::default() })?;
+    let out = control.invite(location, HomeInviteParams { status: Some(id.into()), ..Default::default() })?;
     if !out["used"].is_boolean() {
         return Err(error("Home returned an unexpected invitation status"));
     }
@@ -355,7 +328,7 @@ struct ConfirmedMember {
 
 fn verify_enrolled_policy(
     status: &Value,
-    args: &HomeAddArgs,
+    args: &HomeAddParams,
     expected_inbound: &book::Inbound,
     target: &str,
 ) -> io::Result<ConfirmedMember> {
@@ -410,7 +383,7 @@ fn finish_add(
     location: &Location,
     paths: &Paths,
     control: &HomeControl,
-    args: &HomeAddArgs,
+    args: &HomeAddParams,
     expected_inbound: &book::Inbound,
     target: &str,
     reach: Reach<'_>,
@@ -488,48 +461,52 @@ fn finish_add(
     Ok(out)
 }
 
-pub(super) fn run(location: &Location, args: HomeAddArgs) -> io::Result<Value> {
-    if args.policy.temp != args.policy.ttl.is_some() || args.policy.ttl == Some(0) {
-        return Err(error("give --temp and --ttl together"));
-    }
-    validate_inbound_selectors(&args.policy.inbound)?;
-    if let Some(name) = &args.name {
-        crate::addr::check_name(name).map_err(|e| error(e.message))?;
-    }
-    let paths = Paths::from_env().map_err(|e| error(e.message))?;
+pub(super) fn run(location: &Location, paths: &Paths, args: HomeAddParams) -> Result<Value, RpcError> {
     let target = args.via.clone().or_else(|| args.target.clone().map(machines::ssh_target)).unwrap_or_default();
     let reach = Reach { target: &target, via: args.via.is_some() };
-    machines::check_target(reach).map_err(|e| error(e.message))?;
-
-    // Probe Home control, enrollment-verification support, and requested `--inbound` selectors
-    // using read-only calls BEFORE touching the target machine or minting any invitation.
-    let control = resolve_home_control(location, &paths)?;
-    let expected_inbound = resolve_expected_inbound(location, &control, &args.policy.inbound)?;
-
-    if at_terminal() && !reach.via {
-        machines::login(&paths, reach).map_err(|e| format_remote_err(&target, e))?;
-    }
-    match machines::probe_home_ready(&paths, reach) {
-        Ok(()) => {}
-        Err(e) if matches!(e.kind.as_str(), "hc_missing" | "incompatible") => {
-            if at_terminal() {
-                let what = if e.kind == "hc_missing" { "has no hc" } else { "has an hc too old to talk to" };
-                eprint!("{target} {what}. Copy this hc ({}) there? [Y/n] ", env!("CARGO_PKG_VERSION"));
-                let mut answer = String::new();
-                io::stdin().read_line(&mut answer)?;
-                if answer.trim().to_lowercase().starts_with('n') {
-                    return Err(format_remote_err(&target, e));
-                }
-            }
-            let version = machines::install(&paths, reach, None).map_err(|err| format_remote_err(&target, err))?;
-            eprintln!("{target} now has {version}");
+    let prepare = || {
+        if args.target.is_some() == args.via.is_some() {
+            return Err(error("give either target or via"));
         }
-        Err(e) => return Err(format_remote_err(&target, e)),
+        args.policy.check()?;
+        validate_inbound_selectors(&args.policy.inbound)?;
+        if let Some(name) = &args.name {
+            crate::addr::check_name(name).map_err(|e| error(e.message))?;
+        }
+        machines::check_target(reach).map_err(|e| error(e.message))?;
+        let control = resolve_home_control(location, paths)?;
+        let expected_inbound = resolve_expected_inbound(location, &control, &args.policy.inbound)?;
+        Ok((control, expected_inbound))
+    };
+    let (control, expected_inbound) = prepare().map_err(home_error)?;
+    if args.check {
+        return Ok(json!({}));
     }
+    let installed =
+        match machines::probe_home_ready(paths, reach) {
+            Ok(()) => None,
+            Err(e) if machines::can_install(&e) => {
+                if !args.install {
+                    let kind = e.kind.clone();
+                    return Err(RpcError::new(&kind, format_remote_err(&target, e).to_string(), ""));
+                }
+                Some(machines::install(paths, reach, None).map_err(|e| {
+                    if e.kind == "needs_update" { e } else { home_error(format_remote_err(&target, e)) }
+                })?)
+            }
+            Err(e) => return Err(home_error(format_remote_err(&target, e))),
+        };
 
-    let minted = mint_invite(location, &control, &args, &expected_inbound)?;
-    finish_add(location, &paths, &control, &args, &expected_inbound, &target, reach, &minted)
-        .map_err(|e| error(machines::redact_invite_secret(&e.to_string(), &minted.token)))
+    let enroll = || {
+        let minted = mint_invite(location, &control, &args, &expected_inbound)?;
+        finish_add(location, paths, &control, &args, &expected_inbound, &target, reach, &minted)
+            .map_err(|e| error(machines::redact_invite_secret(&e.to_string(), &minted.token)))
+    };
+    let mut result = enroll().map_err(home_error)?;
+    if let Some(version) = installed {
+        result["installed"] = version.into();
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -537,8 +514,15 @@ mod tests {
     use super::*;
     use iroh::SecretKey;
 
-    fn sample_args() -> HomeAddArgs {
-        HomeAddArgs { target: Some("box1".into()), via: None, name: None, policy: EnrollmentPolicy::default() }
+    fn sample_args() -> HomeAddParams {
+        HomeAddParams {
+            check: false,
+            install: false,
+            target: Some("box1".into()),
+            via: None,
+            name: None,
+            policy: EnrollmentPolicy::default(),
+        }
     }
 
     #[test]

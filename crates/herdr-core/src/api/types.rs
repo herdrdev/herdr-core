@@ -20,76 +20,22 @@ pub struct CoreInfo {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct Empty {}
 
-#[derive(Serialize, Deserialize, JsonSchema, clap::Args)]
-pub struct HomeBlockParams {
-    /// Home member name or key.
-    pub member: String,
-    /// Allow this member again under the Home's access rules.
-    #[serde(default)]
-    #[arg(long)]
-    pub off: bool,
-}
+mod home;
+pub use home::*;
 
 #[derive(Serialize, JsonSchema)]
-pub struct HomeBlockResult {
-    pub key: String,
-    pub blocked: bool,
-}
-
-#[derive(Serialize, JsonSchema)]
-pub struct HomeBlockedMember {
-    pub key: String,
+pub struct MachineAddResult {
+    #[serde(flatten)]
+    pub machine: crate::machines::Machine,
+    /// Version reported by the installer, when hc was copied.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub installed: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct HomeShadowedMember {
-    /// Home member name hidden by the local SSH entry.
-    pub member: String,
-    /// Local SSH machine name colliding on the same core id.
+pub struct MachineUpdateResult {
     pub machine: String,
-}
-
-#[derive(Serialize, JsonSchema)]
-pub struct HomeStatusResult {
-    /// Whether this core has a saved Home enrollment.
-    pub joined: bool,
-    /// Home endpoint id (when joined).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub home_id: Option<String>,
-    /// Primary Home server address (`host:port`, when joined).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub address: Option<String>,
-    /// This core's member name in the Home (when known).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// This core's member endpoint id (when joined).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
-    /// Control link state: `connected`, `offline`, or `removed`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub control: Option<String>,
-    /// An observed compatibility problem with the control link.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub control_error: Option<String>,
-    /// Members locally blocked on this core.
-    pub blocked: Vec<HomeBlockedMember>,
-    /// Home members hidden by a local SSH machine with the same core id.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub shadowed: Vec<HomeShadowedMember>,
-}
-
-#[derive(Serialize, JsonSchema)]
-pub struct HomeLeaveResult {
-    /// True if a saved Home enrollment was forgotten; false if already not in a Home.
-    pub left: bool,
-    /// Whether the Home accepted the signed self-removal before forgetting the key locally.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub home_notified: Option<bool>,
-    /// The departed member's name on the Home, when known.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub version: String,
 }
 
 // Request types below are both the API's params (serde, schema) and the CLI's
@@ -900,8 +846,7 @@ pub struct MachineAddParams {
     /// Copy this hc there when it has none or one too old, without asking
     /// (for scripts; in a terminal you are asked).
     #[arg(long)]
-    #[serde(skip)]
-    #[schemars(skip)]
+    #[serde(default)]
     pub install: bool,
     /// What to call it here (default: the target's host).
     #[arg(long)]

@@ -1,7 +1,6 @@
 use super::*;
 
-/// Runs `hc home invite --json` on an SSH host with stdin inherited so
-/// passphrases, host-key checks, and Tailscale SSH prompts work normally.
+/// Runs `hc home invite --json` over the shared SSH login, if one is open.
 pub fn fetch_home_invite(paths: &crate::paths::Paths, raw_target: &str) -> std::io::Result<String> {
     let target = ssh_target(raw_target.to_owned());
     check_target(Reach { target: &target, via: false }).map_err(|e| std::io::Error::other(e.message))?;
@@ -38,12 +37,12 @@ fn run_home_invite_ssh(
     use std::io::{IsTerminal, Read, Write};
     let remote =
         if windows { build_windows_hc_cmd("--json home invite") } else { build_unix_hc_cmd("--json home invite") };
-    let mut cmd = ssh(paths, target, &["BatchMode=no", "ConnectTimeout=10"]);
+    let mut cmd = ssh(paths, target, &["BatchMode=yes", "ConnectTimeout=10"]);
     cmd.env_remove("SSH_ASKPASS")
         .env("SSH_ASKPASS_REQUIRE", "never")
         .arg(target)
         .arg(&remote)
-        .stdin(std::process::Stdio::inherit())
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| {
@@ -269,6 +268,11 @@ pub(super) fn format_ssh_invite_error(host: &str, code: Option<i32>, stderr: &st
         return format!("{host}: hc: command not found");
     }
     if code == Some(255) {
+        if wants_login(trimmed) {
+            return format!(
+                "SSH authentication failed for {host}; use an SSH key or agent, or run 'hc home invite' on the Home and paste the code into 'hc join'"
+            );
+        }
         let detail = trimmed.lines().rev().find(|l| !l.trim().is_empty()).map_or("connection failed", str::trim);
         return format!(
             "could not fetch an invite from {host} over ssh ({detail}); run 'hc home invite' on the Home and paste the code into 'hc join'"

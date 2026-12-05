@@ -7,12 +7,23 @@ mod net;
 mod service;
 
 pub(crate) use member::{
-    Enrollment, Home, Peer, colliding_ssh_machine, identity_available, is_target, leave, reload, status,
+    Enrollment, Home, Peer, colliding_ssh_machine, identity_available, is_target, leave, leave_offline, reload, status,
+    status_offline,
 };
-pub use service::{HomeCmd, Join, join, join_client, run};
+pub use service::join_client;
+pub(crate) use service::{HomeCmd, home_error, is_invite_code, join, run, serve, stdin_invite, ttl};
 pub(crate) use service::{restart_with, running_version};
 
 pub(crate) const FEATURE: &str = "home";
+
+pub(crate) fn format_remote_err(target: &str, err: crate::rpc::RpcError) -> std::io::Error {
+    let msg = if err.message.starts_with(&format!("{target}: ")) {
+        err.message
+    } else {
+        format!("{target}: {}", err.message)
+    };
+    if err.hint.trim().is_empty() { net::error(msg) } else { net::error(format!("{msg} ({})", err.hint.trim())) }
+}
 
 pub(crate) async fn peer_closed(peer: Option<&Peer>) {
     match peer {

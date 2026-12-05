@@ -305,7 +305,8 @@ touch '{root}/copied'
         for file in [&wrapper, &scp] {
             std::fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         }
-        s.env.push(("PATH".into(), format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())));
+        std::fs::write(s.root.join(".bash_profile"), format!("export PATH=\"{}:$PATH\"\n", bin.display())).unwrap();
+        s.env.push(("SHELL".into(), "/bin/bash".into()));
         s.env.push(("HC_SSH".into(), wrapper.display().to_string()));
         s.env.push(("HERDR_RELEASES_URL".into(), format!("file://{}", s.root.join("releases").display())));
         let (_, missing) = s.err(&["--json", "machine", "add", "windows-msys"]);
@@ -313,6 +314,7 @@ touch '{root}/copied'
         let added = s.json(&["machine", "add", "windows-msys", "--install"]);
         assert_eq!(added["id"], rohan.json(&["server", "status"])["core"]["id"], "{added}");
         assert!(s.root.join("installed").exists(), "the native installer ran");
+        assert_eq!(added["installed"], "herdr-core test");
         s.json(&["machine", "rm", "windows-msys"]);
     }
 }

@@ -1,6 +1,7 @@
 use super::state::{EXPIRED_TOMBSTONE_GRACE, Shared};
 use super::*;
 use crate::api::CoreInfo;
+use crate::api::EnrollmentPolicy;
 use crate::home::book::{Inbound, Member, Policy};
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -20,7 +21,7 @@ fn a_burst_of_sandbox_joins_expires_without_leaving_members_in_the_book() {
     let mut joined = Vec::new();
     for i in 0..12 {
         let policy = EnrollmentPolicy { temp: true, ttl: Some(60), ..Default::default() };
-        let invite = shared.invite(InviteArgs { policy, ..Default::default() }).unwrap();
+        let invite = shared.invite(HomeInviteParams { policy, ..Default::default() }).unwrap();
         let invite = Invite::decode(invite["token"].as_str().unwrap()).unwrap();
         let key = SecretKey::generate();
         let name = format!("room-{i}");
@@ -361,7 +362,7 @@ fn invite_with_outbound_off_enrolls_atomically_and_filters_peer_hints() {
     shared.hints.lock().unwrap().insert(desk_key, vec!["10.0.0.5:5555".parse().unwrap()]);
 
     let minted = shared
-        .invite(InviteArgs {
+        .invite(HomeInviteParams {
             policy: EnrollmentPolicy { outbound: Some(Outbound::Off), ..Default::default() },
             ..Default::default()
         })

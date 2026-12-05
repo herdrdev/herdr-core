@@ -33,10 +33,12 @@ pub const FINISHED_LINES: usize = 1000;
 pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM"];
 
 mod doc;
+mod home;
 mod put;
 mod run;
 mod types;
 use doc::*;
+use home::*;
 use put::*;
 pub use put::{begin_read, forget_puts};
 mod waiting;
@@ -85,6 +87,30 @@ methods! { Ctx<'_>;
     "server.restart" => server_restart, RestartParams => StopResult,
         "Planned restart (e.g. after an update): screens are saved, programs keep running, the next core adopts them.",
         errors ["invalid_params"];
+    "home.init" => home_init, HomeInitParams => HomeInitResult,
+        "Create and start a Home on this machine.",
+        errors ["denied", "home", "needs_update", "internal"];
+    "home.stop" => home_stop, Empty => HomeStopResult,
+        "Stop the Home process on this machine and disable its automatic start.",
+        errors ["denied", "home", "internal"];
+    "home.invite" => home_invite, HomeInviteParams => HomeInviteResult,
+        "Create a one-use Home invitation or manage pending invitations.",
+        errors ["denied", "home", "internal"];
+    "home.add" => home_add, HomeAddParams => HomeAddResult,
+        "Enroll a machine over SSH, optionally installing this hc if needed.",
+        errors ["denied", "home", "hc_missing", "incompatible", "needs_update", "internal"];
+    "home.list" => home_list, Empty => HomeListResult,
+        "List enrolled Home devices and recent joins.",
+        errors ["denied", "home", "internal"];
+    "home.rm" => home_rm, HomeMemberParams => HomeRemoveResult,
+        "Remove a member across the Home.",
+        errors ["denied", "home", "internal"];
+    "home.access" => home_access, HomeAccessParams => HomeAccessResult,
+        "See or change a member's terminal access.",
+        errors ["denied", "home", "internal"];
+    "home.join" => home_join, HomeJoinParams => HomeJoinResult,
+        "Join a Home using an invitation code or an SSH host.",
+        errors ["denied", "home", "home_removed", "internal"];
     "home.status" => home_status, Empty => HomeStatusResult,
         "This core's Home enrollment, control connection state, and local blocks.",
         errors ["denied", "internal"];
@@ -171,15 +197,18 @@ methods! { Ctx<'_>;
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
         "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
         errors ["not_found", "machine_unknown"];
-    "machine.add" => machine_add, MachineAddParams => crate::machines::Machine,
+    "machine.add" => machine_add, MachineAddParams => MachineAddResult,
         "Add another machine: dial it over ssh, check that hc answers there, and keep it under a name.",
-        errors ["invalid_params", "name_taken", "already_added", "unreachable", "hc_missing", "incompatible", "denied"];
+        errors ["invalid_params", "name_taken", "already_added", "unreachable", "hc_missing", "incompatible", "install_failed", "needs_update", "internal", "denied"];
     "machine.list" => machine_list, Empty => MachineListResult,
         "The machines this core has added.",
         errors ["denied"];
     "machine.connect" => machine_connect, MachineParams => crate::remote::MachineView,
         "Dial a machine now instead of at its next retry (after a login), and report its line.",
         errors ["machine_unknown", "denied"];
+    "machine.update" => machine_update, MachineParams => MachineUpdateResult,
+        "Copy this hc to an SSH machine and restart its core, keeping terminals running.",
+        errors ["denied", "machine_unknown", "unreachable", "install_failed", "needs_update", "internal"];
     "machine.rename" => machine_rename, MachineRenameParams => crate::machines::Machine,
         "Give a machine a new name here. Only this core's name for it changes.",
         errors ["invalid_params", "name_taken", "machine_unknown", "denied"];
@@ -655,7 +684,10 @@ fn free_name(core: &Core, st: &crate::runtime::State, name: &str) -> Result<(), 
     Ok(())
 }
 
-async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machines::Machine, RpcError> {
+async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<MachineAddResult, RpcError> {
+    if p.install && from_afar(core) {
+        return Err(RpcError::new("denied", "install hc from this core's console", ""));
+    }
     let (target, via) = match (p.target, p.via) {
         (Some(target), None) => (crate::machines::ssh_target(target), false),
         (None, Some(command)) => (command, true),
@@ -676,7 +708,13 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
             }),
     };
     name(&core.lock())?;
-    let hello = crate::machines::hello(&core.paths, to, p.session.as_deref()).await?;
+    let (hello, installed) = match crate::machines::hello(&core.paths, to, p.session.as_deref()).await {
+        Err(err) if p.install && crate::machines::can_install(&err) => {
+            let version = install_machine(core, target.clone(), via, p.session.clone()).await?;
+            (crate::machines::hello(&core.paths, to, p.session.as_deref()).await?, Some(version))
+        }
+        result => (result?, None),
+    };
     let text = |k: &str| hello["core"][k].as_str().unwrap_or_default().to_string();
     let id = text("id");
     if core.home().is_some_and(|home| home.has_core(&id)) {
@@ -722,7 +760,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     if let Some(home) = core.home() {
         home.sync_machines(core.core);
     }
-    Ok(machine)
+    Ok(MachineAddResult { machine, installed })
 }
 
 async fn home_status(core: Ctx<'_>, _: Empty) -> Result<HomeStatusResult, RpcError> {
@@ -778,6 +816,36 @@ async fn machine_connect(core: Ctx<'_>, p: MachineParams) -> Result<crate::remot
         crate::remote::dialed(core, &m.id).await;
     }
     Ok(crate::remote::view(&core.lock(), &m))
+}
+
+async fn install_machine(
+    core: Ctx<'_>,
+    target: String,
+    via: bool,
+    session: Option<String>,
+) -> Result<String, RpcError> {
+    let core = core.core.clone();
+    blocking(move || {
+        crate::machines::install(&core.paths, crate::machines::Reach { target: &target, via }, session.as_deref())
+    })
+    .await
+}
+
+async fn machine_update(core: Ctx<'_>, p: MachineParams) -> Result<MachineUpdateResult, RpcError> {
+    if from_afar(core) {
+        return Err(RpcError::new("denied", "update machines from this core's console", ""));
+    }
+    let machine = {
+        let st = core.lock();
+        st.machines.iter().find(|m| m.name == p.machine).cloned().ok_or_else(|| {
+            RpcError::new("machine_unknown", format!("unknown machine {:?}", p.machine), "see `hc machine ls`")
+        })?
+    };
+    if crate::home::is_target(&machine.target) {
+        return Err(RpcError::new("denied", "update this machine from a terminal there", "hc update"));
+    }
+    let version = install_machine(core, machine.target, machine.via, machine.session).await?;
+    Ok(MachineUpdateResult { machine: p.machine, version })
 }
 
 async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::machines::Machine, RpcError> {

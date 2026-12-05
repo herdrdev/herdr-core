@@ -1,5 +1,78 @@
 use crate::*;
 
+pub(super) fn admin_calls() -> [(&'static str, Value); 10] {
+    [
+        ("home.init", json!({})),
+        ("home.stop", json!({})),
+        ("home.invite", json!({})),
+        ("home.add", json!({"target": "nohc", "install": true})),
+        ("home.list", json!({})),
+        ("home.rm", json!({"member": "missing"})),
+        ("home.access", json!({"member": "missing"})),
+        ("home.join", json!({"target": "herdr-home/0:invalid"})),
+        ("machine.update", json!({"machine": "missing"})),
+        ("machine.add", json!({"via": "false", "name": "missing", "install": true})),
+    ]
+}
+
+#[test]
+fn home_admin_methods_deny_a_remote_peer_before_any_work() {
+    let home = Home::new();
+    let mut peer = common::framed::Framed::open_with(
+        &home.0,
+        json!({"framed": true, "core": {"id": "1".repeat(32), "name": "remote"}}),
+    );
+    for (method, params) in admin_calls() {
+        let reply = peer.call(method, params);
+        assert_eq!(reply["error"]["data"]["kind"], "denied", "{method}: {reply}");
+    }
+}
+
+#[test]
+fn home_admin_rpc_validates_local_and_remote_params() {
+    let home = Home::new();
+    let bin = home.0.root.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(&home.0.bin, bin.join("herdr-core")).unwrap();
+    let member = Session::new();
+    join(&member, &home.invite(), &["--name", "member"]);
+    let owner = home.0.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_owned();
+    eventually(Duration::from_secs(8), || {
+        rpc(&member, "machine.list", json!({}))["result"]["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == owner && m["state"] == "connected")
+    });
+    assert_eq!(rpc(&member, "home.list", json!({}))["result"]["members"].as_array().unwrap().len(), 2);
+    let pending = rpc(&home.0, "home.invite", json!({}))["result"]["id"].as_str().unwrap()[..8].to_owned();
+    for session in [&home.0, &member] {
+        for params in [
+            json!({"ttl": 60}),
+            json!({"temp": true, "ttl": 0}),
+            json!({"list": true, "cancel": ""}),
+            json!({"cancel": "", "temp": true, "ttl": 60}),
+        ] {
+            let reply = rpc(session, "home.invite", params.clone());
+            assert_eq!(reply["error"]["data"]["kind"], "home", "{params}: {reply}");
+        }
+    }
+    let after = rpc(&home.0, "home.invite", json!({"list": true}));
+    let invites = after["result"]["invites"].as_array().unwrap();
+    assert_eq!(invites.len(), 1, "{after}");
+    assert_eq!(invites[0]["id"], pending);
+
+    for (method, params, message) in [
+        ("home.init", json!({"ip": "127.0.0.1", "host": "localhost"}), "give either ip or host"),
+        ("home.join", json!({"target": null}), "give an invite code or an SSH host"),
+        ("home.add", json!({}), "give either target or via"),
+        ("home.add", json!({"target": "box", "via": "false"}), "give either target or via"),
+    ] {
+        let reply = rpc(&home.0, method, params);
+        assert_eq!(reply["error"]["message"], message, "{method}: {reply}");
+    }
+}
+
 #[test]
 fn outbound_off_sandbox_can_send_only_to_parent_and_everything_else_is_refused() {
     let home = Home::new();

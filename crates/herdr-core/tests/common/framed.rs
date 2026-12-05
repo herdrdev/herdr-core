@@ -20,11 +20,16 @@ pub struct Framed {
 
 impl Framed {
     pub fn open(s: &Session) -> Framed {
+        Self::open_with(s, json!({"framed": true}))
+    }
+
+    pub fn open_with(s: &Session, params: Value) -> Framed {
         s.json(&["server", "start"]);
         let stream = UnixStream::connect(s.socket()).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut writer = stream;
-        writeln!(writer, r#"{{"jsonrpc":"2.0","id":0,"method":"hello","params":{{"framed":true}}}}"#).unwrap();
+        let hello = json!({"jsonrpc": "2.0", "id": 0, "method": "hello", "params": params});
+        writeln!(writer, "{hello}").unwrap();
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         Framed { reader, writer, next_id: 1, stash: VecDeque::new() }

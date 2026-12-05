@@ -38,6 +38,32 @@ pub(crate) fn resume_env(key: &std::ffi::OsStr) -> bool {
     environment_key_eq(key, crate::resume::TOKEN)
 }
 
+fn verify_core_executable(path: std::path::PathBuf) -> std::io::Result<std::path::PathBuf> {
+    if path.is_file() { Ok(path) } else { Err(std::io::ErrorKind::NotFound.into()) }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn the_core_executable_check_preserves_a_stable_symlink() {
+    let dir = crate::test_tmp().join(format!("hc-exe-{}", random_hex()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stable = dir.join("hc");
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &stable).unwrap();
+    let checked = verify_core_executable(stable.clone()).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(checked, stable);
+}
+
+pub(crate) fn running_core_executable() -> Result<std::path::PathBuf, crate::rpc::RpcError> {
+    std::env::current_exe().and_then(verify_core_executable).map_err(|err| {
+        crate::rpc::RpcError::new(
+            "needs_update",
+            format!("cannot find the running core's executable: {err}"),
+            "restart the core with hc server restart",
+        )
+    })
+}
+
 pub(crate) fn resume_executable() -> std::io::Result<std::path::PathBuf> {
     let exe = std::env::current_exe()?;
     if exe.is_file() {
@@ -111,6 +137,7 @@ const CORE_INPUTS: &[&str] = &[
     "HC_SSH",
     "HC_STARTED_MS",
     "HC_STITCH_MS",
+    "HC_TEST_ISOLATED",
 ];
 
 pub(crate) fn capturing_login() -> bool {

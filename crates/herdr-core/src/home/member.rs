@@ -20,7 +20,7 @@ mod links;
 mod store;
 mod supervisor;
 pub(crate) use supervisor::{leave, reload, status};
-pub(super) use supervisor::{leave_offline, status_offline};
+pub(crate) use supervisor::{leave_offline, status_offline};
 #[cfg(test)]
 mod tests;
 pub(crate) use links::Peer;

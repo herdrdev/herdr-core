@@ -117,6 +117,27 @@ fn plain_mode_speaks_json_rpc_lines() {
 }
 
 #[test]
+fn new_cli_explains_an_older_running_core() {
+    let s = Session::new();
+    let socket = s.socket();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let older = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["method"], "home.list");
+        let err = herdr_core::rpc::RpcError::unknown_method("home.list");
+        writeln!(stream, "{}", herdr_core::rpc::response(request["id"].clone(), Err(err))).unwrap();
+    });
+    let (_, reply) = s.err(&["home", "ls"]);
+    older.join().unwrap();
+    assert_eq!(reply["error"]["kind"], "needs_update");
+    assert_eq!(reply["error"]["hint"], "restart or update the core");
+}
+
+#[test]
 fn a_list_without_machines_still_has_them() {
     let s = Session::new();
     s.json(&["server", "start"]);

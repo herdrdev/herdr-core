@@ -40,6 +40,21 @@ fn home_outlives_its_launching_terminal_and_recreates_its_socket_directory() {
 }
 
 #[test]
+fn home_serve_reports_startup_failure_before_resolving_core_paths() {
+    let session = Session::new();
+    let failure = session.root.join("start-error");
+    let output = session
+        .cmd()
+        .env("HC_SOCKET", "/".repeat(200))
+        .env("HC_HOME_START_ERROR", &failure)
+        .args(["home", "serve"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(failure.is_file(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
 fn home_init_reports_the_bind_failure_without_waiting_for_startup() {
     let session = Session::new();
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -49,11 +64,31 @@ fn home_init_reports_the_bind_failure_without_waiting_for_startup() {
     assert_ne!(code, 0);
     assert!(error["error"]["message"].as_str().unwrap().contains("in use"), "{error}");
     assert!(start.elapsed() < Duration::from_secs(5));
-    assert!(!session.connect_ok(), "failed bind must not start or designate the core");
     assert!(!session.root.join("state/herdr-home/test/home.json").exists());
     assert!(!session.root.join("state/herdr-core/test/home-member.json").exists());
     drop(occupied);
     Home(session).init(&["--ip", "127.0.0.1"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn operations_that_copy_or_start_the_core_executable_explain_when_it_was_deleted() {
+    let target = Session::new();
+    let mut session = Session::new();
+    session.env.push(common::fake_ssh(&session, &[("target", &target)]));
+    let executable = session.root.join("herdr-core");
+    std::fs::copy(&session.bin, &executable).unwrap();
+    let started = session.program(&executable).args(["server", "status"]).output().unwrap();
+    assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
+    session.json(&["machine", "add", "target"]);
+    std::fs::remove_file(executable).unwrap();
+
+    for (method, params) in [("home.init", json!({})), ("machine.update", json!({"machine": "target"}))] {
+        let reply = rpc(&session, method, params);
+        assert_eq!(reply["error"]["data"]["kind"], "needs_update", "{method}: {reply}");
+        assert_eq!(reply["error"]["data"]["hint"], "restart the core with hc server restart");
+    }
+    assert!(!session.root.join("state/herdr-home/test/home.json").exists());
 }
 
 #[test]
@@ -301,20 +336,26 @@ fn a_replacement_core_on_the_home_host_joins_as_an_ordinary_member() {
 }
 
 #[test]
-fn local_console_manages_the_home_with_its_core_stopped_and_sessions_stay_isolated() {
+fn home_outlives_the_core_and_sessions_stay_isolated() {
     let home = Home::new();
     let owner = home.state()["designated"].clone();
+    let invite = home.invite();
     home.0.json(&["server", "stop"]);
+    let member = Session::new();
+    let joined = join(&member, &invite, &["--name", "still-listening"]);
+    assert!(!home.0.connect_ok(), "joining uses the Home daemon while its core is stopped");
     let list = home.0.json(&["home", "ls"]);
-    assert_eq!(list["members"][0]["core"]["id"], owner);
-    assert!(!home.0.connect_ok());
+    assert!(home.0.connect_ok(), "home ls restarts the core to call its API");
+    let members = list["members"].as_array().unwrap();
+    assert!(members.iter().any(|m| m["core"]["id"] == owner));
+    assert!(members.iter().any(|m| m["key"] == joined["key"]));
     // Another HC_SESSION uses its own Home state dir and socket, never touching this Home.
     let other_ls = home.0.cmd().env("HC_SESSION", "another").args(["--json", "home", "ls"]).output().unwrap();
     assert!(!other_ls.status.success());
     let other_stop = home.0.cmd().env("HC_SESSION", "another").args(["--json", "home", "stop"]).output().unwrap();
     assert!(!other_stop.status.success());
     assert!(home.0.hc(&["home", "ls"]).status.success(), "the first session's Home is still running");
-    assert!(!home.0.root.join("state/herdr-core/another").exists());
+    assert!(!home.0.root.join("state/herdr-core/another/home-member.json").exists());
     assert!(!home.0.root.join("state/herdr-home/another").exists());
     with_free_port(|port| {
         json_output(
@@ -378,6 +419,7 @@ fn home_and_core_starts_isolate_agent_environment() {
         for banned in ["CLAUDECODE", "CODEX_CI", "CODEX_THREAD_ID", "FOO"] {
             assert!(!env.contains_key(banned), "{label}: {banned} leaked into pid {pid}: {env:?}");
         }
+        assert_eq!(env.get("HC_TEST_ISOLATED").map(String::as_str), Some("1"), "{label}: lost test isolation");
         assert_eq!(env.get("LOGIN_ONLY").map(String::as_str), Some("from-profile"), "{label}: missing login export");
         let path = env.get("PATH").cloned().unwrap_or_default();
         let login_dir = root.join("login-bin").display().to_string();
@@ -406,7 +448,7 @@ fn home_and_core_starts_isolate_agent_environment() {
     std::fs::copy(common::BIN, &installed).unwrap();
     home_session.bin = installed;
     setup_polluted(&mut home_session);
-    let mut home = Home(home_session);
+    let home = Home(home_session);
     let (port, _) = home.init(&[]);
     let home_pid = home_socket_status(&home.0)["pid"].as_u64().unwrap();
     assert_proc_clean(home_pid, &home.0.root, "home init daemon");
@@ -438,15 +480,15 @@ fn home_and_core_starts_isolate_agent_environment() {
             "#!/bin/sh\nshift\nexec env -i HOME={tr} SHELL=/bin/bash \
              PATH={tr}/agent-bin:{tbin}:/usr/bin:/bin \
              CLAUDECODE=1 CODEX_CI=1 CODEX_THREAD_ID=agent-123 FOO=bar \
-             HC_SESSION=test HC_SETTLE_MS=0 \
+             HC_SESSION=test HC_TEST_ISOLATED=1 HC_SETTLE_MS=0 \
              XDG_RUNTIME_DIR={tr}/run XDG_STATE_HOME={tr}/state XDG_CONFIG_HOME={tr}/config \
              sh -c \"$*\"\n"
         ),
     )
     .unwrap();
     std::fs::set_permissions(&polluted_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    home.0.env.push(("HC_SSH".into(), polluted_ssh.display().to_string()));
-    home.0.json(&["home", "add", "target", "--name", "target"]);
+    let via = format!("{} target", polluted_ssh.display());
+    home.0.json(&["home", "add", "--via", &via, "--name", "target"]);
     assert_core_clean(&target, "home add target core");
 
     // 5. `hc update --from` isolates both core and restarted Home (running core, and stopped core with dest != exe).

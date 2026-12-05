@@ -35,7 +35,7 @@ layout or a workspace to return to, it does not belong here.
   no vendor-specific logic. This is the one most likely to be helpfully
   added; don't.
 - Every action reports what was observed, never what was assumed.
-- One API; the CLI is one call per command. The schema is generated from one
+- Every command wraps one API method and every method has a command, except explicit CLI-only and API-only entries. The schema is generated from one
   method table, so params and results in `api/types.rs` are also CLI args and
   the published schema. Change them and regenerate:
   `HC_UPDATE_SCHEMA=1 cargo test -p herdr-core --test m0`.

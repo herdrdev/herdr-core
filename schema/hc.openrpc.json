@@ -404,6 +404,95 @@
         ],
         "type": "object"
       },
+      "HomeAccessResult": {
+        "properties": {
+          "inbound_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "member": {
+            "$ref": "#/components/schemas/HomeMember"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/HomePolicy"
+          },
+          "warning": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "member",
+          "policy"
+        ],
+        "type": "object"
+      },
+      "HomeAddResult": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "added": {
+                "type": "string"
+              },
+              "expires_at": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "installed": {
+                "description": "Version reported by the installer, when hc was copied.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "key": {
+                "type": "string"
+              },
+              "outbound_off": {
+                "type": "boolean"
+              },
+              "target": {
+                "type": "string"
+              },
+              "temp": {
+                "type": "boolean"
+              },
+              "ttl": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "added",
+              "key",
+              "target",
+              "temp",
+              "outbound_off"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "type": "object"
+          }
+        ]
+      },
       "HomeBlockResult": {
         "properties": {
           "blocked": {
@@ -436,6 +525,199 @@
         ],
         "type": "object"
       },
+      "HomeInbound": {
+        "oneOf": [
+          {
+            "enum": [
+              "everyone",
+              "nobody"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "selected": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "selected"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "HomeInitResult": {
+        "properties": {
+          "keeps_running_after_logout": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "listening": {
+            "type": "string"
+          },
+          "logout_linger_user": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "moved": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "qad_port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "relay_off": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "listening",
+          "relay_off"
+        ],
+        "type": "object"
+      },
+      "HomeInviteResult": {
+        "anyOf": [
+          {
+            "properties": {
+              "expires_in_secs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "id": {
+                "type": "string"
+              },
+              "outbound_off": {
+                "type": "boolean"
+              },
+              "ssh_host": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "token": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "token",
+              "id",
+              "expires_in_secs",
+              "outbound_off"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "invites": {
+                "items": {
+                  "$ref": "#/components/schemas/HomePendingInvite"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "invites"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "cancelled": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "cancelled"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "member": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/HomeMember"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "used": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "used",
+              "key"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "expired": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "missing": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "used": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "used"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "HomeJoinResult": {
+        "properties": {
+          "joined": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "joined",
+          "key"
+        ],
+        "type": "object"
+      },
       "HomeLeaveResult": {
         "properties": {
           "home_notified": {
@@ -459,6 +741,190 @@
         },
         "required": [
           "left"
+        ],
+        "type": "object"
+      },
+      "HomeListResult": {
+        "properties": {
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/HomeMember"
+            },
+            "type": "array"
+          },
+          "recent_joins": {
+            "items": {
+              "$ref": "#/components/schemas/HomeRecentJoin"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "waiting": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "members"
+        ],
+        "type": "object"
+      },
+      "HomeMember": {
+        "properties": {
+          "core": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CoreInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "inbound_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "online": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HomePolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "name"
+        ],
+        "type": "object"
+      },
+      "HomePendingInvite": {
+        "properties": {
+          "expires_in_secs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "inbound": {
+            "$ref": "#/components/schemas/HomeInbound"
+          },
+          "inbound_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "outbound_off": {
+            "type": "boolean"
+          },
+          "temp": {
+            "type": "boolean"
+          },
+          "ttl": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "expires_in_secs",
+          "temp",
+          "outbound_off",
+          "inbound"
+        ],
+        "type": "object"
+      },
+      "HomePolicy": {
+        "properties": {
+          "expires_at": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "inbound": {
+            "$ref": "#/components/schemas/HomeInbound"
+          },
+          "outbound_off": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "inbound",
+          "outbound_off"
+        ],
+        "type": "object"
+      },
+      "HomeRecentJoin": {
+        "properties": {
+          "joined_at": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "key",
+          "kind",
+          "joined_at"
+        ],
+        "type": "object"
+      },
+      "HomeRemoveResult": {
+        "properties": {
+          "removed": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "removed"
         ],
         "type": "object"
       },
@@ -545,6 +1011,17 @@
         "required": [
           "joined",
           "blocked"
+        ],
+        "type": "object"
+      },
+      "HomeStopResult": {
+        "properties": {
+          "stopped": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "stopped"
         ],
         "type": "object"
       },
@@ -736,6 +1213,78 @@
         ],
         "type": "object"
       },
+      "MachineAddResult": {
+        "properties": {
+          "host": {
+            "description": "What that core calls itself (its hostname).",
+            "type": "string"
+          },
+          "id": {
+            "description": "The other core's permanent id.",
+            "type": "string"
+          },
+          "installed": {
+            "description": "Version reported by the installer, when hc was copied.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keeps_running_after_logout": {
+            "default": null,
+            "description": "Last observed systemd logout protection; null for old or unsupported cores.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "logout_linger_user": {
+            "default": null,
+            "description": "Remote account for loginctl enable-linger, when applicable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "What this core calls it: `rohan` in `rohan/t7`.",
+            "type": "string"
+          },
+          "session": {
+            "description": "The hc session there (null: its default).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "description": "How it is reached: an ssh target, or (`via`) a command.",
+            "type": "string"
+          },
+          "temporary": {
+            "default": false,
+            "description": "Short-lived (a sandbox for a task): clients may show it apart from the\nmachines that stay. hc treats it like any other.",
+            "type": "boolean"
+          },
+          "version": {
+            "description": "Its hc version when last seen.",
+            "type": "string"
+          },
+          "via": {
+            "default": false,
+            "description": "`target` is a command that runs a shell line there, given as its last\nargument, like ssh (a provider's own CLI, ssh with its options).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "target",
+          "id",
+          "host",
+          "version"
+        ],
+        "type": "object"
+      },
       "MachineListResult": {
         "properties": {
           "machines": {
@@ -747,6 +1296,21 @@
         },
         "required": [
           "machines"
+        ],
+        "type": "object"
+      },
+      "MachineUpdateResult": {
+        "properties": {
+          "machine": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "machine",
+          "version"
         ],
         "type": "object"
       },
@@ -846,6 +1410,13 @@
           "state"
         ],
         "type": "object"
+      },
+      "Outbound": {
+        "enum": [
+          "on",
+          "off"
+        ],
+        "type": "string"
       },
       "PutBeginResult": {
         "properties": {
@@ -1877,6 +2448,638 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/StopResult"
+        }
+      }
+    },
+    {
+      "description": "Create and start a Home on this machine.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "home"
+          },
+          "message": "home"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.init",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Public DNS name clients will use (enables the relay).",
+          "name": "host",
+          "required": false,
+          "schema": {
+            "description": "Public DNS name clients will use (enables the relay).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Public IPv4 or IPv6 address clients will use (enables the relay).",
+          "name": "ip",
+          "required": false,
+          "schema": {
+            "description": "Public IPv4 or IPv6 address clients will use (enables the relay).",
+            "format": "ip",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Port to listen on (default: 7501 private, 443 public).",
+          "name": "port",
+          "required": false,
+          "schema": {
+            "description": "Port to listen on (default: 7501 private, 443 public).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeInitResult"
+        }
+      }
+    },
+    {
+      "description": "Stop the Home process on this machine and disable its automatic start.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "home"
+          },
+          "message": "home"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.stop",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeStopResult"
+        }
+      }
+    },
+    {
+      "description": "Create a one-use Home invitation or manage pending invitations.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "home"
+          },
+          "message": "home"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.invite",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Cancel pending unused invitations (all, or pass an id prefix from --list).",
+          "name": "cancel",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Cancel pending unused invitations (all, or pass an id prefix from --list).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Who can open terminals there: everyone, nobody, or comma-separated members.",
+          "name": "inbound",
+          "required": false,
+          "schema": {
+            "default": [],
+            "description": "Who can open terminals there: everyone, nobody, or comma-separated members.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "List pending unused invitations without printing their secret codes.",
+          "name": "list",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "List pending unused invitations without printing their secret codes.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Allow opening or controlling terminals on other machines (off allows reporting to the parent only).",
+          "name": "outbound",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Outbound"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Allow opening or controlling terminals on other machines (off allows reporting to the parent only)."
+          }
+        },
+        {
+          "description": "Query whether a specific invitation id prefix was redeemed (internal, used by `hc home add`).",
+          "name": "status",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Query whether a specific invitation id prefix was redeemed (internal, used by `hc home add`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Enroll a temporary sandbox (defaults to outbound off; override with `--outbound on`).",
+          "name": "temp",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Enroll a temporary sandbox (defaults to outbound off; override with `--outbound on`).",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Sandbox lifetime from joining, e.g. 30m or 4h.",
+          "name": "ttl",
+          "required": false,
+          "schema": {
+            "description": "Sandbox lifetime from joining, e.g. 30m or 4h.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeInviteResult"
+        }
+      }
+    },
+    {
+      "description": "Enroll a machine over SSH, optionally installing this hc if needed.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "home"
+          },
+          "message": "home"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "hc_missing"
+          },
+          "message": "hc_missing"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "incompatible"
+          },
+          "message": "incompatible"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.add",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Validate the add request and Home access without contacting the target. Returns an empty result.",
+          "name": "check",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Validate the add request and Home access without contacting the target. Returns an empty result.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Who can open terminals there: everyone, nobody, or comma-separated members.",
+          "name": "inbound",
+          "required": false,
+          "schema": {
+            "default": [],
+            "description": "Who can open terminals there: everyone, nobody, or comma-separated members.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "Copy this hc there if it is missing or incompatible.",
+          "name": "install",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Copy this hc there if it is missing or incompatible.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Name other Home members will see (default: the target's core name).",
+          "name": "name",
+          "required": false,
+          "schema": {
+            "description": "Name other Home members will see (default: the target's core name).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Allow opening or controlling terminals on other machines (off allows reporting to the parent only).",
+          "name": "outbound",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Outbound"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Allow opening or controlling terminals on other machines (off allows reporting to the parent only)."
+          }
+        },
+        {
+          "description": "How ssh reaches it: `vps`, `can@10.0.0.7`, `can@10.0.0.7:2222`, a Host from ~/.ssh/config.",
+          "name": "target",
+          "required": false,
+          "schema": {
+            "description": "How ssh reaches it: `vps`, `can@10.0.0.7`, `can@10.0.0.7:2222`, a Host from ~/.ssh/config.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Enroll a temporary sandbox (defaults to outbound off; override with `--outbound on`).",
+          "name": "temp",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Enroll a temporary sandbox (defaults to outbound off; override with `--outbound on`).",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Sandbox lifetime from joining, e.g. 30m or 4h.",
+          "name": "ttl",
+          "required": false,
+          "schema": {
+            "description": "Sandbox lifetime from joining, e.g. 30m or 4h.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Reach it with this command instead of ssh (same as `hc machine add --via`).",
+          "name": "via",
+          "required": false,
+          "schema": {
+            "description": "Reach it with this command instead of ssh (same as `hc machine add --via`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeAddResult"
+        }
+      }
+    },
+    {
+      "description": "List enrolled Home devices and recent joins.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "home"
+          },
+          "message": "home"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeListResult"
+        }
+      }
+    },
+    {
+      "description": "Remove a member across the Home.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "home"
+          },
+          "message": "home"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.rm",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Member name or key.",
+          "name": "member",
+          "required": true,
+          "schema": {
+            "description": "Member name or key.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeRemoveResult"
+        }
+      }
+    },
+    {
+      "description": "See or change a member's terminal access.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "home"
+          },
+          "message": "home"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.access",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who can open terminals here: everyone, nobody, or comma-separated members.",
+          "name": "inbound",
+          "required": false,
+          "schema": {
+            "default": [],
+            "description": "Who can open terminals here: everyone, nobody, or comma-separated members.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "Member name or key.",
+          "name": "member",
+          "required": true,
+          "schema": {
+            "description": "Member name or key.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Allow opening or controlling terminals on other machines (off allows reporting to the parent only).",
+          "name": "outbound",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Outbound"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Allow opening or controlling terminals on other machines (off allows reporting to the parent only)."
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeAccessResult"
+        }
+      }
+    },
+    {
+      "description": "Join a Home using an invitation code or an SSH host.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "home"
+          },
+          "message": "home"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "home_removed"
+          },
+          "message": "home_removed"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.join",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Name other members will see.",
+          "name": "name",
+          "required": false,
+          "schema": {
+            "description": "Name other members will see.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "An invite code (`herdr-home/0:...`) or an SSH host running the Home (e.g. `vps`).",
+          "name": "target",
+          "required": false,
+          "schema": {
+            "description": "An invite code (`herdr-home/0:...`) or an SSH host running the Home (e.g. `vps`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeJoinResult"
         }
       }
     },
@@ -4584,6 +5787,27 @@
         {
           "code": -32000,
           "data": {
+            "kind": "install_failed"
+          },
+          "message": "install_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        },
+        {
+          "code": -32000,
+          "data": {
             "kind": "denied"
           },
           "message": "denied"
@@ -4592,6 +5816,16 @@
       "name": "machine.add",
       "paramStructure": "by-name",
       "params": [
+        {
+          "description": "Copy this hc there when it has none or one too old, without asking\n(for scripts; in a terminal you are asked).",
+          "name": "install",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Copy this hc there when it has none or one too old, without asking\n(for scripts; in a terminal you are asked).",
+            "type": "boolean"
+          }
+        },
         {
           "description": "What to call it here (default: the target's host).",
           "name": "name",
@@ -4654,7 +5888,7 @@
       "result": {
         "name": "result",
         "schema": {
-          "$ref": "#/components/schemas/Machine"
+          "$ref": "#/components/schemas/MachineAddResult"
         }
       }
     },
@@ -4714,6 +5948,72 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/MachineView"
+        }
+      }
+    },
+    {
+      "description": "Copy this hc to an SSH machine and restart its core, keeping terminals running.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unreachable"
+          },
+          "message": "unreachable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "install_failed"
+          },
+          "message": "install_failed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "machine.update",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The machine's name.",
+          "name": "machine",
+          "required": true,
+          "schema": {
+            "description": "The machine's name.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MachineUpdateResult"
         }
       }
     },

@@ -116,7 +116,7 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
     status_with(&core.paths, core.home().as_deref(), &machines)
 }
 
-pub(in crate::home) fn status_offline(paths: &Paths) -> Result<crate::api::HomeStatusResult, RpcError> {
+pub(crate) fn status_offline(paths: &Paths) -> Result<crate::api::HomeStatusResult, RpcError> {
     let machines: Vec<Machine> =
         read_state(&paths.state.join("machines.json")).map_err(|err| RpcError::internal(err.to_string()))?;
     status_with(paths, None, &machines)
@@ -269,7 +269,7 @@ fn leave_error(err: io::Error) -> RpcError {
     }
 }
 
-pub(in crate::home) fn leave_offline(paths: &Paths) -> Result<crate::api::HomeLeaveResult, RpcError> {
+pub(crate) fn leave_offline(paths: &Paths) -> Result<crate::api::HomeLeaveResult, RpcError> {
     service::runtime().map_err(leave_error)?.block_on(leave_local(paths)).map_err(leave_error)
 }
 

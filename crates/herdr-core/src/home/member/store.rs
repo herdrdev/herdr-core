@@ -1,7 +1,7 @@
 use crate::home::book::{self, Book, Enroll, Hints, HomeAddr, Invite, Member, Snapshot, clock};
 use crate::home::net::error;
 use crate::home::removed_error;
-use crate::home::service::{self, Join};
+use crate::home::service;
 use crate::paths::{Paths, read_state, write_secret, write_secret_nosync};
 use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
@@ -264,8 +264,8 @@ pub(in crate::home) fn designate(
     save_local(&file, &local)
 }
 
-pub(in crate::home) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Value> {
-    join_inner(paths, args.name, false, invite)
+pub(in crate::home) fn join(paths: &Paths, name: Option<String>, invite: Invite) -> io::Result<Value> {
+    join_inner(paths, name, false, invite)
 }
 
 pub(in crate::home) fn join_client(paths: &Paths, name: Option<String>, invite: Invite) -> io::Result<Value> {

@@ -30,8 +30,47 @@ pub(super) fn linger_user(m: &Value) -> String {
 }
 
 /// A person who can answer ssh's questions (a password, a code, a host key).
-fn at_terminal() -> bool {
+pub(super) fn at_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+fn confirm_install(
+    target: &str,
+    err: &RpcError,
+    call: &impl Fn(&str, Value) -> Result<Value, RpcError>,
+) -> Result<bool, RpcError> {
+    let status = call("server.status", json!({}))?;
+    let version =
+        status["version"].as_str().ok_or_else(|| RpcError::internal("the running core did not report its version"))?;
+    let what = if err.kind == "hc_missing" { "has no hc" } else { "has an hc too old to talk to" };
+    eprint!("{target} {what}. Copy this hc ({version}) there? [Y/n] ");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).map_err(|err| RpcError::internal(err.to_string()))?;
+    Ok(!answer.trim().to_lowercase().starts_with('n'))
+}
+
+pub(super) fn add_installing(
+    target: &str,
+    method: &str,
+    mut params: Value,
+    call: &impl Fn(&str, Value) -> Result<Value, RpcError>,
+    declined: impl FnOnce(RpcError) -> RpcError,
+) -> Result<Value, RpcError> {
+    let install = params["install"] == true;
+    let value = match call(method, params.clone()) {
+        Err(err) if !install && at_terminal() && crate::machines::can_install(&err) => {
+            if !confirm_install(target, &err, call)? {
+                return Err(declined(err));
+            }
+            params["install"] = true.into();
+            call(method, params)?
+        }
+        result => result?,
+    };
+    if let Some(version) = value["installed"].as_str() {
+        eprintln!("{target} now has {version}");
+    }
+    Ok(value)
 }
 
 /// How a listed machine is reached.
@@ -53,23 +92,7 @@ pub(super) fn machine(
             if at_terminal() {
                 crate::machines::login(paths, reach)?;
             }
-            let m = match call("machine.add", to(&p)) {
-                Err(e) if (p.install || at_terminal()) && matches!(e.kind.as_str(), "hc_missing" | "incompatible") => {
-                    let what = if e.kind == "hc_missing" { "has no hc" } else { "has an hc too old to talk to" };
-                    if !p.install {
-                        eprint!("{target} {what}. Copy this hc ({}) there? [Y/n] ", env!("CARGO_PKG_VERSION"));
-                        let mut answer = String::new();
-                        std::io::stdin().read_line(&mut answer).map_err(|err| RpcError::internal(err.to_string()))?;
-                        if answer.trim().to_lowercase().starts_with('n') {
-                            return Err(e);
-                        }
-                    }
-                    let version = crate::machines::install(paths, reach, p.session.as_deref())?;
-                    eprintln!("{target} now has {version}");
-                    call("machine.add", to(&p))?
-                }
-                other => other?,
-            };
+            let m = add_installing(&target, "machine.add", to(&p), &call, std::convert::identity)?;
             let mut human = format!("added {}: {} answers, hc {}", s(&m["name"]), s(&m["target"]), s(&m["version"]));
             if m["keeps_running_after_logout"] == false {
                 human.push_str(&format!(
@@ -136,22 +159,10 @@ pub(super) fn machine(
             Out { json: m, human }
         }
         MachineCmd::Update(p) => {
-            let r = call("machine.list", json!({}))?;
-            let found =
-                r["machines"].as_array().into_iter().flatten().find(|m| m["name"] == p.machine.as_str()).cloned();
-            let Some(m) = found else {
-                return Err(RpcError::new(
-                    "machine_unknown",
-                    format!("unknown machine {:?}", p.machine),
-                    "see `hc machine ls`",
-                ));
-            };
-            if m["home"] == true {
-                return Err(RpcError::new("denied", "update this machine from a terminal there", "hc update"));
-            }
-            let version = crate::machines::install(paths, reach_of(&m), m["session"].as_str())?;
+            let value = call("machine.update", to(&p))?;
+            let version = s(&value["version"]);
             let human = format!("{} now runs {version}; its terminals kept running", p.machine);
-            Out { json: json!({"machine": p.machine, "version": version}), human }
+            Out { json: value, human }
         }
         MachineCmd::Rename(p) => {
             let m = call("machine.rename", to(&p))?;

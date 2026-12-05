@@ -219,13 +219,31 @@ fn ssh(paths: &crate::paths::Paths, target: &str, extra: &[&str]) -> std::proces
 /// login stays up for the core's connections (10 minutes once unused). A
 /// command (`via`) logs in its own way: nothing to do.
 pub fn login(paths: &crate::paths::Paths, to: Reach) -> Result<(), RpcError> {
+    open_login(paths, to, false)
+}
+
+pub(crate) fn login_batch(paths: &crate::paths::Paths, to: Reach) {
+    // The core reports dialing errors if the caller's SSH agent could not open a shared login.
+    let _ = open_login(paths, to, true);
+}
+
+fn open_login(paths: &crate::paths::Paths, to: Reach, batch: bool) -> Result<(), RpcError> {
     check_target(to)?;
     let target = to.target;
     if to.via || cfg!(windows) {
         return Ok(());
     }
     paths.create_dirs().map_err(|e| RpcError::internal(e.to_string()))?;
-    let mut cmd = ssh(paths, target, &["BatchMode=no", "ControlPersist=600"]);
+    let options: &[_] = if batch {
+        &["BatchMode=yes", "ControlPersist=600", "ConnectTimeout=10"]
+    } else {
+        &["BatchMode=no", "ControlPersist=600"]
+    };
+    let mut cmd = ssh(paths, target, options);
+    if batch {
+        use std::process::Stdio;
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    }
     cmd.env_remove("SSH_ASKPASS").env("SSH_ASKPASS_REQUIRE", "never").arg(target).arg("exit");
     match cmd.status() {
         Ok(s) if s.success() => Ok(()),
@@ -498,6 +516,10 @@ fn run_raw(
     Ok(out)
 }
 
+pub(crate) fn can_install(err: &RpcError) -> bool {
+    matches!(err.kind.as_str(), "hc_missing" | "incompatible")
+}
+
 /// Copies this very hc to `target` (same OS and CPU only), swaps it in at
 /// ~/.local/bin/herdr-core (adding `hc` beside it only if there is none),
 /// and restarts hc there in `session`, so terminals there keep running.
@@ -508,6 +530,9 @@ pub fn install(paths: &crate::paths::Paths, to: Reach, session: Option<&str>) ->
     if let Some(s) = session {
         check_name(s)?;
     }
+    let current = crate::platform::running_core_executable()?
+        .canonicalize()
+        .map_err(|err| RpcError::internal(format!("cannot find this hc: {err}")))?;
     let here = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     let probe = run_raw(paths, to, "uname -sm", b"")?;
     let there = platform(&last_line(&probe.stdout));
@@ -535,9 +560,6 @@ pub fn install(paths: &crate::paths::Paths, to: Reach, session: Option<&str>) ->
     let scratch = crate::releases::Scratch::new()?;
     let macos = there.starts_with("macos ");
     let bundle = !macos || run_there(paths, to, "id -u", b"")? != "0";
-    let current = std::env::current_exe()
-        .and_then(|path| path.canonicalize())
-        .map_err(|e| RpcError::internal(format!("cannot find this hc: {e}")))?;
     let bin = if there == here && (bundle || !current.ends_with("Herdr Core.app/Contents/MacOS/herdr-core")) {
         current
     } else {
@@ -719,6 +741,12 @@ mod tests {
             "could not fetch an invite from vps over ssh (ssh: connect to host vps port 22: Connection refused)"
         ));
         assert!(ssh_fail.contains("run 'hc home invite' on the Home and paste the code into 'hc join'"));
+
+        let login = format_ssh_invite_error("vps", Some(255), "user@vps: Permission denied (publickey,password).");
+        assert!(
+            login.contains("use an SSH key or agent") && login.contains("paste the code into 'hc join'"),
+            "{login}"
+        );
 
         let remote_hc = format_ssh_invite_error(
             "vps",

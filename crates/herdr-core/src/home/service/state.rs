@@ -1,4 +1,4 @@
-use super::{InviteArgs, Outbound, https};
+use super::{HomeInviteParams, Outbound, https};
 use crate::home::book::{
     self, Book, Control, Enroll, Hints, HomeAddr, Inbound, Invite, LeaveRequest, Policy, RemovalProbe, Revocation,
     Server, SignedBook, Snapshot, clock,
@@ -212,10 +212,8 @@ impl Shared {
         self.snapshot_from_read(&self.read_snapshot(), recipient)
     }
 
-    pub(super) fn invite(&self, args: InviteArgs) -> io::Result<Value> {
-        if args.policy.temp != args.policy.ttl.is_some() || args.policy.ttl == Some(0) {
-            return Err(error("give --temp and --ttl together"));
-        }
+    pub(super) fn invite(&self, args: HomeInviteParams) -> io::Result<Value> {
+        args.policy.check()?;
         let outbound_off = args.policy.outbound_off();
         let token = format!("{}{}", platform::random_hex(), platform::random_hex());
         let hash = token_hash(&token);

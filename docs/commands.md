@@ -304,7 +304,7 @@ Options:
 JSON result fields
   added (member name), key (member key), target (SSH target or --via command),
   temp and outbound_off (booleans). Temporary members also include ttl (seconds)
-  and expires_at (Unix seconds).
+  and expires_at (Unix seconds). If hc was copied, installed is its version.
 ```
 
 ## hc home block

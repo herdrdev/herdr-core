@@ -1,8 +1,8 @@
 //! `hc`: one API call per command. Tables for people, JSON when piped or `--json`.
 
 use crate::api::{
-    AttachParams, ExecParams, InterruptParams, KeysParams, LabelParams, ListParams, PutParams, ReadParams, RunParams,
-    SendParams, SubscribeParams, TerminalParams, WaitParams,
+    AttachParams, ExecParams, HomeJoinParams, InterruptParams, KeysParams, LabelParams, ListParams, PutParams,
+    ReadParams, RunParams, SendParams, SubscribeParams, TerminalParams, WaitParams,
 };
 use crate::client;
 use crate::paths::Paths;
@@ -13,12 +13,14 @@ use serde_json::{Value, json};
 use std::io::{IsTerminal, Read};
 
 mod file;
+mod home;
 mod machine;
 mod output;
 mod run;
 mod server;
 mod update;
 use file::*;
+use home::*;
 use machine::*;
 use output::*;
 use run::*;
@@ -95,7 +97,7 @@ enum Cmd {
     },
     /// Join a Home with an invite code or over SSH.
     #[command(after_help = "JSON result fields\n  joined (member name), key (member key).")]
-    Join(crate::home::Join),
+    Join(HomeJoinParams),
     /// Follow fact changes as they happen (one JSON line each when piped).
     Events(SubscribeParams),
     /// Templates you can run by name (~/.config/herdr-core/templates).
@@ -257,7 +259,17 @@ fn interactive(json: bool) -> bool {
 
 fn call(paths: &Paths, method: &str, params: Value) -> Result<Value, RpcError> {
     let stream = client::connect_or_start(paths)?;
-    client::call(&stream, method, params).map_err(|e| client::explain_closed(paths, e))
+    client::call(&stream, method, params).map_err(|e| {
+        if e.kind == "unknown_method" {
+            RpcError::new(
+                "needs_update",
+                format!("the running core does not support {method}"),
+                "restart or update the core",
+            )
+        } else {
+            client::explain_closed(paths, e)
+        }
+    })
 }
 
 /// The given target, else a picker in a terminal, else an error naming the
@@ -353,22 +365,9 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
 /// `json`: print JSON (asked, or piped). `asked`: `--json` itself, not a
 /// program's argument that happens to read `--json`.
 fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcError> {
-    if let Some(Cmd::Home { action }) = cmd {
-        let removal = match &action {
-            crate::home::HomeCmd::Rm { member } => Some(member.clone()),
-            _ => None,
-        };
-        let restricted_invite = matches!(&action, crate::home::HomeCmd::Invite(args) if args.is_restricted());
-        let value = crate::home::run(action)?;
-        return Ok((!value.is_null()).then(|| {
-            let human = if let Some(member) = removal {
-                format!("Removed {member} from Home.")
-            } else {
-                let tty_size = std::io::stdout().is_terminal().then(crate::attach::window_size);
-                home_output(&value, !restricted_invite, tty_size)
-            };
-            Out { json: value, human }
-        }));
+    if matches!(&cmd, Some(Cmd::Home { action: crate::home::HomeCmd::Serve })) {
+        crate::home::serve()?;
+        return Ok(None);
     }
     let paths = Paths::from_env()?;
     if !matches!(&cmd, Some(Cmd::Serve | Cmd::Hold { .. } | Cmd::Connect { .. })) {
@@ -383,15 +382,8 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
     let pick = |given: String| target((!given.is_empty()).then_some(given));
     let pick_finished = |given: String| crate::cli::target(&paths, (!given.is_empty()).then_some(given), json, true);
     Ok(Some(match cmd {
-        Cmd::Home { .. } => unreachable!(),
-        Cmd::Join(args) => {
-            let value = crate::home::join(&paths, args).map_err(|e| {
-                let kind = if crate::home::was_removed(&e) { "home_removed" } else { "home" };
-                RpcError::new(kind, e.to_string(), "")
-            })?;
-            let human = format!("joined Home as {}", value["joined"].as_str().unwrap_or_default());
-            Out { json: value, human }
-        }
+        Cmd::Home { action } => return home(&paths, action, call),
+        Cmd::Join(args) => join_home(&paths, args, call)?,
         Cmd::Serve => {
             // Serving starts single-threaded. Never pass this core's parent pane token on.
             unsafe { std::env::remove_var(crate::resume::TOKEN) };
@@ -889,12 +881,21 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("server status", "server.status"),
     ("server stop", "server.stop"),
     ("server restart", "server.restart"),
+    ("home init", "home.init"),
+    ("home stop", "home.stop"),
+    ("home invite", "home.invite"),
+    ("home add", "home.add"),
+    ("home ls", "home.list"),
+    ("home rm", "home.rm"),
+    ("home access", "home.access"),
+    ("join", "home.join"),
     ("home block", "home.block"),
     ("home status", "home.status"),
     ("home leave", "home.leave"),
     ("machine add", "machine.add"),
     ("machine ls", "machine.list"),
     ("machine login", "machine.connect"),
+    ("machine update", "machine.update"),
     ("machine rename", "machine.rename"),
     ("machine rm", "machine.rm"),
 ];

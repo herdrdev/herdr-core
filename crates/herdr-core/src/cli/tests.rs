@@ -178,19 +178,47 @@ fn get_keeps_an_unsent_first_message_visible_to_people() {
     assert!(describe(&t).contains("first message NOT sent: output did not settle"));
 }
 
+const CLI_ONLY: &[(&str, &str)] = &[
+    ("update", "Replaces the CLI binary."),
+    ("connect", "Relays the API transport."),
+    ("serve", "Serves the API transport."),
+    ("hold", "Keeps the API transport open."),
+    ("home serve", "Runs the Home service process."),
+];
+
 #[test]
-fn every_api_method_has_a_command_or_is_api_only() {
+fn api_methods_and_cli_commands_cover_each_other() {
+    fn leaves(command: &clap::Command, prefix: &str, paths: &mut Vec<String>) {
+        for sub in command.get_subcommands() {
+            let path = format!("{prefix} {}", sub.get_name()).trim_start().to_owned();
+            if sub.has_subcommands() {
+                leaves(sub, &path, paths);
+            } else {
+                paths.push(path);
+            }
+        }
+    }
+
     Cli::command().debug_assert();
     for method in crate::api::METHOD_NAMES {
         let covered = COMMANDS.iter().any(|(_, m)| m == method) || API_ONLY.contains(method);
         assert!(covered, "{method} has no command and is not marked API-only");
     }
-    for (command, _) in COMMANDS {
-        let mut cmd = Cli::command();
-        for word in command.split(' ') {
-            cmd = cmd.find_subcommand(word).unwrap_or_else(|| panic!("no command `{command}`")).clone();
-        }
+    let mut paths = Vec::new();
+    leaves(&Cli::command(), "", &mut paths);
+    for (command, method) in COMMANDS {
+        assert!(paths.iter().any(|path| path == command), "no leaf command `{command}`");
+        assert!(crate::api::METHOD_NAMES.contains(method), "no API method `{method}`");
     }
+    for (command, reason) in CLI_ONLY {
+        assert!(paths.iter().any(|path| path == command), "no CLI-only leaf command `{command}`");
+        assert!(!reason.is_empty() && !COMMANDS.iter().any(|(path, _)| path == command));
+    }
+    let missing: Vec<_> = paths
+        .iter()
+        .filter(|path| !COMMANDS.iter().chain(CLI_ONLY.iter()).any(|(covered, _)| path == covered))
+        .collect();
+    assert!(missing.is_empty(), "commands without an API method: {missing:?}");
 }
 
 #[test]

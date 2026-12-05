@@ -352,6 +352,7 @@ fn machine_installs_keep_the_complete_bundle_and_both_aliases() {
         if !cross_arch {
             let bundled = remote.bin.canonicalize().unwrap();
             let before = std::fs::read(&bundled).unwrap();
+            assert_eq!(local.json(&["server", "stop"])["stopped"], true);
             local.bin = local.root.join("herdr-core");
             let (_, error) = local.err(&["--json", "machine", "update", "bare"]);
             assert_eq!(error["error"]["kind"], "install_failed");

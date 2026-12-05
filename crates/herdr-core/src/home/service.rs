@@ -1,11 +1,13 @@
 use super::book::{self, Enroll, HomeAddr, Invite, LeaveRequest, RemovalProbe, Revocation, Server, Snapshot, clock};
 use super::net::{self, error};
+use crate::api::{
+    HomeAccessParams, HomeAddParams, HomeInitParams, HomeInviteParams, HomeJoinParams, HomeMemberParams, Outbound,
+};
 use crate::paths::{Paths, write_secret};
 use crate::platform;
 use crate::rpc::RpcError;
-use clap::{Args, Subcommand, ValueEnum};
+use clap::Subcommand;
 use iroh::SecretKey;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
@@ -19,7 +21,6 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub use add::HomeAddArgs;
 use state::State;
 
 const START_ERROR: &str = "HC_HOME_START_ERROR";
@@ -31,17 +32,7 @@ pub enum HomeCmd {
     #[command(
         after_help = "Anyone with a shell as the OS user running Home can manage it. Run untrusted sandboxes under a separate OS account.\n\nJSON result fields\n  listening (host:port), relay_off (boolean), qad_port (port or null).\n  Optional fields are moved (true after an address change), keeps_running_after_logout\n  (boolean), and logout_linger_user (string)."
     )]
-    Init {
-        /// Public IPv4 or IPv6 address clients will use (enables the relay).
-        #[arg(long, conflicts_with = "host")]
-        ip: Option<IpAddr>,
-        /// Public DNS name clients will use (enables the relay).
-        #[arg(long)]
-        host: Option<String>,
-        /// Port to listen on (default: 7501 private, 443 public).
-        #[arg(long)]
-        port: Option<u16>,
-    },
+    Init(HomeInitParams),
     /// Run this Home in the foreground.
     #[command(hide = true)]
     Serve,
@@ -49,12 +40,12 @@ pub enum HomeCmd {
     #[command(
         after_help = "JSON result fields\n  New invite: token (the code to pass to hc join), id, expires_in_secs,\n  outbound_off, and ssh_host (local Home hostname, when available).\n  --list: invites, each with id, expires_in_secs, temp, outbound_off, inbound,\n  optional ttl (seconds), and optional inbound_names (member names).\n  --cancel: cancelled (number of invites cancelled)."
     )]
-    Invite(InviteArgs),
+    Invite(HomeInviteParams),
     /// Add a machine to your Home over SSH (installs Herdr there when missing).
     #[command(
-        after_help = "JSON result fields\n  added (member name), key (member key), target (SSH target or --via command),\n  temp and outbound_off (booleans). Temporary members also include ttl (seconds)\n  and expires_at (Unix seconds)."
+        after_help = "JSON result fields\n  added (member name), key (member key), target (SSH target or --via command),\n  temp and outbound_off (booleans). Temporary members also include ttl (seconds)\n  and expires_at (Unix seconds). If hc was copied, installed is its version."
     )]
-    Add(HomeAddArgs),
+    Add(HomeAddParams),
     /// List enrolled devices.
     #[command(
         after_help = "JSON result fields\n  members, each with key, name, core (null for clients or an object with id\n  and name), online, optional policy, and optional inbound_names. The default\n  policy is inbound everyone and outbound on. Policy fields are inbound\n  (everyone, nobody, or an object with selected member keys), outbound_off,\n  and expires_at (Unix seconds or null). The recent_joins array has name,\n  key, kind, and joined_at (Unix seconds). Optional waiting explains why Home\n  is still starting."
@@ -62,24 +53,12 @@ pub enum HomeCmd {
     Ls,
     /// Remove a member across the Home.
     #[command(after_help = "JSON result fields\n  removed (the removed member key).")]
-    Rm {
-        /// Member name or key.
-        member: String,
-    },
+    Rm(HomeMemberParams),
     /// See or change a member's terminal access.
     #[command(
         after_help = "JSON result fields\n  member (same record as home ls, excluding online and inbound_names),\n  policy (current access), optional inbound_names (member names), and optional\n  warning (string)."
     )]
-    Access {
-        /// Member name or key.
-        member: String,
-        /// Who can open terminals here: everyone, nobody, or comma-separated members.
-        #[arg(long, value_delimiter = ',')]
-        inbound: Vec<String>,
-        /// Allow opening or controlling terminals on other machines (off allows reporting to the parent only).
-        #[arg(long)]
-        outbound: Option<Outbound>,
-    },
+    Access(HomeAccessParams),
     /// Block a member on this core even when the Home is offline.
     #[command(after_help = "JSON result fields\n  key (member key), blocked (boolean).")]
     Block(crate::api::HomeBlockParams),
@@ -98,62 +77,7 @@ pub enum HomeCmd {
     Stop,
 }
 
-#[derive(Args, Clone, Default, Serialize, Deserialize)]
-struct EnrollmentPolicy {
-    /// Enroll a temporary sandbox (defaults to outbound off; override with `--outbound on`).
-    #[arg(long, requires = "ttl")]
-    pub(super) temp: bool,
-    /// Sandbox lifetime from joining, e.g. 30m or 4h.
-    #[arg(long, requires = "temp", value_parser = ttl)]
-    pub(super) ttl: Option<u64>,
-    /// Who can open terminals there: everyone, nobody, or comma-separated members.
-    #[arg(long, value_delimiter = ',')]
-    pub(super) inbound: Vec<String>,
-    /// Allow opening or controlling terminals on other machines (off allows reporting to the parent only).
-    #[arg(long)]
-    #[serde(default)]
-    pub(super) outbound: Option<Outbound>,
-}
-
-impl EnrollmentPolicy {
-    fn outbound_off(&self) -> bool {
-        self.outbound.map_or(self.temp, |setting| matches!(setting, Outbound::Off))
-    }
-}
-
-#[derive(Args, Default, Serialize, Deserialize)]
-pub struct InviteArgs {
-    #[command(flatten)]
-    #[serde(flatten)]
-    policy: EnrollmentPolicy,
-    /// List pending unused invitations without printing their secret codes.
-    #[arg(long, conflicts_with_all = ["cancel", "temp", "ttl", "inbound", "outbound"])]
-    #[serde(default)]
-    pub(super) list: bool,
-    /// Cancel pending unused invitations (all, or pass an id prefix from --list).
-    #[arg(long, num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["temp", "ttl", "inbound", "outbound"])]
-    #[serde(default)]
-    pub(super) cancel: Option<String>,
-    /// Query whether a specific invitation id prefix was redeemed (internal, used by `hc home add`).
-    #[arg(long, hide = true, value_name = "ID", conflicts_with_all = ["temp", "ttl", "inbound", "outbound", "list", "cancel"])]
-    #[serde(default)]
-    pub(super) status: Option<String>,
-}
-
-impl InviteArgs {
-    pub(crate) fn is_restricted(&self) -> bool {
-        self.policy.temp || !self.policy.inbound.is_empty() || self.policy.outbound_off()
-    }
-}
-
-#[derive(Clone, Copy, ValueEnum, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Outbound {
-    On,
-    Off,
-}
-
-fn ttl(input: &str) -> Result<u64, String> {
+pub(crate) fn ttl(input: &str) -> Result<u64, String> {
     let digits = input.trim_end_matches(['s', 'm', 'h', 'd']);
     let factor = match &input[digits.len()..] {
         "" | "s" => 1,
@@ -168,15 +92,6 @@ fn ttl(input: &str) -> Result<u64, String> {
         .and_then(|qty| qty.checked_mul(factor))
         .filter(|&secs| secs > 0 && secs <= u64::MAX - clock())
         .ok_or_else(|| "use a positive duration in seconds, minutes, hours or days".into())
-}
-
-#[derive(Args)]
-pub struct Join {
-    /// An invite code (`herdr-home/0:...`) or an SSH host running the Home (e.g. `vps`).
-    pub(super) target: Option<String>,
-    /// Name other members will see.
-    #[arg(long)]
-    pub(super) name: Option<String>,
 }
 
 struct Location {
@@ -222,7 +137,7 @@ fn validate_member_selector(member: &str) -> io::Result<()> {
     }
 }
 
-fn invite_cli_args(args: &InviteArgs) -> io::Result<Vec<String>> {
+fn invite_cli_args(args: &HomeInviteParams) -> io::Result<Vec<String>> {
     let mut cmd = vec!["--json".into(), "home".into(), "invite".into()];
     if args.list {
         cmd.push("--list".into());
@@ -264,7 +179,7 @@ fn invite_cli_args(args: &InviteArgs) -> io::Result<Vec<String>> {
     Ok(cmd)
 }
 
-fn invoke_invite(location: &Location, args: &InviteArgs) -> io::Result<Value> {
+fn invoke_invite(location: &Location, args: &HomeInviteParams) -> io::Result<Value> {
     if args.list {
         return manage(location, json!({"method": "invite_list"}));
     }
@@ -280,63 +195,43 @@ fn invoke_invite(location: &Location, args: &InviteArgs) -> io::Result<Value> {
 }
 
 fn manage_or_remote(
+    paths: &Paths,
     local: io::Result<Value>,
     remote_args: impl FnOnce() -> io::Result<Vec<String>>,
 ) -> io::Result<Value> {
     match local {
-        Err(err) if is_no_local_home(&err) => {
-            let paths = Paths::from_env().map_err(rpc_io)?;
-            add::remote_manage(&paths, &remote_args()?, err)
-        }
+        Err(err) if is_no_local_home(&err) => add::remote_manage(paths, &remote_args()?, err),
         result => result,
     }
 }
 
-pub fn run(cmd: HomeCmd) -> Result<Value, RpcError> {
-    let encode = |err: serde_json::Error| RpcError::internal(err.to_string());
-    match cmd {
-        HomeCmd::Block(params) => {
-            let paths = Paths::from_env()?;
-            let stream = crate::client::connect_or_start(&paths)?;
-            crate::client::call(&stream, "home.block", serde_json::to_value(params).map_err(encode)?)
-        }
-        HomeCmd::Status => {
-            let paths = Paths::from_env()?;
-            if let Some(stream) = crate::client::connect_if_listening(&paths)? {
-                crate::client::call(&stream, "home.status", json!({}))
-            } else {
-                serde_json::to_value(super::member::status_offline(&paths)?).map_err(encode)
-            }
-        }
-        HomeCmd::Leave => {
-            let paths = Paths::from_env()?;
-            if let Some(stream) = crate::client::connect_if_listening(&paths)? {
-                crate::client::call(&stream, "home.leave", json!({}))
-            } else {
-                let left = super::member::leave_offline(&paths)?;
-                serde_json::to_value(left).map_err(encode)
-            }
-        }
-        cmd => run_service_command(cmd).map_err(|err| RpcError::new("home", err.to_string(), "")),
-    }
+pub(crate) fn home_error(err: io::Error) -> RpcError {
+    let kind = if super::was_removed(&err) { "home_removed" } else { "home" };
+    RpcError::new(kind, err.to_string(), "")
 }
 
-fn run_service_command(cmd: HomeCmd) -> io::Result<Value> {
-    let location = Location::new()?;
-    let file = location.state.join("home.json");
+pub(crate) fn serve() -> Result<(), RpcError> {
+    let location = Location::new().map_err(home_error)?;
+    let startup_failure =
+        std::env::var_os(START_ERROR).map(PathBuf::from).unwrap_or_else(|| location.state.join("start-error"));
+    let result = serve_runtime().and_then(|runtime| runtime.block_on(daemon::serve(location, &startup_failure)));
+    if let Err(reason) = &result {
+        let _ = write_secret(&startup_failure, reason.to_string().as_bytes());
+    }
+    result.map_err(home_error)
+}
+
+pub(crate) fn run(paths: &Paths, cmd: HomeCmd) -> Result<Value, RpcError> {
+    let location = Location::new().map_err(home_error)?;
     match cmd {
-        HomeCmd::Serve => {
-            let startup_failure =
-                std::env::var_os(START_ERROR).map(PathBuf::from).unwrap_or_else(|| location.state.join("start-error"));
-            let result =
-                serve_runtime().and_then(|runtime| runtime.block_on(daemon::serve(location, &startup_failure)));
-            if let Err(reason) = &result {
-                let _ = write_secret(&startup_failure, reason.to_string().as_bytes());
+        HomeCmd::Add(args) => return add::run(&location, paths, args),
+        HomeCmd::Init(HomeInitParams { ip, host, port }) => {
+            if ip.is_some() && host.is_some() {
+                return Err(home_error(error("give either ip or host")));
             }
-            result.map(|()| Value::Null)
-        }
-        HomeCmd::Init { ip, host, port } => {
-            let result = init(&location, &file, ip, host, port);
+            let exe = platform::running_core_executable()?;
+            let file = location.state.join("home.json");
+            let result = init(&location, &file, paths, &exe, ip, host, port);
             if let Err(err) = &result
                 && file.exists()
                 && let Ok(mut log) =
@@ -344,20 +239,31 @@ fn run_service_command(cmd: HomeCmd) -> io::Result<Value> {
             {
                 let _ = writeln!(log, "Home: init failed: {err}");
             }
-            result
+            return result.map_err(home_error);
         }
-        HomeCmd::Ls => manage_or_remote(manage(&location, json!({"method": "ls"})), || {
+        HomeCmd::Ls => manage_or_remote(paths, manage(&location, json!({"method": "ls"})), || {
             Ok(vec!["--json".into(), "home".into(), "ls".into()])
         }),
-        HomeCmd::Invite(args) => manage_or_remote(invoke_invite(&location, &args), || invite_cli_args(&args)),
-        HomeCmd::Add(args) => add::run(&location, args),
-        HomeCmd::Rm { member } => {
-            manage_or_remote(manage(&location, json!({"method": "rm", "member": member})), || {
+        HomeCmd::Invite(args) => {
+            let policy = &args.policy;
+            policy.check().map_err(home_error)?;
+            let modes = [args.list, args.cancel.is_some(), args.status.is_some()];
+            let has_policy = policy.temp || !policy.inbound.is_empty() || policy.outbound.is_some();
+            if modes.into_iter().filter(|enabled| *enabled).count() + usize::from(has_policy) > 1 {
+                return Err(home_error(error(
+                    "invitation list, cancel, status and enrollment options cannot be combined",
+                )));
+            }
+            manage_or_remote(paths, invoke_invite(&location, &args), || invite_cli_args(&args))
+        }
+        HomeCmd::Rm(HomeMemberParams { member }) => {
+            manage_or_remote(paths, manage(&location, json!({"method": "rm", "member": member})), || {
                 validate_member_selector(&member)?;
                 Ok(vec!["--json".into(), "home".into(), "rm".into(), member])
             })
         }
-        HomeCmd::Access { member, inbound, outbound } => manage_or_remote(
+        HomeCmd::Access(HomeAccessParams { member, inbound, outbound }) => manage_or_remote(
+            paths,
             manage(&location, json!({"method": "access", "member": member, "inbound": inbound, "outbound": outbound})),
             || {
                 validate_member_selector(&member)?;
@@ -379,7 +285,7 @@ fn run_service_command(cmd: HomeCmd) -> io::Result<Value> {
                 Ok(args)
             },
         ),
-        HomeCmd::Stop => {
+        HomeCmd::Stop => (|| {
             if !location.state.exists() {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "no Home runs here; start one with hc home init"));
             }
@@ -387,9 +293,10 @@ fn run_service_command(cmd: HomeCmd) -> io::Result<Value> {
             stop_process(&location)?;
             platform::disable_home_service(&location.session);
             Ok(json!({"stopped": true}))
-        }
-        HomeCmd::Block(_) | HomeCmd::Status | HomeCmd::Leave => unreachable!(),
+        })(),
+        HomeCmd::Block(_) | HomeCmd::Status | HomeCmd::Leave | HomeCmd::Serve => unreachable!(),
     }
+    .map_err(home_error)
 }
 
 fn default_qad(server: &Server, relay_off: bool) -> Option<u16> {
@@ -416,11 +323,12 @@ fn spawn_home(exe: &Path, location: &Location, log: &Path, startup_failure: Opti
 fn init(
     location: &Location,
     file: &Path,
+    paths: &Paths,
+    exe: &Path,
     ip: Option<IpAddr>,
     host: Option<String>,
     port: Option<u16>,
 ) -> io::Result<Value> {
-    let paths = Paths::from_env().map_err(|e| error(e.message))?;
     platform::tighten_private_dir(&location.state)?;
     platform::tighten_private_dir(location.socket.parent().expect("socket has a parent"))?;
     let _init = lock_file(location.state.join("init.lock"))?;
@@ -501,7 +409,7 @@ fn init(
         if fresh || moved || changed || state.renewal_due() {
             https::issue_leaf(&mut state)?;
         }
-        state.include_owner(file, &paths, fresh)?;
+        state.include_owner(file, paths, fresh)?;
         drop(_running);
         let startup_failure = location.state.join("start-error");
         match std::fs::remove_file(&startup_failure) {
@@ -509,16 +417,15 @@ fn init(
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        let exe = std::env::current_exe()?;
         let log = location.state.join("home.log");
-        if !platform::install_home_service(&exe, &location.session, &log)? {
-            spawn_home(&exe, location, &log, Some(&startup_failure))?;
+        if !platform::install_home_service(exe, &location.session, &log)? {
+            spawn_home(exe, location, &log, Some(&startup_failure))?;
         }
         crate::client::wait_for_startup(&location.socket, "Home", || std::fs::read_to_string(&startup_failure).ok())
             .map_err(error)?;
         confirm_listening(location, &startup_failure, &log)?;
         if state.book.host.is_some() {
-            super::member::notify_core(&paths)?;
+            super::member::notify_core(paths)?;
         }
     }
     let mut out = json!({
@@ -692,37 +599,38 @@ fn read_tty_invite(mut reader: impl io::BufRead) -> io::Result<Invite> {
     Invite::decode(&input)
 }
 
-pub fn join(paths: &Paths, mut args: Join) -> io::Result<Value> {
+pub(crate) fn is_invite_code(target: &str) -> bool {
+    target.chars().filter(|c| !c.is_whitespace()).take(11).eq("herdr-home/".chars())
+}
+
+pub(crate) fn stdin_invite() -> io::Result<String> {
     use std::io::IsTerminal;
-    let invite = match args.target.take() {
-        Some(arg) => {
-            let trimmed: String = arg.chars().filter(|c| !c.is_whitespace()).collect();
-            let raw = if trimmed.starts_with("herdr-home/") {
-                if trimmed.len() > book::MAX_JOIN {
-                    return Err(error("Home invitation is too large"));
-                }
-                arg
-            } else {
-                crate::machines::fetch_home_invite(paths, &arg)?
-            };
-            Invite::decode(&raw)?
+    if io::stdin().is_terminal() {
+        eprint!("Invite code (or run 'hc join <ssh-host>'): ");
+        let _ = io::stderr().flush();
+        let reader = io::BufReader::new(io::stdin().take((book::MAX_JOIN + 1) as u64));
+        return read_tty_invite(reader)?.encode();
+    }
+    let mut input = String::new();
+    io::stdin().take((book::MAX_JOIN + 1) as u64).read_to_string(&mut input)?;
+    if input.len() > book::MAX_JOIN {
+        return Err(error("Home invitation is too large"));
+    }
+    Invite::decode(&input)?;
+    Ok(input)
+}
+
+pub(crate) fn join(paths: &Paths, args: HomeJoinParams) -> io::Result<Value> {
+    let target = args.target.ok_or_else(|| error("give an invite code or an SSH host"))?;
+    let raw = if is_invite_code(&target) {
+        if target.chars().filter(|c| !c.is_whitespace()).count() > book::MAX_JOIN {
+            return Err(error("Home invitation is too large"));
         }
-        None if io::stdin().is_terminal() => {
-            eprint!("Invite code (or run 'hc join <ssh-host>'): ");
-            let _ = io::stderr().flush();
-            let reader = io::BufReader::new(io::stdin().take((book::MAX_JOIN + 1) as u64));
-            read_tty_invite(reader)?
-        }
-        None => {
-            let mut input = String::new();
-            io::stdin().take((book::MAX_JOIN + 1) as u64).read_to_string(&mut input)?;
-            if input.len() > book::MAX_JOIN {
-                return Err(error("Home invitation is too large"));
-            }
-            Invite::decode(&input)?
-        }
+        target
+    } else {
+        crate::machines::fetch_home_invite(paths, &target)?
     };
-    super::member::join(paths, args, invite)
+    super::member::join(paths, args.name, Invite::decode(&raw)?)
 }
 
 #[doc(hidden)]

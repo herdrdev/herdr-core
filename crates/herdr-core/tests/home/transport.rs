@@ -138,6 +138,13 @@ async fn coreless_client_attaches_over_the_relay_with_no_ip_transport() {
         rx.read_line(&mut line).await.unwrap();
         let hello: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(hello["result"]["framed"], true);
+        for (method, params) in super::security::admin_calls() {
+            let request = json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params});
+            tx.write_all(&wire::encode(0, wire::DATA, request.to_string().as_bytes())).await.unwrap();
+            let (_, _, bytes) = wire::read_frame(&mut rx).await.unwrap().unwrap();
+            let reply: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(reply["error"]["data"]["kind"], "denied", "{method}: {reply}");
+        }
         let attach = json!({"jsonrpc":"2.0", "id":2, "method":"terminal.attach", "params":{"terminal":run["address"], "cols":80, "rows":24}});
         tx.write_all(&wire::encode(0, wire::DATA, attach.to_string().as_bytes())).await.unwrap();
         let (_, _, reply) = wire::read_frame(&mut rx).await.unwrap().unwrap();
