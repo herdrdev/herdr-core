@@ -534,7 +534,11 @@ fn two_named_ssh_routes_reach_the_same_terminals() {
     let local = address.strip_prefix("lan/").unwrap();
     let vpn = format!("vpn/{local}");
     assert_eq!(get(&s, &vpn)["address"], vpn);
-    s.json(&["machine", "rm", "lan"]);
+    // On the next connection only the VPN address still resolves.
+    fake_ssh(&s, &[("vpn", &remote)]);
     s.hc(&["server", "restart"]);
+    assert_eq!(s.err(&["--json", "get", &address]).1["error"]["kind"], "unavailable");
+    assert_eq!(get(&s, &vpn)["address"], vpn);
+    s.json(&["machine", "rm", "lan"]);
     assert_eq!(get(&s, &vpn)["address"], vpn);
 }
