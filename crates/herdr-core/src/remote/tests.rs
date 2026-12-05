@@ -889,7 +889,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
             json!({"type": "created", "terminal": format!("t{i}"), "data": {"address": format!("t{i}"), "title": big_title}}),
         );
     }
-    assert!(core.lock().mirror_bytes[&sandbox.id] <= MAX_MIRROR_TOTAL_BYTES);
+    assert!(core.lock().mirror_bytes[&sandbox.route_key()] <= MAX_MIRROR_TOTAL_BYTES);
     assert!(
         core.lock().mirrors[&sandbox.route_key()].len() < 10,
         "retained mirror byte budget must reject excess records"

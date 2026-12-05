@@ -220,7 +220,9 @@ pub fn peer_address(core: &Core, address: &str) -> Option<String> {
 /// How terminals here are called on the peer `parent` lives on (`vps`).
 pub fn called_there(st: &State, parent: &str) -> Option<(String, bool)> {
     let prefix = parent.split_once('/')?.0;
-    st.peers.iter().find(|(id, p)| *id == prefix || p.name == prefix).map(|(_, p)| (p.calls_me.clone(), p.home))
+    let (id, peer) = st.peers.iter().find(|(id, p)| *id == prefix || p.name == prefix)?;
+    let name = st.peer_lines.get(id).and_then(|lines| lines.last()).and_then(|(_, line)| line.calls_me.as_ref());
+    Some((name.unwrap_or(&peer.calls_me).clone(), peer.home))
 }
 
 pub fn conn_key(conn: &Arc<Conn>) -> usize {

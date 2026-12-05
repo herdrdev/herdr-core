@@ -284,6 +284,7 @@ pub fn keep_up(core: &Arc<Core>, id: String) {
 }
 
 pub fn forget(core: &Core, st: &mut State, id: &str) {
+    st.machine_outbox.remove(id);
     st.mirror_bytes.remove(id);
     for (address, record) in st.mirrors.remove(id).unwrap_or_default() {
         core.deliver(st, "removed", &address, json!({}), &record, Some(&record));

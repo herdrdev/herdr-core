@@ -529,14 +529,12 @@ fn two_named_ssh_routes_reach_the_same_terminals() {
     s.env.push(fake_ssh(&s, &[("lan", &remote), ("vpn", &remote)]));
     for name in ["lan", "vpn"] {
         s.json(&["machine", "add", &format!("me@{name}"), "--name", name]);
-        s.json(&["machine", "connect", name]);
     }
-    let address = run(&s, &["--on", "lan", "sleep 60"]);
+    let address = run(&s, &["--on", "lan", "sleep", "60"]);
     let local = address.strip_prefix("lan/").unwrap();
     let vpn = format!("vpn/{local}");
     assert_eq!(get(&s, &vpn)["address"], vpn);
     s.json(&["machine", "rm", "lan"]);
     s.hc(&["server", "restart"]);
-    s.json(&["machine", "connect", "vpn"]);
     assert_eq!(get(&s, &vpn)["address"], vpn);
 }
