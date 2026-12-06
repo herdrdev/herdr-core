@@ -93,10 +93,10 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
     core.output(&mut core.lock(), id, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
     core.viewer_input(&viewer, channel, b"\x1b_Gi=31;OK\x1b\\", true);
     core.output(&mut core.lock(), id, b"\x1b[c\x1b[6n\x1b[5n");
-    assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"\x1b[1;1R\x1b[0n"));
-    assert!(frames.try_recv().is_err(), "later DA1 cannot overtake a queued answer");
+    assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"\x1b[1;1R"));
+    assert!(frames.try_recv().is_err(), "later DA1 and 0n cannot overtake a queued answer");
     let held = core.lock().gates.get_mut(&id).unwrap().set_busy(false);
-    assert_eq!(held, b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22c");
+    assert_eq!(held, b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22c\x1b[0n");
     core.lock().gates.entry(id).or_default().set_busy(true);
     core.output(&mut core.lock(), id, probe);
     core.viewer_input(&viewer, channel, b"\x1b_Gi=31;OK\x1b\\", true);

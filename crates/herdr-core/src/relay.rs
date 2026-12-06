@@ -4,8 +4,8 @@
 //! Images (APC: kitty graphics) are the other way round: the screen takes
 //! them (they move the cursor) but its replies are dropped, since it can't
 //! show them; a viewer that can answers. Programs read replies in order (DA1
-//! after kitty's query is how they learn images don't work), so the screen's
-//! DA1 after an image waits for the viewer's answer, briefly.
+//! or DSR's `0n` after kitty's query is how they learn images don't work), so
+//! the screen's DA1 and `0n` after an image wait for the viewer's answer, briefly.
 
 use ghostty_vt::Terminal as Screen;
 use std::time::Duration;
@@ -13,7 +13,7 @@ use std::time::Duration;
 mod graphics;
 pub(crate) use graphics::Answers;
 
-/// How long DA1 waits behind an image for a viewer's answer.
+/// How long DA1 and `0n` wait behind an image for a viewer's answer.
 pub fn image_answer_wait() -> Duration {
     crate::input::env_ms("HC_IMAGE_ANSWER_MS", 100)
 }
@@ -59,7 +59,7 @@ impl Relay {
         without_resize_reports(&screen.take_responses())
     }
 
-    /// Only DA1 after an image waits until a viewer answers or the wait ends.
+    /// Only DA1 and `0n` after an image wait until a viewer answers or the wait ends.
     /// With no viewer to answer (`answering`
     /// false), everything goes. Returns the wait that began, which the caller
     /// ends with `expire` after `image_answer_wait()`.
@@ -87,7 +87,7 @@ impl Relay {
         let after = filter(&replies[split..]);
         let mut i = 0;
         while i < after.len() {
-            if let Some(n) = da1_len(&after[i..]) {
+            if let Some(n) = end_marker_len(&after[i..]) {
                 self.behind.extend_from_slice(&after[i..i + n]);
                 i += n;
                 continue;
@@ -245,7 +245,11 @@ impl Relay {
     }
 }
 
-pub(crate) fn da1_len(bytes: &[u8]) -> Option<usize> {
+/// The replies programs read up to after a query: DA1, or DSR's `0n`.
+pub(crate) fn end_marker_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.starts_with(b"\x1b[0n") {
+        return Some(4);
+    }
     let rest = bytes.strip_prefix(b"\x1b[?")?;
     let n = rest.iter().take_while(|b| b.is_ascii_digit() || **b == b';').count();
     (rest.get(n) == Some(&b'c')).then_some(3 + n + 1)
@@ -406,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn only_da1_waits_and_answers_must_be_complete_and_correlated() {
+    fn only_end_markers_wait_and_answers_must_be_complete_and_correlated() {
         let mut screen = Screen::new(80, 24, 1 << 20);
         let mut relay = Relay::default();
         let mut viewer = Answers::default();
@@ -415,7 +419,8 @@ mod tests {
         relay.feed(&mut screen, probe);
         relay.expect_answers([&mut viewer, &mut second].into_iter());
         let (now, wait) = relay.take_replies(&mut screen, true, false);
-        assert_eq!(now, b"\x1b[1;1R\x1b[0n", "prompt queries must not wait");
+        // ratatui-image reads up to DSR's `0n`, as others read up to DA1.
+        assert_eq!(now, b"\x1b[1;1R", "prompt queries must not wait");
         for part in [
             b"\x1b[200~\x1b_Gi=31;OK\x1b\\\x1b[201~".as_slice(),
             b"\x1b[200~\x1b_Garbitrary pasted text\x1b[201~",
@@ -428,7 +433,7 @@ mod tests {
         ] {
             assert!(relay.answered(&viewer.feed(part)).is_empty());
         }
-        assert_eq!(relay.answered(&viewer.feed(b"\\")), b"\x1b[?62;22c");
+        assert_eq!(relay.answered(&viewer.feed(b"\\")), b"\x1b[?62;22c\x1b[0n");
         assert!(relay.expire(wait.unwrap()).is_empty());
 
         // The second viewer's duplicate belongs to the first query, even
@@ -437,14 +442,14 @@ mod tests {
         relay.expect_answers([&mut viewer, &mut second].into_iter());
         let (_, wait) = relay.take_replies(&mut screen, true, false);
         assert!(relay.answered(&second.feed(b"\x1b_Gi=31;OK\x1b\\")).is_empty());
-        assert_eq!(relay.answered(&viewer.feed(b"\x1b_Gi=31;OK\x1b\\")), b"\x1b[?62;22c");
+        assert_eq!(relay.answered(&viewer.feed(b"\x1b_Gi=31;OK\x1b\\")), b"\x1b[?62;22c\x1b[0n");
         assert!(relay.expire(wait.unwrap()).is_empty());
 
         // An expired query's late answer cannot release a newer ID's DA1.
         relay.feed(&mut screen, probe);
         relay.expect_answers(std::iter::once(&mut viewer));
         let (_, wait) = relay.take_replies(&mut screen, true, false);
-        assert_eq!(relay.expire(wait.unwrap()), b"\x1b[?62;22c");
+        assert_eq!(relay.expire(wait.unwrap()), b"\x1b[?62;22c\x1b[0n");
         relay.feed(&mut screen, b"\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
         relay.expect_answers(std::iter::once(&mut viewer));
         let (_, wait) = relay.take_replies(&mut screen, true, false);
