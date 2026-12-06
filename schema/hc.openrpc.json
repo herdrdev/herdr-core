@@ -1286,7 +1286,7 @@
             "type": "array"
           },
           "installed_by": {
-            "description": "The package manager this hc came from (homebrew, nix, mise, or\nsystem package manager): it updates hc, `hc update` won't.\nNull for a replaceable plain install.",
+            "description": "The package manager this hc came from (homebrew, nix, mise, scoop,\nor system package manager): it updates hc, `hc update` won't.\nNull for a replaceable plain install.",
             "type": [
               "string",
               "null"
