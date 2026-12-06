@@ -612,12 +612,13 @@ pub struct SendResult {
 pub struct WaitParams {
     /// The terminal; with `children`, whose children (default: the caller).
     pub terminal: Option<String>,
-    /// Wait on children instead: all = until none is working, any = next news or a message to you.
+    /// Wait on children. Use all until none is working, or any for news or a message to you.
     ///
     /// `all`: until none of the children is working (one that hasn't reported
     /// yet counts as working). `any`: the parent's unseen news (a turn ended, it
-    /// blocked, it hit an error, it exited), else the next child to stop working; for the parent
-    /// itself, also a message typed into it while it worked (reason `message`).
+    /// blocked, it hit an error, it exited), else the next child to stop working.
+    /// For the parent itself, a message typed into it while it worked also ends the wait
+    /// (reason `message`). With no news, message, or working child, `any` returns immediately.
     /// A child with a sent launch task counts as working until its turn advances
     /// past delivery, or it reports done, blocked, error, or exits. Startup idle
     /// does not complete that task in either mode. Without a launch task, idle

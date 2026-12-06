@@ -591,6 +591,8 @@ fn waiting_on_children_counts_the_ones_on_other_machines() {
     };
     let still = wait("all", "0.5");
     assert_eq!((&still["ended"], &still["children"][0]["terminal"]), (&json!(false), &json!(child)), "{still}");
+    let still = wait("any", "0.5");
+    assert_eq!((&still["reason"], &still["children"][0]["terminal"]), (&json!("timeout"), &json!(child)), "{still}");
 
     touch(&s, "go");
     let any = wait("any", "10");
@@ -601,6 +603,12 @@ fn waiting_on_children_counts_the_ones_on_other_machines() {
     );
     let all = wait("all", "10");
     assert_eq!((&all["ended"], &all["children"][0]["status"]), (&json!(true), &json!("idle")), "{all}");
+    let any = wait("any", "0.5");
+    assert_eq!(
+        (&any["ended"], &any["reason"], &any["children"]),
+        (&json!(true), &json!("children"), &json!([])),
+        "{any}"
+    );
 }
 
 #[test]

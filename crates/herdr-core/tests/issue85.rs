@@ -68,7 +68,9 @@ command: sh -c 'stty -echo; printf "\033]7501;state=done\033\\"; for i in $(seq 
     assert_eq!(r["reason"], "children", "{r}");
     assert_eq!(r["children"][0]["ended"], true, "{r}");
     assert_eq!(wait("all", "0.1")["reason"], "children");
-    assert_eq!(wait("any", "0.1")["reason"], "timeout", "completion is consumed once");
+    let r = wait("any", "0.1");
+    assert_eq!(r["reason"], "children", "nothing is working: {r}");
+    assert_eq!(r["children"], serde_json::json!([]), "completion is consumed once: {r}");
     assert_eq!(text(&s, child).matches("got:retried-task").count(), 1, "delivered once");
 }
 

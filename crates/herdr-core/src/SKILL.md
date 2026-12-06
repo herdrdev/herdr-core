@@ -52,7 +52,7 @@ dialog may be open), fix that, then send the task. Don't blindly resend.
 ## Wait well
 
 - `hc wait --children all`: until none of your children is working.
-- `hc wait --children any`: the next piece of news.
+- `hc wait --children any`: unseen news or the next update. Returns immediately if nobody is working and there's no news or message.
 - `hc wait <t>`: until that terminal stops working or exits.
 - `hc wait <t> --output ready`: until it prints `ready`. It only sees output
   printed after the wait starts; if it may already be there, `hc read` first.
