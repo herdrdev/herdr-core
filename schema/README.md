@@ -223,10 +223,22 @@ never interprets their contents. A broken document file is warned about and
 renamed to `docs.json.bad`; the core starts with empty documents rather than
 making terminals unavailable. These methods are API-only, with no CLI verb.
 
+Each version records its claimed actor (who its writer said it was) and when. `doc.set` takes an optional
+`caller`: hc's CLI and SDKs send `HC_TERMINAL_ID` from inside a terminal,
+and an app sends an id of its own. A caller that names a terminal is stamped
+`actor: {kind: "agent", terminal}`, anything else `{kind: "client", id?}`,
+with `at` in milliseconds since the Unix epoch. The claimed actor is the caller's
+claim, not proof: core does not check it and makes no permission decision from
+it, so read it as attribution for display and undo. `doc.get` returns both once
+the document was written, and the doc event carries them. With `on`, a
+terminal here is named as the other machine sees it, so it is never taken for
+one of that machine's own, and comes back as `t3` again. See
+[security](../docs/security.md).
+
 Unfiltered event subscribers receive changes as:
 
 ```
-{"jsonrpc":"2.0","method":"event","params":{"seq":43,"type":"doc","data":{"name":"herdr-app","version":2}}}
+{"jsonrpc":"2.0","method":"event","params":{"seq":43,"type":"doc","data":{"name":"herdr-app","version":2,"actor":{"kind":"agent","terminal":"t3"},"at":1764528000000}}}
 ```
 
 There is no `terminal` on a doc event. Changes on an added machine arrive in
