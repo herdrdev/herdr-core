@@ -27,7 +27,7 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
             p.env.insert(pager.into(), "cat".into());
         }
     }
-    let started = start(core, p, template).await?;
+    let (started, removal) = start(core, p, template).await?;
     let id = started.id();
     let first_message = match first.filter(|text| !text.is_empty()) {
         Some(text) => Some(core.first_message(id, quiet_ready, &text, caller.as_deref()).await),
@@ -63,6 +63,7 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
             }
         }
     };
+    drop(removal);
     core.flush_saved().await?;
     let (wait, output) = waited?;
     Ok(RunResult { terminal: Public(started), first_message, wait, output })
@@ -95,11 +96,26 @@ pub(crate) fn not_stopping(st: &crate::runtime::State) -> Result<(), RpcError> {
     }
 }
 
-pub(super) async fn start(
-    core: &Arc<Core>,
+struct RemoveAfterRun<'a> {
+    core: &'a Core,
+    id: u32,
+}
+
+impl Drop for RemoveAfterRun<'_> {
+    fn drop(&mut self) {
+        let mut st = self.core.lock();
+        st.waited_removals.remove(&self.id);
+        if st.reg.terminals.get(&self.id).is_some_and(|t| !t.is_live()) {
+            self.core.remove(&mut st, self.id);
+        }
+    }
+}
+
+async fn start<'a>(
+    core: &'a Arc<Core>,
     p: RunParams,
     template: Option<crate::templates::Template>,
-) -> Result<Terminal, RpcError> {
+) -> Result<(Terminal, Option<RemoveAfterRun<'a>>), RpcError> {
     not_stopping(&core.lock())?;
     core.ensure_holder().await.map_err(|e| {
         RpcError::new(
@@ -176,18 +192,22 @@ pub(super) async fn start(
         terminal.holder = Some(instance);
         let (tx, rx) = tokio::sync::oneshot::channel();
         st.pending.insert(id, tx);
+        if p.wait && p.rm {
+            st.waited_removals.insert(id);
+        }
         let spawn = proto::Spawn { argv: p.argv, env, cwd, cols, rows };
         // Queue the snapshot before spawning; the next start kills any unrecorded spawn.
         core.save(&st);
         st.link(id).expect("assigned holder").send(&proto::json_frame(proto::SPAWN, id, &spawn));
         (id, rx)
     };
+    let removal = if p.wait && p.rm { Some(RemoveAfterRun { core, id }) } else { None };
     let spawn_ms = std::env::var("HC_SPAWN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
     let spawned = tokio::time::timeout(Duration::from_millis(spawn_ms), rx).await;
     let mut st = core.lock();
     match spawned {
         // As it was when it started: with --rm it may already be gone.
-        Ok(Ok(Ok(started))) => Ok(started),
+        Ok(Ok(Ok(started))) => Ok((started, removal)),
         other => {
             st.pending.remove(&id);
             let keep = st.reg.terminals.get(&id).is_some_and(|t| {

@@ -623,7 +623,7 @@
             "type": "array"
           },
           "terminals": {
-            "description": "This machine's terminals, then each connected machine's (`machine/t7`).",
+            "description": "The requested machine's terminals (`machine/t7`), or this machine's\nterminals followed by each connected machine's.",
             "items": {
               "$ref": "#/components/schemas/Terminal"
             },
@@ -2324,8 +2324,44 @@
       }
     },
     {
-      "description": "Live terminals (all with `all`), optionally filtered by labels.",
-      "errors": [],
+      "description": "Live terminals (all with `all`), optionally filtered by labels or scoped to one machine.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
       "name": "terminal.list",
       "paramStructure": "by-name",
       "params": [
@@ -2350,6 +2386,18 @@
             "default": {},
             "description": "Only terminals carrying all of these labels (repeatable).",
             "type": "object"
+          }
+        },
+        {
+          "description": "List terminals on another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "List terminals on another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       ],

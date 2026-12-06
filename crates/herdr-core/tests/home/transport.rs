@@ -40,6 +40,10 @@ fn cores_attach_from_cached_direct_hints_and_lose_access_on_removal() {
     assert_eq!(std::fs::read(b_state.join("home-udp.json")).unwrap(), port);
     let run = a.json(&["run", "--bg", "--on", "box", "stty raw -echo; printf 'ready'; cat"]);
     let address = run["address"].as_str().unwrap();
+    let list = a.json(&["ls", "--on", "box"]);
+    let terminals = list["terminals"].as_array().unwrap();
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0]["address"], address);
     let mut viewer = Viewer::attach(&a, address, 80, 24, json!({}));
     viewer.shows("ready");
     viewer.typed(b"direct");

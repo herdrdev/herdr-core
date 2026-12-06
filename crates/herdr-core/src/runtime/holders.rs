@@ -84,6 +84,11 @@ impl Core {
         self.sweep_in_background(leftovers.filter_map(|t| t.scope.clone()).collect());
         crate::exec::sweep_leftovers(&self.paths.state);
         crate::put::sweep(&self.paths.state);
+        // Waits don't survive a core restart, so nothing can still hold these results.
+        let removed: Vec<_> = st.reg.terminals.values().filter(|t| t.rm && !t.is_live()).map(|t| t.id()).collect();
+        for id in removed {
+            self.remove(&mut st, id);
+        }
         self.prune(&mut st);
         self.save(&st);
         Ok(())

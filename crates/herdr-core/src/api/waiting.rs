@@ -87,7 +87,9 @@ pub(super) async fn watch(core: &Arc<Core>, caller: Option<String>, id: u32, spe
 pub(super) fn has_seen(core: &Core, caller: Option<&str>, id: u32) {
     core.saw(caller, id);
     let mut st = core.lock();
-    if st.reg.terminals.get(&id).is_some_and(|t| !t.is_live() && t.rm && t.parent.as_deref() == caller) {
+    if !st.waited_removals.contains(&id)
+        && st.reg.terminals.get(&id).is_some_and(|t| !t.is_live() && t.rm && t.parent.as_deref() == caller)
+    {
         core.remove(&mut st, id);
     }
 }

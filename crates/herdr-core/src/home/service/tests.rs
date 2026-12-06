@@ -398,14 +398,14 @@ fn invite_with_outbound_off_enrolls_atomically_and_filters_peer_hints() {
 }
 
 #[tokio::test]
-async fn public_home_hints_require_observed_ip_for_public_candidates_and_cap_relay_conns() {
+async fn home_hints_allow_private_ips_require_observed_public_ips_and_cap_relay_conns() {
     use iroh_relay::server::{Access, AccessControl, ClientRequest};
 
     let mut state = State::new(Server::new("home.example.com".into(), 8443).unwrap(), None, false).unwrap();
     let desk = make_member("desk", Policy::default());
     let desk_key = desk.key;
     state.book.members.insert(desk_key, desk);
-    let shared = Arc::new(Shared::new(PathBuf::new(), state));
+    let shared = Shared::new(PathBuf::new(), state);
 
     let mut cids = Vec::new();
     for i in 0..(state::MAX_RELAY_CONNS_PER_MEMBER + 2) {
@@ -426,29 +426,37 @@ async fn public_home_hints_require_observed_ip_for_public_candidates_and_cap_rel
         Some(state::MAX_RELAY_CONNS_PER_MEMBER),
     );
 
-    let (mut client, mut server) = tokio::io::duplex(4096);
-    let runner = {
-        let shared = shared.clone();
-        tokio::spawn(async move {
-            let _ = shared.announce_hints(desk_key, true, None, &mut server).await;
-        })
-    };
-    let announced: Vec<SocketAddr> = vec![
+    let mut expected: Vec<SocketAddr> = vec![
         "198.51.100.10:5555".parse().unwrap(),
+        "100.86.184.119:5555".parse().unwrap(),
         "192.168.1.20:5555".parse().unwrap(),
-        "203.0.113.99:443".parse().unwrap(),
-        "[::ffff:127.0.0.1]:5555".parse().unwrap(),
     ];
-    book::write(&mut client, &announced).await.unwrap();
-    drop(client);
-    let _ = runner.await;
-    shared.flush_hints();
-    let stored = shared.hints.lock().unwrap().get(&desk_key).cloned().unwrap_or_default();
-    assert_eq!(
-        stored,
-        vec!["198.51.100.10:5555".parse().unwrap()],
-        "non-loopback Home must only redistribute IPs observed for that member"
-    );
+    expected.extend((1..=12).map(|last| SocketAddr::from(([192, 168, 2, last], 5555))));
+    expected.push("[fd12::20]:5555".parse().unwrap());
+
+    let mut announced: Vec<SocketAddr> =
+        ["203.0.113.99:443", "127.0.0.1:5555", "[::ffff:127.0.0.1]:5555", "[::ffff:192.168.1.20]:5555"]
+            .map(|addr| addr.parse().unwrap())
+            .to_vec();
+    announced.extend(expected.iter().copied());
+    announced.push("[fdff::20]:5555".parse().unwrap());
+    let mut frame = Vec::new();
+    book::write(&mut frame, &announced).await.unwrap();
+    let _ = shared.announce_hints(desk_key, true, None, &mut frame.as_slice()).await;
+    let now = tokio::time::Instant::now();
+    shared.flush_hints_at(now);
+    assert_eq!(shared.hints.lock().unwrap().get(&desk_key), Some(&expected));
+
+    let preferred = [expected[0], expected[1], "[fd7a:115c:a1e0::20]:5555".parse().unwrap()];
+    let mut bridges: Vec<_> = (1..=10).map(|last| SocketAddr::from(([10, 0, last, 1], 5555))).collect();
+    bridges.extend((17..=31).map(|subnet| SocketAddr::from(([172, subnet, 0, 1], 5555))));
+    announced = bridges.iter().copied().chain(preferred).collect();
+    frame.clear();
+    book::write(&mut frame, &announced).await.unwrap();
+    let _ = shared.announce_hints(desk_key, true, None, &mut frame.as_slice()).await;
+    shared.flush_hints_at(now + state::HINT_MIN_INTERVAL);
+    let expected: Vec<_> = preferred.into_iter().chain(bridges.into_iter().take(13)).collect();
+    assert_eq!(shared.hints.lock().unwrap().get(&desk_key), Some(&expected));
 
     // Releasing one slot via on_disconnect allows the next connection.
     shared.on_disconnect(desk_key, cids.remove(0));

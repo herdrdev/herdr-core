@@ -24,13 +24,7 @@ Talk to programs
                               --children: your helpers). Use it instead of sleep.
   put <t> <file>              send a file beside it, print where it landed
 
-Home and machines
-  home init                   start a private Home on your LAN or tailnet
-                              (--ip or --host for public, --port to change the port)
-  home invite                 print a one-use invite (--temp --ttl <time> for a sandbox)
-  join [code|ssh-host]         join a Home
-  home add <ssh-target>        add a machine to your Home over SSH
-  home ls|access|rm|block|status|leave|stop
+Machines
   machine add|ls|login|update|rename|rm   machines over SSH or a command
                               (--via 'fly ssh console -a x --pty=false -C')
 
