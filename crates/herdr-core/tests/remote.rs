@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::framed::Viewer;
+use common::framed::{Framed, Viewer};
 use common::*;
 use serde_json::{Value, json};
 
@@ -632,6 +632,63 @@ fn a_note_made_while_the_line_is_down_arrives_when_it_is_back() {
 /// The next event's params for which `pick` holds.
 fn next_params(conn: &mut Conn, pick: impl Fn(&Value) -> bool) -> Value {
     next_event(conn, |m| m["method"] == "event" && pick(&m["params"]))["params"].clone()
+}
+
+#[test]
+fn a_replaced_peer_line_subscribes_only_to_local_events() {
+    use herdr_core::wire;
+    use std::time::Duration;
+
+    let (rohan, s) = with_rohan();
+    let local = [run(&s, &["sleep", "100"])];
+    let mut observer = s.connect();
+    let snapshot = observer.call(1, "events.subscribe", json!({}));
+    assert_eq!(addresses(&snapshot["result"]), local);
+    let there = format!("rohan/{}", run(&rohan, &["sleep", "100"]));
+    next_params(&mut observer, |e| e["type"] == "created" && e["terminal"] == there);
+
+    let info = rohan.connect().call(1, "hello", json!({}));
+    let hello = json!({
+        "framed": true, "core": info["result"]["core"], "features": info["result"]["features"], "calls_you": "desk"
+    });
+    let mut first = Framed::with_hello(&s, hello.clone());
+    // Framed replies wait for registration, which follows the plain hello reply.
+    let before = first.call("server.status", json!({}));
+    assert!(before.get("result").is_some(), "{before}");
+    let mut second = Framed::with_hello(&s, hello);
+    let current = second.call("events.subscribe", json!({}));
+    assert_eq!(addresses(&current["result"]), local);
+
+    let replaced = first.call("events.subscribe", json!({}));
+    assert_eq!(addresses(&replaced["result"]), local);
+
+    first.finish();
+    drop(first);
+    // Route by the peer's id once the outgoing machine entry is gone.
+    s.json(&["machine", "rm", "rohan"]);
+    let id = info["result"]["core"]["id"].as_str().unwrap();
+    let address = format!("{id}/t1");
+    let (reply, received) = std::thread::scope(|scope| {
+        let get = scope.spawn(|| s.connect().call(1, "terminal.get", json!({"terminal": address})));
+        let mut received = false;
+        while let Some((channel, kind, payload)) = second.read(Duration::from_secs(2)) {
+            if channel != 0 {
+                continue;
+            }
+            assert_eq!(kind, wire::DATA);
+            let request: Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(request["method"], "terminal.get");
+            assert_eq!(request["params"]["terminal"], "t1");
+            let reply =
+                rohan.connect().call(request["id"].as_u64().unwrap(), "terminal.get", request["params"].clone());
+            second.send(0, wire::DATA, reply.to_string().as_bytes());
+            received = true;
+            break;
+        }
+        (get.join().unwrap(), received)
+    });
+    assert_eq!(reply["result"]["address"], address, "{reply}");
+    assert!(received, "the replacement line should receive the reverse call");
 }
 
 #[test]
