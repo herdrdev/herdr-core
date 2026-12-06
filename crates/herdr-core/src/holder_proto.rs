@@ -21,6 +21,8 @@ pub const GOODBYE: u8 = 7;
 pub const FOREGROUND: u8 = 8;
 /// An older build: take no new terminals, exit once the last one is gone.
 pub const DRAIN: u8 = 9;
+/// Probe protected-folder access in the holder's own privacy responsibility.
+pub const PRIVACY_PROBE: u8 = 10;
 // holder → core
 pub const WELCOME: u8 = 101;
 pub const TAIL: u8 = 102;
@@ -30,6 +32,8 @@ pub const SPAWN_FAILED: u8 = 105;
 pub const EXITED: u8 = 106;
 pub const BYE: u8 = 107;
 pub const FOREGROUND_IS: u8 = 108;
+/// Result of a privacy probe requested by the core; the terminal field is its sequence.
+pub const PRIVACY_REPORT: u8 = 109;
 
 #[derive(Serialize, Deserialize)]
 pub struct Hello {
@@ -46,6 +50,11 @@ pub struct Spawn {
     pub cwd: String,
     pub cols: u16,
     pub rows: u16,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PrivacyProbe {
+    pub folders: Vec<crate::privacy::PrivacyFolder>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,6 +97,9 @@ pub struct Welcome {
     pub login_session: Option<crate::platform::LoginSession>,
     #[serde(default)]
     pub draining: bool,
+    /// Understands `PRIVACY_PROBE` and answers with `PRIVACY_REPORT`.
+    #[serde(default)]
+    pub privacy_probe: bool,
     /// How the previous core left: "none", "handover" or "crash".
     pub previous: String,
     pub terminals: Vec<HeldTerminal>,
@@ -158,4 +170,24 @@ pub fn read(r: &mut impl Read) -> io::Result<Option<(u8, u32, Vec<u8>)>> {
 
 pub fn parse<T: serde::de::DeserializeOwned>(payload: &[u8]) -> io::Result<T> {
     serde_json::from_slice(payload).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_welcome_without_privacy_probe_is_an_old_holder() {
+        let welcome: Welcome = serde_json::from_value(serde_json::json!({
+            "version": VERSION,
+            "instance": "old",
+            "pid": 1,
+            "build": "old-build",
+            "draining": false,
+            "previous": "crash",
+            "terminals": []
+        }))
+        .unwrap();
+        assert!(!welcome.privacy_probe);
+    }
 }

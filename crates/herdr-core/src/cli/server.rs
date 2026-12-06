@@ -8,6 +8,8 @@ pub(super) enum ServerCmd {
     Start,
     Stop,
     Status,
+    /// Repair macOS protected-folder access after the kernel TCC cache is poisoned.
+    Heal,
     /// Restart the core with its existing environment. Running programs stay alive.
     ///
     /// If the core is stopped, it starts with the platform's default environment.
@@ -17,6 +19,45 @@ pub(super) enum ServerCmd {
         #[arg(long)]
         fresh: bool,
     },
+}
+
+pub(super) fn describe_privacy_heal(result: &Value) -> String {
+    if result["needed"] != true {
+        if result["reports"].as_array().is_some_and(Vec::is_empty) {
+            return "no macOS protected-folder terminal use to probe".into();
+        }
+        return "no poisoned macOS privacy cache observed".into();
+    }
+    let reset = |reset: &Value| {
+        format!("{} for {}", reset["service"].as_str().unwrap_or("?"), reset["client"].as_str().unwrap_or("?"))
+    };
+    let resets: Vec<_> = result["resets"].as_array().into_iter().flatten().map(reset).collect();
+    let what = if resets.is_empty() { "the poisoned services".into() } else { resets.join(", ") };
+    let mut unlinked: Vec<String> = result["reports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|holder| holder["unlinked"].as_array().into_iter().flatten())
+        .filter_map(|process| {
+            let pid = process["pid"].as_u64()?;
+            let name = process["name"].as_str().unwrap_or("?");
+            Some(format!("{name} (pid {pid})"))
+        })
+        .collect();
+    unlinked.sort_unstable();
+    unlinked.dedup();
+    // A deleted-executable process re-poisons the cache right after the
+    // reset — the person must restart its terminal, not reset again.
+    let reminder = if unlinked.is_empty() {
+        String::new()
+    } else {
+        format!("; restart the terminals of {}, which can re-poison the cache", unlinked.join(", "))
+    };
+    if result["recovered"] == true {
+        format!("macOS privacy access recovered; reset {what}{reminder}")
+    } else {
+        format!("reset {what}; access did not verify as accessible{reminder}")
+    }
 }
 
 pub(super) fn restart(paths: &Paths, fresh: bool) -> Result<(), RpcError> {

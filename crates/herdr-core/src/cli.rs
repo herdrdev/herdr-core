@@ -622,13 +622,56 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             };
             let r = client::call(&stream, "server.status", json!({})).map_err(|e| client::explain_closed(&paths, e))?;
             let id = r["core"]["id"].as_str().unwrap_or("?");
-            let human = format!(
+            let mut human = format!(
                 "core {} ({}) running, pid {}, up {}s",
                 r["core"]["name"].as_str().unwrap_or("?"),
                 id.get(..8).unwrap_or(id),
                 r["pid"],
                 r["uptime_ms"].as_u64().unwrap_or(0) / 1000
             );
+            let mut poisoned: Vec<&str> = r["privacy"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|holder| holder["folders"].as_array().into_iter().flatten())
+                .filter(|folder| folder["access"] == "poisoned")
+                .filter_map(|folder| folder["key"].as_str())
+                .collect();
+            poisoned.sort_unstable();
+            poisoned.dedup();
+            if !poisoned.is_empty() {
+                human.push_str(&format!(
+                    "\nwarning: macOS privacy cache looks poisoned for {}; run hc server heal",
+                    poisoned.join(", ")
+                ));
+            }
+            let mut unlinked: Vec<String> = r["privacy"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|holder| holder["unlinked"].as_array().into_iter().flatten())
+                .filter_map(|process| {
+                    let pid = process["pid"].as_u64()?;
+                    let name = process["name"].as_str().unwrap_or("?");
+                    Some(format!("{name} (pid {pid})"))
+                })
+                .collect();
+            unlinked.sort_unstable();
+            unlinked.dedup();
+            // Without a poisoned fingerprint these processes are a
+            // possibility, not an observation — rebuilding under a running
+            // dev server must not nag people who are unaffected.
+            if !unlinked.is_empty() && !poisoned.is_empty() {
+                human.push_str(&format!(
+                    "\nwarning: {} still run a deleted executable; restart their terminals — they can re-poison the macOS privacy cache",
+                    unlinked.join(", ")
+                ));
+            }
+            Out { json: r, human }
+        }
+        Cmd::Server { action: ServerCmd::Heal } => {
+            let r = call("server.privacy_heal", json!({}))?;
+            let human = describe_privacy_heal(&r);
             Out { json: r, human }
         }
         Cmd::Server { action: ServerCmd::Stop } => stop(&paths)?,
@@ -890,6 +933,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("server status", "server.status"),
     ("server stop", "server.stop"),
     ("server restart", "server.restart"),
+    ("server heal", "server.privacy_heal"),
     ("home block", "home.block"),
     ("home status", "home.status"),
     ("home leave", "home.leave"),

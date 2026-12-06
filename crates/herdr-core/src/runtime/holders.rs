@@ -151,8 +151,15 @@ impl Core {
                 }
             }
         });
-        let link =
-            Link { writer, pid: welcome.pid, instance: welcome.instance.clone(), current, bye, bye_rx: Some(bye_rx) };
+        let link = Link {
+            writer,
+            pid: welcome.pid,
+            instance: welcome.instance.clone(),
+            current,
+            privacy_probe: welcome.privacy_probe,
+            bye,
+            bye_rx: Some(bye_rx),
+        };
         if !current {
             // Another build/login or already draining: retain its programs, take no new work.
             link.send(&proto::frame(proto::DRAIN, 0, &[]));
@@ -337,6 +344,7 @@ impl Core {
         let Some(at) = st.holders.iter().position(|l| l.instance == instance) else { return };
         // Kept to the end: dropping it wakes a goodbye, which must find the sweep below counted.
         let link = st.holders.remove(at);
+        crate::privacy::remove_holder(&mut st, &instance);
         let current = link.current;
         let pid = link.pid;
         let cause = match &ended {
@@ -425,6 +433,7 @@ impl Core {
         }
         let mut st = self.lock();
         st.holders.retain(|l| l.instance != instance);
+        crate::privacy::remove_holder(&mut st, instance);
         st.disconnected.insert(instance.into(), socket.to_path_buf());
     }
 
@@ -453,10 +462,16 @@ impl Core {
                         let _ = tx.send(pgid);
                     }
                 }
+                proto::PRIVACY_REPORT => {
+                    if let Ok(report) = proto::parse::<crate::privacy::PrivacyReport>(&payload) {
+                        crate::privacy::report(&mut st, instance, id, report);
+                    }
+                }
                 proto::BYE => {
                     // It said goodbye: it takes no more work from us.
                     if let Some(at) = st.holders.iter().position(|l| l.instance == instance) {
                         let _ = st.holders.remove(at).bye.send(());
+                        crate::privacy::remove_holder(&mut st, instance);
                     }
                     return Ok(true);
                 }

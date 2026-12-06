@@ -48,8 +48,8 @@ No terminal
 More
   templates                   list templates
   events                      follow changes live
-  server start|stop|status|restart
-                              stop parks kept terminals; next start resumes them or opens shells
+  server start|stop|status|restart|heal
+                              stop parks kept terminals; heal repairs macOS folder access
   update [--version X|--from <file>]   latest release, at least X, or a build
   connect                     the API over stdin/stdout (ssh box hc connect)
   schema                      the API as JSON Schema, for app builders
@@ -554,8 +554,21 @@ Commands:
   start    Start a stopped core using this shell's environment
   stop     
   status   
+  heal     Repair macOS protected-folder access after the kernel TCC cache is poisoned
   restart  Restart the core with its existing environment. Running programs stay alive
   help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc server heal
+
+```text
+Repair macOS protected-folder access after the kernel TCC cache is poisoned
+
+Usage: hc server heal [OPTIONS]
 
 Options:
       --json  JSON output even in a terminal
