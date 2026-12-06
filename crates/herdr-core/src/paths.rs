@@ -13,15 +13,20 @@ pub struct Paths {
     pub config: PathBuf,
 }
 
+fn xdg(var: &str, fallback: PathBuf) -> PathBuf {
+    std::env::var_os(var).filter(|v| !v.is_empty()).map_or(fallback, PathBuf::from)
+}
+
+pub(crate) fn config_path(config_home: PathBuf) -> PathBuf {
+    xdg("XDG_CONFIG_HOME", config_home).join("herdr-core").join("config.toml")
+}
+
 impl Paths {
     pub fn from_env() -> Result<Paths, RpcError> {
         let session = session(std::env::var("HC_SESSION").ok())?;
-        let xdg = |var: &str, fallback: PathBuf| {
-            std::env::var_os(var).filter(|v| !v.is_empty()).map_or(fallback, PathBuf::from)
-        };
         let (state_home, config_home) = crate::platform::data_dirs();
         let state = xdg("XDG_STATE_HOME", state_home).join("herdr-core").join(&session);
-        let config = xdg("XDG_CONFIG_HOME", config_home).join("herdr-core").join("config.toml");
+        let config = config_path(config_home);
         // Where sockets go (Windows: the named pipe namespace), and their name prefix.
         let (run, prefix) = crate::platform::endpoints(&state);
         // HC_SOCKET, else `socket` in config, else the runtime dir. The holder sits beside it.
@@ -68,16 +73,39 @@ pub fn read_state<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_with(path, bytes, crate::platform::open_state_temp, true)
+}
+
+pub(crate) fn write_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_with(path, bytes, crate::platform::open_secret_temp, true)
+}
+
+pub(crate) fn write_secret_nosync(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_with(path, bytes, crate::platform::open_secret_temp, false)
+}
+
+fn write_with(
+    path: &Path,
+    bytes: &[u8],
+    open: impl FnOnce(&Path) -> io::Result<std::fs::File>,
+    sync: bool,
+) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
-    let mut file = crate::platform::open_state_temp(&tmp)?;
+    let mut file = open(&tmp)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    if sync {
+        file.sync_all()?;
+    }
     drop(file);
     std::fs::rename(tmp, path)
 }
 
 /// Hex digits in a holder's socket name.
 pub const HOLDER_ID: usize = 8;
+
+pub(crate) fn session_name() -> Result<String, RpcError> {
+    session(std::env::var("HC_SESSION").ok())
+}
 
 /// The session name goes into folder and pipe names. Spaces around it are
 /// dropped (cmd's `set X=a & ...` keeps the one before `&`); characters a

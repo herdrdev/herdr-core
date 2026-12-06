@@ -14,27 +14,43 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 tokio::task_local! {
-    pub(crate) static SEND_CANCELLED: Arc<std::sync::atomic::AtomicBool>;
+    static CANCEL_ON_DISCONNECT: Arc<Cancellation>;
+}
+
+struct Cancellation {
+    send: bool,
+    cancelled: tokio::sync::watch::Sender<bool>,
+}
+
+impl Cancellation {
+    fn for_request(request: &Value) -> Option<Arc<Self>> {
+        let send = request["method"] == "terminal.send";
+        (send || (request["method"] == "terminal.run" && request["params"]["wait"] == true))
+            .then(|| Arc::new(Self { send, cancelled: tokio::sync::watch::Sender::new(false) }))
+    }
+
+    fn cancel(&self) {
+        self.cancelled.send_replace(true);
+    }
 }
 
 pub(crate) fn check_cancelled() -> Result<(), RpcError> {
-    if SEND_CANCELLED.try_with(|c| c.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(false) {
+    if CANCEL_ON_DISCONNECT.try_with(|c| c.send && *c.cancelled.borrow()).unwrap_or(false) {
         Err(RpcError::new("cancelled", "send cancelled before typing", "send again if still needed"))
     } else {
         Ok(())
     }
 }
 
-pub(crate) async fn send_cancelled() -> RpcError {
-    if SEND_CANCELLED.try_with(|_| ()).is_err() {
+pub(crate) fn cancelled() -> RpcError {
+    RpcError::new("cancelled", "caller cancelled the request", "check the terminal before retrying")
+}
+
+pub(crate) async fn request_cancelled() {
+    let Ok(mut cancelled) = CANCEL_ON_DISCONNECT.try_with(|c| c.cancelled.subscribe()) else {
         return std::future::pending().await;
-    }
-    loop {
-        if let Err(err) = check_cancelled() {
-            return err;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    };
+    let _ = cancelled.wait_for(|&cancelled| cancelled).await;
 }
 
 type Reader = BufReader<platform::AsyncRead>;
@@ -85,6 +101,9 @@ pub fn serve() -> io::Result<()> {
             tokio::spawn(core.clone().run_jobs(jobs));
         }
         crate::remote::start_all(&core);
+        if let Err(err) = crate::home::reload(&core) {
+            eprintln!("core: Home unavailable: {err}");
+        }
         tokio::spawn(core.clone().watch_foreground());
         tokio::spawn(core.clone().save_when_due());
         tokio::spawn(core.clone().expire_image_answers());
@@ -196,38 +215,33 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         }
         let handling = handle(&core, None, Some(&plain), line.as_bytes());
         // An exec ends when its caller goes away.
-        let method = serde_json::from_str::<Value>(&line).ok().and_then(|r| r["method"].as_str().map(String::from));
-        let handled = match method.as_deref() {
+        let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
+        let handled = match request["method"].as_str() {
             Some("machine.exec") => tokio::select! {
                 handled = handling => handled,
                 () = closed(&mut read, &mut ahead) => return Ok(()),
             },
-            // A put ends only once its reply can't arrive: a caller done
-            // sending (`printf … | hc connect`) still waits for its path.
-            Some("terminal.put") => tokio::select! {
+            Some("terminal.put" | "terminal.wait") => tokio::select! {
+                biased;
+                () = disconnected(&mut read, &mut ahead) => return Ok(()),
                 handled = handling => handled,
-                () = async {
-                    closed(&mut read, &mut ahead).await;
-                    platform::reply_closed(read.get_ref()).await;
-                } => return Ok(()),
             },
-            Some("terminal.send") => {
-                let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let handling = SEND_CANCELLED.scope(cancelled.clone(), handling);
-                tokio::pin!(handling);
-                tokio::select! {
-                    handled = &mut handling => handled,
-                    () = async {
-                        closed(&mut read, &mut ahead).await;
-                        platform::reply_closed(read.get_ref()).await;
-                    } => {
-                        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
-                        handling.await;
-                        return Ok(());
+            _ => match Cancellation::for_request(&request) {
+                Some(cancelled) => {
+                    let handling = CANCEL_ON_DISCONNECT.scope(cancelled.clone(), handling);
+                    tokio::pin!(handling);
+                    tokio::select! {
+                        biased;
+                        () = disconnected(&mut read, &mut ahead) => {
+                            cancelled.cancel();
+                            handling.await;
+                            return Ok(());
+                        }
+                        handled = &mut handling => handled,
                     }
                 }
-            }
-            _ => handling.await,
+                None => handling.await,
+            },
         };
         let wrote = match &handled.reply {
             Some(reply) => write.write_all(format!("{reply}\n").as_bytes()).await,
@@ -245,15 +259,87 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
             break;
         }
     }
-    let conn = Arc::new(Conn::default());
-    let mut writer = tokio::spawn(write_frames(core.clone(), conn.clone(), write));
     // Another core dialing in says who it is in its hello.
     let hello: Value = serde_json::from_str(&line).unwrap_or_default();
-    crate::remote::peer_joined(&core, &conn, &hello["params"]);
+    framed_connection(core, None, hello["params"].clone(), read, write).await
+}
+
+pub(crate) async fn serve_home_peer(
+    core: Arc<Core>,
+    peer: &crate::home::Peer,
+    identity: Option<&CoreInfo>,
+    rx: iroh::endpoint::RecvStream,
+    mut tx: iroh::endpoint::SendStream,
+) -> io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut read = BufReader::new(rx);
+    let mut line = String::new();
+    let mut bounded = (&mut read).take(65_536);
+    tokio::select! {
+        read = tokio::time::timeout(std::time::Duration::from_secs(5), bounded.read_line(&mut line)) => { read??; }
+        () = peer.closed() => return Ok(()),
+    }
+    let message: Value = serde_json::from_str(&line)?;
+    let mut params = message["params"].clone();
+    let core_id = params["core"]["id"].as_str();
+    if let Some(identity) = identity
+        && let Some(ssh_name) = crate::home::colliding_ssh_machine(&core, &identity.id)
+    {
+        let err = crate::rpc::RpcError::new(
+            "denied",
+            format!(
+                "Home member shares a core with SSH machine {ssh_name} on {}; run `hc machine rm {ssh_name}` on {} to switch to Home",
+                core.info.name, core.info.name
+            ),
+            format!("hc machine rm {ssh_name}"),
+        );
+        let reply = serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "error": err.to_json()});
+        let _ = tx.write_all(format!("{reply}\n").as_bytes()).await;
+        return Ok(());
+    }
+    if !peer.trusted()
+        || message["method"] != "hello"
+        || params["framed"] != true
+        || core_id != identity.map(|info| info.id.as_str())
+        || (identity.is_none() && !params["core"].is_null())
+        || identity.is_some_and(|identity| !crate::home::identity_available(&core, identity))
+    {
+        return Err(io::Error::other("invalid Home hello"));
+    }
+    let handled = handle(&core, None, None, line.as_bytes()).await;
+    if let Some(reply) = &handled.reply {
+        tx.write_all(format!("{reply}\n").as_bytes()).await?;
+    }
+    if !handled.framed
+        || !peer.trusted()
+        || identity.is_some_and(|identity| !crate::home::identity_available(&core, identity))
+    {
+        return Ok(());
+    }
+    if let Some(identity) = identity {
+        params["core"] = serde_json::to_value(identity)?;
+    }
+    framed_connection(core, Some(peer), params, read, tx).await
+}
+
+async fn framed_connection(
+    core: Arc<Core>,
+    home: Option<&crate::home::Peer>,
+    hello: Value,
+    mut read: impl tokio::io::AsyncRead + Unpin,
+    write: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
+) -> io::Result<()> {
+    let conn = Arc::new(if home.is_some() { Conn::for_home() } else { Conn::default() });
+    let register = || crate::remote::peer_joined(&core, &conn, &hello);
+    if !home.map_or_else(register, |peer| peer.while_trusted(register).unwrap_or(false)) {
+        return Ok(());
+    }
+    let mut writer = tokio::spawn(write_frames(core.clone(), conn.clone(), write));
     // It ends when it closes, can't be written to, or stopped reading so long
     // that its replies passed `MAX_CONTROL`.
     let result = tokio::select! {
-        result = read_frames(&core, &conn, &mut read) => result,
+        result = read_frames(&core, &conn, &mut read, home) => result,
+        () = crate::home::peer_closed(home) => Ok(()),
         _ = &mut writer => Ok(()),
         () = conn.end.notified() => Ok(()),
         () = conn.overflowed.notified() => {
@@ -269,6 +355,12 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     crate::api::forget_puts(&mut core.lock(), |t| t.conn == key);
     writer.abort();
     result
+}
+
+/// A plain caller can finish sending while still waiting for its reply.
+async fn disconnected(read: &mut Reader, ahead: &mut Vec<u8>) {
+    closed(read, ahead).await;
+    platform::reply_closed(read.get_ref()).await;
 }
 
 /// Returns once a plain connection is closed; what it sends meanwhile is
@@ -349,7 +441,11 @@ pub fn heartbeat(core: Arc<Core>, conn: Arc<Conn>, channel: u32) {
 }
 
 /// Sends whatever the outbox hands out: control first, then streams by credit.
-async fn write_frames(core: Arc<Core>, conn: Arc<Conn>, mut write: Writer) -> io::Result<()> {
+async fn write_frames(
+    core: Arc<Core>,
+    conn: Arc<Conn>,
+    mut write: impl tokio::io::AsyncWrite + Unpin,
+) -> io::Result<()> {
     loop {
         conn.wake.notified().await;
         core.prepare_repaints(&conn);
@@ -363,13 +459,18 @@ async fn write_frames(core: Arc<Core>, conn: Arc<Conn>, mut write: Writer) -> io
     }
 }
 
-async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> io::Result<()> {
+async fn read_frames(
+    core: &Arc<Core>,
+    conn: &Arc<Conn>,
+    read: &mut (impl tokio::io::AsyncRead + Unpin),
+    home: Option<&crate::home::Peer>,
+) -> io::Result<()> {
     let u16_at = |p: &[u8], i: usize| u16::from_le_bytes([p[i], p[i + 1]]);
-    // Execs and puts running for this connection by request id: they end when it
-    // closes, or when it gives up on one (`$/cancelRequest`).
-    let mut execs = Execs::default();
-    let mut sends = Sends::default();
+    let mut inflight = Inflight::default();
     while let Some((channel, kind, payload)) = wire::read_frame(read).await? {
+        if home.is_some_and(|peer| !peer.trusted()) {
+            break;
+        }
         if channel != 0 && crate::remote::relay_in(core, conn, channel, kind, &payload) {
             continue;
         }
@@ -386,29 +487,21 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
                 let request = serde_json::from_slice::<Value>(&payload).unwrap_or_default();
                 if request["method"] == "$/cancelRequest" {
                     let id = request["params"]["id"].to_string();
-                    execs.0.iter().filter(|(of, _)| *of == id).for_each(|(_, exec)| exec.abort());
-                    sends.cancel(Some(&id));
+                    inflight.cancel(Some(&id));
                     continue;
                 }
-                let cancelled = sends.track(&request);
                 let pending = crate::api::begin_read(conn, &request);
                 let (core, conn) = (core.clone(), conn.clone());
+                let call_peer = home.cloned();
+                let lifecycle = matches!(request["method"].as_str(), Some("server.stop" | "server.restart"));
                 let call = async move {
-                    let handled = SEND_CANCELLED.scope(cancelled, handle(&core, Some(&conn), None, &payload)).await;
+                    if lifecycle && call_peer.as_ref().is_some_and(|peer| !peer.trusted()) {
+                        return;
+                    }
+                    let handled = handle(&core, Some(&conn), None, &payload).await;
                     drop(pending);
-                    if let Some(reply) = &handled.reply {
-                        conn.with(|out| {
-                            out.control(wire::encode(0, wire::DATA, reply.to_string().as_bytes()));
-                            if let Some(channel) = reply["result"]["channel"].as_u64() {
-                                out.resume(channel as u32);
-                            }
-                        });
-                    }
-                    if handled.stop {
-                        // Give the writer a moment to put the reply on the wire before we exit.
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    }
-                    handled.after(&core);
+                    finish_handled(&core, &conn, handled, call_peer.as_ref().is_some_and(crate::home::Peer::is_ended))
+                        .await;
                 };
                 // Abort only affects begins already read on this connection. Its
                 // local handler never waits for a piece or for the network.
@@ -416,11 +509,15 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
                     call.await;
                     continue;
                 }
-                let task = tokio::spawn(call);
-                if matches!(request["method"].as_str(), Some("machine.exec" | "terminal.put")) {
-                    execs.0.retain(|(_, exec)| !exec.is_finished());
-                    execs.0.push((request["id"].to_string(), task.abort_handle()));
-                }
+                // Once an authorized stop/restart starts, finish it locally even if the Home peer leaves.
+                let home = (!lifecycle).then_some(home).flatten().map(crate::home::Peer::closed);
+                inflight.spawn(request, |_| async move {
+                    if let Some(home) = home {
+                        tokio::select! { biased; () = home => {}, () = call => {} }
+                    } else {
+                        call.await;
+                    }
+                });
             }
             (0, _) => {}
             (ch, wire::DATA) => core.viewer_input(conn, ch, &payload, false),
@@ -434,8 +531,8 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
             }
             (ch, wire::FOCUS) => core.viewer_focus(conn, ch, payload.first() == Some(&1)),
             (ch, wire::FACTS) => {
-                if let Ok(display) = serde_json::from_slice(&payload) {
-                    core.viewer_facts(conn, ch, display);
+                if let Ok(facts) = serde_json::from_slice(&payload) {
+                    core.viewer_facts(conn, ch, facts);
                 }
             }
             (ch, wire::CLOSE) => {
@@ -448,44 +545,57 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
     Ok(())
 }
 
-/// Only the draft hold observes cancellation; input already being typed must finish.
-#[derive(Default)]
-pub(crate) struct Sends(Vec<(String, std::sync::Weak<std::sync::atomic::AtomicBool>)>);
+enum Pending {
+    Abort(tokio::task::AbortHandle),
+    // Program startup and input already being typed must finish.
+    Cooperative(std::sync::Weak<Cancellation>),
+}
 
-impl Sends {
-    pub(crate) fn track(&mut self, request: &Value) -> Arc<std::sync::atomic::AtomicBool> {
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if request["method"] == "terminal.send" {
-            self.0.retain(|(_, flag)| flag.strong_count() > 0);
-            self.0.push((request["id"].to_string(), Arc::downgrade(&cancelled)));
-        }
-        cancelled
+/// Requests that observe explicit cancellation or the end of their connection.
+#[derive(Default)]
+pub(crate) struct Inflight(Vec<(String, Pending)>);
+
+impl Inflight {
+    pub(crate) fn spawn<F>(&mut self, request: Value, call: impl FnOnce(Value) -> F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (id, pending) = if let Some(cancelled) = Cancellation::for_request(&request) {
+            let id = request["id"].to_string();
+            let pending = Pending::Cooperative(Arc::downgrade(&cancelled));
+            tokio::spawn(CANCEL_ON_DISCONNECT.scope(cancelled, call(request)));
+            (id, pending)
+        } else if matches!(request["method"].as_str(), Some("machine.exec" | "terminal.put" | "terminal.wait")) {
+            let id = request["id"].to_string();
+            (id, Pending::Abort(tokio::spawn(call(request)).abort_handle()))
+        } else {
+            tokio::spawn(call(request));
+            return;
+        };
+        self.0.retain(|(_, pending)| match pending {
+            Pending::Abort(task) => !task.is_finished(),
+            Pending::Cooperative(flag) => flag.strong_count() > 0,
+        });
+        self.0.push((id, pending));
     }
 
     pub(crate) fn cancel(&self, id: Option<&str>) {
-        for (of, flag) in &self.0 {
-            if id.is_none_or(|id| id == of)
-                && let Some(flag) = flag.upgrade()
-            {
-                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        for (_, pending) in self.0.iter().filter(|(of, _)| id.is_none_or(|id| id == of)) {
+            match pending {
+                Pending::Abort(task) => task.abort(),
+                Pending::Cooperative(flag) => {
+                    if let Some(flag) = flag.upgrade() {
+                        flag.cancel();
+                    }
+                }
             }
         }
     }
 }
 
-impl Drop for Sends {
+impl Drop for Inflight {
     fn drop(&mut self) {
         self.cancel(None);
-    }
-}
-
-/// A connection's running execs by request id, ended with it.
-#[derive(Default)]
-struct Execs(Vec<(String, tokio::task::AbortHandle)>);
-
-impl Drop for Execs {
-    fn drop(&mut self) {
-        self.0.iter().for_each(|(_, exec)| exec.abort());
     }
 }
 
@@ -504,6 +614,22 @@ impl Handled {
     }
 }
 
+async fn finish_handled(core: &Core, conn: &Conn, handled: Handled, peer_ended: bool) {
+    if !peer_ended && let Some(reply) = &handled.reply {
+        conn.with(|out| {
+            out.control(wire::encode(0, wire::DATA, reply.to_string().as_bytes()));
+            if let Some(channel) = reply["result"]["channel"].as_u64() {
+                out.resume(channel as u32);
+            }
+        });
+    }
+    if handled.stop && !peer_ended {
+        // Give the writer a moment to put the reply on the wire before we exit.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    handled.after(core);
+}
+
 async fn handle(
     core: &Arc<Core>,
     conn: Option<&Arc<Conn>>,
@@ -519,9 +645,19 @@ async fn handle(
         let err = RpcError::invalid_request("missing method");
         return reply(rpc::response(request["id"].clone(), Err(err)));
     };
-    let call = api::Call { core, conn, plain };
+    let call = api::Call { core, conn, plain, can_wait: true };
     let params = crate::remote::from_peer(core, conn, request["params"].clone());
-    let result = match crate::remote::route(core, method, &params) {
+    let home = conn.is_some_and(|conn| conn.home);
+    let route = crate::remote::route(core, method, &params);
+    let result = match route {
+        _ if method == "home.reload" => match plain {
+            Some(_) => crate::home::reload(core).map(|()| Value::Null).map_err(|e| RpcError::internal(e.to_string())),
+            None => Err(RpcError::new("denied", "Home reload requires the local control socket", "")),
+        },
+        Ok(Some(_)) if home => Err(RpcError::new("denied", "a Home line can only reach this core", "")),
+        _ if home && (method == "hello" || (method.starts_with("machine.") && method != "machine.exec")) => {
+            Err(RpcError::new("denied", "this method is unavailable over a Home line", ""))
+        }
         _ if method == "$/orphaned" => crate::remote::orphaned(core, conn, &params).await,
         Ok(Some((crate::remote::To::Machine(machine), params))) if method == "terminal.attach" => match conn {
             Some(conn) => crate::remote::attach(core, conn, &machine, params).await,
@@ -572,5 +708,37 @@ mod tests {
         assert_eq!(id(Some("c")), "old");
         assert_ne!(id(Some("d")), "old", "and from then on a copy is told apart");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn committed_lifecycle_stop_still_signals_shutdown_after_peer_ends() {
+        let dir = crate::test_tmp().join(format!("hc-lifecycle-{}", platform::random_hex()));
+        let paths = Paths {
+            socket: dir.join("core.sock"),
+            holder_socket: dir.join("holder.sock"),
+            state: dir.join("state"),
+            config: dir.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, api::CoreInfo { id: "0".repeat(32), name: "test".into() }).unwrap();
+        let conn = Arc::new(Conn::default());
+        {
+            let stopped = core.stop.notified();
+            tokio::pin!(stopped);
+            stopped.as_mut().enable();
+            let handled = Handled {
+                reply: Some(serde_json::json!({"id": 1, "result": {"stopped": true}})),
+                framed: false,
+                stop: true,
+            };
+            finish_handled(&core, &conn, handled, true).await;
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), stopped).await.is_ok(),
+                "committed stop/restart must still signal core.stop when peer ended"
+            );
+        }
+        assert!(conn.outbox().next_frame().is_none(), "reply must be suppressed when peer already ended");
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

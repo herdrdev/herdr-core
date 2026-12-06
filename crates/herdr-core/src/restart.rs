@@ -88,8 +88,13 @@ fn save(paths: &Paths, mut vars: Vec<(OsString, OsString)>, fresh: bool) -> io::
     std::fs::rename(tmp, paths.state.join(ENVIRONMENT))
 }
 
-pub(crate) fn has_environment(paths: &Paths) -> bool {
-    load(paths).is_ok_and(|env| env.is_some())
+/// Applies a saved restart handoff environment to the replacement `serve` command
+/// before spawn so `execve` never inherits a calling agent's environment.
+pub(crate) fn apply_handoff(paths: &Paths, cmd: &mut std::process::Command) -> bool {
+    let Ok(Some(env)) = load(paths) else { return false };
+    let restored = crate::platform::restored_environment(env.vars, std::env::vars_os(), env.fresh);
+    cmd.envs(restored);
+    true
 }
 
 fn load(paths: &Paths) -> io::Result<Option<Environment>> {
