@@ -327,12 +327,27 @@ impl Core {
         }
         // Never leave the link open with nobody reading: the holder would wait on us.
         let _ = stream.shutdown(std::net::Shutdown::Both);
-        // Only our reading failed (a panic, a bad frame): a holder still there takes us
-        // back. Not while stopping: the goodbye holds `holder_start` until this link ends.
+        // EOF can also mean just the link went away. A drained older holder has
+        // no work to recover, but a live holder can take us back on its socket.
+        let should_relink = !matches!(ended, Ok(Ok(false))) || {
+            let st = self.lock();
+            st.holders.iter().any(|link| link.instance == instance && link.current)
+                || st.reg.terminals.values().any(|t| t.is_live() && t.holder.as_deref() == Some(instance.as_str()))
+        };
         let stopping = || self.lock().stopping || self.restart.load(std::sync::atomic::Ordering::SeqCst);
-        let mut relink = !matches!(ended, Ok(Ok(false))) && !stopping();
-        let _starting = relink.then(|| self.holder_start.lock().unwrap_or_else(|p| p.into_inner()));
-        relink &= !stopping(); // a stop that began meanwhile
+        // Goodbye waits for this reader while holding holder_start. Stay able
+        // to observe a stop or restart while waiting for a concurrent start.
+        let starting = loop {
+            if !should_relink || stopping() {
+                break None;
+            }
+            match self.holder_start.try_lock() {
+                Ok(guard) => break Some(guard),
+                Err(std::sync::TryLockError::Poisoned(error)) => break Some(error.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let relink = starting.is_some() && !stopping();
         let mut st = self.lock();
         let Some(at) = st.holders.iter().position(|l| l.instance == instance) else { return };
         // Kept to the end: dropping it wakes a goodbye, which must find the sweep below counted.
