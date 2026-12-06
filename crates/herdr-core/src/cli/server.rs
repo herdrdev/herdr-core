@@ -56,9 +56,7 @@ pub(super) fn describe_privacy_heal(result: &Value) -> String {
     if result["recovered"] == true {
         format!("macOS privacy access recovered; reset {what}{reminder}")
     } else {
-        format!(
-            "reset {what}; access is not verified yet — answer the macOS permission prompt, then run hc server status{reminder}"
-        )
+        format!("reset {what}; access is still denied after verification{reminder}")
     }
 }
 
