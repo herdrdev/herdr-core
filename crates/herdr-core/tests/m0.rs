@@ -254,6 +254,18 @@ fn hc_carries_the_license_of_everything_it_includes() {
 }
 
 #[test]
+fn a_reader_that_has_gone_ends_output_quietly() {
+    let s = Session::new();
+    for args in [&["--licenses"][..], &["--skill"], &["schema"], &["events"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = s.cmd().args(args).stdin(Stdio::null()).stdout(writer).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
 fn piped_errors_are_json_with_stable_exit_codes() {
     let s = Session::new();
     let (code, err) = s.err(&["no-such-command"]);

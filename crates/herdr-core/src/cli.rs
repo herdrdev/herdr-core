@@ -162,15 +162,15 @@ pub fn main() -> i32 {
     };
     match args.iter().map(|a| a.to_str()).collect::<Vec<_>>().as_slice() {
         [Some("--help" | "-h" | "help")] => {
-            print!("{HELP}");
+            emit(HELP);
             return 0;
         }
         [Some("--skill")] => {
-            print!("{SKILL}");
+            emit(SKILL);
             return 0;
         }
         [Some("--licenses")] => {
-            print!("{}", include_str!("../THIRD-PARTY-NOTICES"));
+            emit(include_str!("../THIRD-PARTY-NOTICES"));
             return 0;
         }
         [Some("__resume"), Some(file)] => return crate::resume::helper(std::path::Path::new(file), false),
@@ -230,11 +230,15 @@ struct Out {
     human: String,
 }
 
-/// A reader that stops early (`| head`) is fine.
 fn print(out: &Out, json: bool) {
+    let text: &dyn std::fmt::Display = if json { &out.json } else { &out.human };
+    emit(format_args!("{text}\n"));
+}
+
+/// Writes to stdout. A reader that stops early (`| head`) is fine: false says it has gone.
+fn emit(text: impl std::fmt::Display) -> bool {
     use std::io::Write;
-    let _ =
-        if json { writeln!(std::io::stdout(), "{}", out.json) } else { writeln!(std::io::stdout(), "{}", out.human) };
+    write!(std::io::stdout(), "{text}").is_ok()
 }
 
 fn fail(err: &RpcError, json: bool) -> i32 {
@@ -730,35 +734,34 @@ fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcErro
     use std::io::BufRead;
     let stream = client::connect_or_start(paths)?;
     let snapshot = client::call(&stream, "events.subscribe", params)?;
-    if json {
-        println!("{snapshot}");
-    } else {
-        println!("{}", table(&json!({"terminals": snapshot["terminals"]})));
+    let first = if json { snapshot.to_string() } else { table(&json!({"terminals": snapshot["terminals"]})) };
+    if !emit(format_args!("{first}\n")) {
+        return Ok(());
     }
     for line in std::io::BufReader::new(&stream).lines() {
         let Ok(line) = line else { break };
-        if json {
-            println!("{line}");
-            continue;
-        }
         let msg: Value = serde_json::from_str(&line).unwrap_or_default();
         let p = &msg["params"];
-        match msg["method"].as_str() {
+        let text = match msg["method"].as_str() {
+            _ if json => line,
             Some("event") if p["type"] == "doc" => {
                 let name = p["data"]["name"].as_str().unwrap_or("?");
                 let machine = p["machine"].as_str().map(|m| format!("{m}/")).unwrap_or_default();
-                println!("{machine}{name}  doc  version {}", p["data"]["version"]);
+                format!("{machine}{name}  doc  version {}", p["data"]["version"])
             }
-            Some("event") => println!(
+            Some("event") => format!(
                 "{:<6} {:<10} {}",
                 p["terminal"].as_str().unwrap_or("?"),
                 p["type"].as_str().unwrap_or("?"),
                 p["data"]
             ),
             Some("missed") => {
-                println!("[missed some events; {} terminals now]", p["terminals"].as_array().map_or(0, Vec::len))
+                format!("[missed some events; {} terminals now]", p["terminals"].as_array().map_or(0, Vec::len))
             }
-            _ => {}
+            _ => continue,
+        };
+        if !emit(format_args!("{text}\n")) {
+            break;
         }
     }
     Ok(())
