@@ -488,6 +488,12 @@ fn recovered(targets: &[Target], after: &[HolderPrivacyReport]) -> bool {
     })
 }
 
+fn verification_error(error: RpcError) -> RpcError {
+    let RpcError { message, hint, .. } = error;
+    let hint = if hint.is_empty() { "run hc server status".into() } else { hint };
+    RpcError::new("unavailable", format!("privacy access was reset, but verification failed: {message}"), hint)
+}
+
 async fn heal_after_probe(core: &Arc<Core>, before: Vec<HolderPrivacyReport>) -> Result<PrivacyHealResult, RpcError> {
     let targets = poisoned(&before);
     if targets.is_empty() {
@@ -531,13 +537,7 @@ async fn heal_after_probe(core: &Arc<Core>, before: Vec<HolderPrivacyReport>) ->
     }
 
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let after = probe_planned(core, target_plan(&targets), false).await.map_err(|error| {
-        RpcError::new(
-            "unavailable",
-            format!("privacy access was reset, but verification failed: {}", error.message),
-            "answer the macOS permission prompt, then run hc server status",
-        )
-    })?;
+    let after = probe_planned(core, target_plan(&targets), false).await.map_err(verification_error)?;
     Ok(PrivacyHealResult { needed: true, recovered: recovered(&targets, &after), resets, reports: after })
 }
 
@@ -734,6 +734,29 @@ mod tests {
         st.privacy.waiting.insert(("h1".into(), 2), PendingProbe { answer: tx, full: true });
         remove_holder(&mut st, "h1");
         assert!(st.privacy.latest.is_empty() && st.privacy.waiting.is_empty());
+    }
+
+    #[test]
+    fn verification_errors_keep_probe_specific_hints() {
+        for (source, want) in [
+            (
+                RpcError::new(
+                    "unavailable",
+                    "the holder closed the macOS privacy probe",
+                    "retry; if it repeats, run hc server restart and check holder.log",
+                ),
+                "retry; if it repeats, run hc server restart and check holder.log",
+            ),
+            (
+                no_probe(),
+                "start a new terminal so a current holder adopts it; holders from older builds cannot be verified",
+            ),
+            (RpcError::new("unavailable", "unexpected verification failure", ""), "run hc server status"),
+        ] {
+            let wrapped = verification_error(source);
+            assert!(wrapped.message.starts_with("privacy access was reset, but verification failed: "), "{wrapped:?}");
+            assert_eq!(wrapped.hint, want);
+        }
     }
 
     #[test]

@@ -184,11 +184,12 @@ fn a_failed_privacy_heal_does_not_claim_a_prompt_is_waiting() {
         "needed": true,
         "recovered": false,
         "resets": [{"service": "SystemPolicyDownloadsFolder", "client": "dev.herdr.core", "ok": true}],
-        "reports": [{"unlinked": []}],
+        "reports": [{"unlinked": [], "folders": [{"access": "unknown"}]}],
     });
     let shown = describe_privacy_heal(&result);
     assert!(shown.contains("reset SystemPolicyDownloadsFolder for dev.herdr.core"), "{shown}");
-    assert!(shown.contains("access is still denied after verification"), "{shown}");
+    assert!(shown.contains("access did not verify as accessible"), "{shown}");
+    assert!(!shown.contains("still denied"), "{shown}");
     assert!(!shown.contains("answer the macOS permission prompt"), "{shown}");
 }
 
