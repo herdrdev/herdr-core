@@ -239,22 +239,65 @@ pub fn is_link(metadata: &std::fs::Metadata) -> bool {
 pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    let from = CString::new(from.as_os_str().as_bytes())?;
-    let to = CString::new(to.as_os_str().as_bytes())?;
+    let from_c = CString::new(from.as_os_str().as_bytes())?;
+    let to_c = CString::new(to.as_os_str().as_bytes())?;
     #[cfg(not(target_os = "macos"))]
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
             libc::AT_FDCWD,
-            from.as_ptr(),
+            from_c.as_ptr(),
             libc::AT_FDCWD,
-            to.as_ptr(),
+            to_c.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
     };
     #[cfg(target_os = "macos")]
-    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
-    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    let result = unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        // Filesystems such as CephFS reject the no-replace flag rather than the rename itself.
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => rename_by_link(from, to),
+        #[cfg(target_os = "macos")]
+        Some(libc::ENOTSUP) => rename_by_link(from, to),
+        _ => Err(error),
+    }
+}
+
+/// Exclusive rename without the flag: link fails if `to` exists; never leaves `to` with two links.
+fn rename_by_link(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from).inspect_err(|_| {
+        let _ = std::fs::remove_file(to);
+    })
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn rename_by_link_moves_the_file_and_never_replaces() {
+        let dir = std::env::temp_dir().join(format!("hc-rename-{}", super::super::random_hex()));
+        std::fs::create_dir(&dir).unwrap();
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        std::fs::write(&from, "data").unwrap();
+        rename_by_link(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "data");
+        assert_eq!(std::fs::metadata(&to).unwrap().nlink(), 1);
+
+        std::fs::write(&from, "new").unwrap();
+        assert_eq!(rename_by_link(&from, &to).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&from).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "data");
+        assert_eq!(std::fs::metadata(&from).unwrap().nlink(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// Takes the lock on `file` unless someone else holds it.
