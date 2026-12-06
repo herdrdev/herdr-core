@@ -332,11 +332,11 @@ fn an_update_that_cannot_finish_puts_everything_back() {
 
 #[test]
 fn attach_types_non_ascii_text_unchanged() {
-    // The console attach runs in reads keys in its code page (437 here).
+    // Make the receiving PowerShell console able to represent the test input on any locale.
     let s = Session::new();
     let got = s.root.join("got.txt");
     let script = format!(
-        "Write-Host ready; $l = [Console]::ReadLine(); [IO.File]::WriteAllText('{}', (($l.ToCharArray() | % {{ [int]$_ }}) -join ','))",
+        "[Console]::InputEncoding = [Text.UTF8Encoding]::new(); Write-Host ready; $l = [Console]::ReadLine(); [IO.File]::WriteAllText('{}', (($l.ToCharArray() | % {{ [int]$_ }}) -join ','))",
         got.display()
     );
     let inner = s.bg(&["powershell", "-NoProfile", "-Command", &script]);
@@ -732,7 +732,7 @@ fn interrupt_is_ctrl_c_the_program_takes() {
     // parent), a program must still get it.
     let s = Session::new();
     let t = s.bg(&["ping", "-t", "127.0.0.1"]);
-    s.shows(&t, "Reply from");
+    s.shows(&t, "127.0.0.1");
     s.json(&["interrupt", &t, "--timeout", "5"]);
     wait_until("ping stopped", || s.json(&["get", &t])["state"] == "finished");
 }
