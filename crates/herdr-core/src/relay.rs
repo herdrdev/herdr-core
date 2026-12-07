@@ -57,8 +57,7 @@ enum Seq {
 }
 
 impl Relay {
-    /// In-band resize belongs to the viewer, which knows the pixel geometry.
-    /// Ghostty also emits it when 2048 is enabled and when its screen resizes.
+    /// Before a viewer attaches, leave mode 2048 reports to the viewer.
     pub fn take_responses(screen: &mut Screen) -> Vec<u8> {
         without_resize_reports(&screen.take_responses())
     }
@@ -67,13 +66,19 @@ impl Relay {
     /// With no viewer to answer (`answering`
     /// false), everything goes. Returns the wait that began, which the caller
     /// ends with `expire` after `image_answer_wait()`.
-    pub fn take_replies(&mut self, screen: &mut Screen, answering: bool) -> (Vec<u8>, Option<u64>) {
+    pub fn take_replies(
+        &mut self,
+        screen: &mut Screen,
+        answering: bool,
+        report_geometry: bool,
+    ) -> (Vec<u8>, Option<u64>) {
         let replies = screen.take_responses();
+        let filter = |bytes: &[u8]| if report_geometry { bytes.to_vec() } else { without_resize_reports(bytes) };
         if !answering {
             self.queries.clear();
             self.wait_started = false;
             let mut now = self.end_wait();
-            now.extend(without_resize_reports(&replies));
+            now.extend(filter(&replies));
             return (now, None);
         }
         let split = match self.behind_from.take() {
@@ -81,8 +86,8 @@ impl Relay {
             None if self.waiting => 0,
             None => replies.len(),
         };
-        let mut now = without_resize_reports(&replies[..split]);
-        let after = without_resize_reports(&replies[split..]);
+        let mut now = filter(&replies[..split]);
+        let after = filter(&replies[split..]);
         let mut i = 0;
         while i < after.len() {
             if let Some(n) = da1_len(&after[i..]) {
@@ -197,7 +202,12 @@ impl Relay {
 
     /// A viewer missed a sequence too large to replay. Consume just its tail,
     /// capturing a repaint at ground even if this read also starts another image.
-    pub fn feed_to_ground(&mut self, screen: &mut Screen, input: &[u8]) -> (Vec<u8>, Option<(usize, Vec<u8>)>) {
+    pub fn feed_to_ground(
+        &mut self,
+        screen: &mut Screen,
+        input: &[u8],
+        formats: [bool; 2],
+    ) -> (Vec<u8>, Option<(usize, crate::viewers::RecoveryPaints)>) {
         let mut bytes = std::mem::take(&mut self.held);
         bytes.extend_from_slice(input);
         let Some(n) = screen.write_until_ground(&bytes) else {
@@ -206,10 +216,10 @@ impl Relay {
         if let Some(keep) = self.apc.take() {
             screen.drop_responses_after(keep);
         }
-        let paint = screen.paint(0);
+        let paints = std::array::from_fn(|i| formats[i].then(|| screen.paint_with_reflow(0, i == 1)));
         let mut out = bytes[..n].to_vec();
         out.extend(self.feed(screen, &bytes[n..]));
-        (out, Some((n, paint)))
+        (out, Some((n, paints)))
     }
 
     /// Writes a half-received sequence to the screen (before a snapshot).
@@ -253,7 +263,7 @@ pub(crate) fn da1_len(bytes: &[u8]) -> Option<usize> {
     (rest.get(n) == Some(&b'c')).then_some(3 + n + 1)
 }
 
-fn without_resize_reports(replies: &[u8]) -> Vec<u8> {
+pub(crate) fn without_resize_reports(replies: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(replies.len());
     let mut i = 0;
     while i < replies.len() {
@@ -442,10 +452,14 @@ mod tests {
         let mut screen = Screen::new(80, 24, 1 << 20);
         let mut relay = Relay::default();
         relay.feed(&mut screen, probe);
-        assert_eq!(relay.take_replies(&mut screen, false), (b"\x1b[1;1R\x1b[?62;22c".to_vec(), None), "no viewer");
+        assert_eq!(
+            relay.take_replies(&mut screen, false, false),
+            (b"\x1b[1;1R\x1b[?62;22c".to_vec(), None),
+            "no viewer"
+        );
         // A viewer: the reply before the image goes, DA1 waits for its answer.
         relay.feed(&mut screen, probe);
-        let (now, wait) = relay.take_replies(&mut screen, true);
+        let (now, wait) = relay.take_replies(&mut screen, true, false);
         assert_eq!(now, b"\x1b[1;1R");
         let mut answers = Answers::default();
         relay.expect_answers(std::iter::once(&mut answers));
@@ -453,7 +467,7 @@ mod tests {
         assert!(relay.expire(wait.expect("a wait began")).is_empty(), "nothing left once answered");
         // No answer in time: DA1 goes when the wait ends.
         relay.feed(&mut screen, probe);
-        let (now, wait) = relay.take_replies(&mut screen, true);
+        let (now, wait) = relay.take_replies(&mut screen, true, false);
         assert_eq!(now, b"\x1b[1;1R");
         assert_eq!(relay.expire(wait.expect("a wait began")), b"\x1b[?62;22c");
     }
@@ -473,13 +487,13 @@ mod tests {
                 let passed = relay.feed(&mut screen, &prefix);
                 assert!(screen.continuation().is_none());
                 let tail = if split_st { b"\\\x1b_Gm=1;AAAA".as_slice() } else { b"AA\x1b\\\x1b_Gm=1;AAAA" };
-                let (out, recovered) = relay.feed_to_ground(&mut screen, tail);
-                let (at, paint) = recovered.expect("ground inside the read, not at its end");
+                let (out, recovered) = relay.feed_to_ground(&mut screen, tail, [true, false]);
+                let (at, paints) = recovered.expect("ground inside the read, not at its end");
                 assert_eq!([passed, out.clone()].concat(), [prefix, tail.to_vec()].concat());
                 let mut viewer = Screen::new(80, 24, 1 << 20);
                 viewer.write(b"\x1b_Gm=1;partial");
                 viewer.write(b"\x18");
-                viewer.write(&paint);
+                viewer.write(paints[0].as_deref().unwrap());
                 viewer.write(&out[at..]);
                 viewer.write(&relay.feed(&mut screen, b"AAAA\x1b\\\r\nafter"));
                 let text = viewer.plain_text();
@@ -499,7 +513,7 @@ mod tests {
         let probe = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[6n\x1b[5n";
         relay.feed(&mut screen, probe);
         relay.expect_answers([&mut viewer, &mut second].into_iter());
-        let (now, wait) = relay.take_replies(&mut screen, true);
+        let (now, wait) = relay.take_replies(&mut screen, true, false);
         assert_eq!(now, b"\x1b[1;1R\x1b[0n", "prompt queries must not wait");
         for part in [
             b"\x1b[200~\x1b_Gi=31;OK\x1b\\\x1b[201~".as_slice(),
@@ -520,7 +534,7 @@ mod tests {
         // when the program reuses its image ID for the next query.
         relay.feed(&mut screen, probe);
         relay.expect_answers([&mut viewer, &mut second].into_iter());
-        let (_, wait) = relay.take_replies(&mut screen, true);
+        let (_, wait) = relay.take_replies(&mut screen, true, false);
         assert!(relay.answered(&second.feed(b"\x1b_Gi=31;OK\x1b\\")).is_empty());
         assert_eq!(relay.answered(&viewer.feed(b"\x1b_Gi=31;OK\x1b\\")), b"\x1b[?62;22c");
         assert!(relay.expire(wait.unwrap()).is_empty());
@@ -528,11 +542,11 @@ mod tests {
         // An expired query's late answer cannot release a newer ID's DA1.
         relay.feed(&mut screen, probe);
         relay.expect_answers(std::iter::once(&mut viewer));
-        let (_, wait) = relay.take_replies(&mut screen, true);
+        let (_, wait) = relay.take_replies(&mut screen, true, false);
         assert_eq!(relay.expire(wait.unwrap()), b"\x1b[?62;22c");
         relay.feed(&mut screen, b"\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
         relay.expect_answers(std::iter::once(&mut viewer));
-        let (_, wait) = relay.take_replies(&mut screen, true);
+        let (_, wait) = relay.take_replies(&mut screen, true, false);
         assert!(relay.answered(&viewer.feed(b"\x1b_Gi=31;OK\x1b\\")).is_empty());
         assert_eq!(relay.answered(&viewer.feed(b"\x1b_Gi=32;OK\x1b\\")), b"\x1b[?62;22c");
         assert!(relay.expire(wait.unwrap()).is_empty());
@@ -543,7 +557,7 @@ mod tests {
         let mut screen = Screen::new(80, 24, 1 << 20);
         let mut relay = Relay::default();
         relay.feed(&mut screen, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[6n\x1b[5n");
-        assert_eq!(relay.take_replies(&mut screen, false), (b"\x1b[?62;22c\x1b[1;1R\x1b[0n".to_vec(), None));
+        assert_eq!(relay.take_replies(&mut screen, false, false), (b"\x1b[?62;22c\x1b[1;1R\x1b[0n".to_vec(), None));
     }
 
     #[test]
@@ -553,7 +567,7 @@ mod tests {
         let mut viewer = Answers::default();
         relay.feed(&mut screen, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b_Ga=q,i=33,e=T,U=1\x1b\\\x1b[c");
         relay.expect_answers(std::iter::once(&mut viewer));
-        let (_, wait) = relay.take_replies(&mut screen, true);
+        let (_, wait) = relay.take_replies(&mut screen, true, false);
         assert!(relay.answered(&viewer.feed(b"\x1b_Gi=31;OK\x1b\\")).is_empty());
         assert_eq!(relay.answered(&viewer.feed(b"\x1b_Gi=32;ENOENT:no image\x1b\\")), b"\x1b[?62;22c");
         assert!(relay.expire(wait.unwrap()).is_empty());
@@ -566,10 +580,10 @@ mod tests {
         let mut first = Answers::default();
         let mut second = Answers::default();
         relay.feed(&mut screen, b"\x1b_Ga=t,t=d,f=24,i=31,s=1,v=1;AAAA\x1b\\");
-        relay.take_replies(&mut screen, false);
+        relay.take_replies(&mut screen, false, false);
         relay.feed(&mut screen, b"\x1b_Ga=f,i=31,t=d,f=24,s=1,v=1,z=200;/wAA\x1b\\\x1b[c");
         relay.expect_answers([&mut first, &mut second].into_iter());
-        let (now, wait) = relay.take_replies(&mut screen, true);
+        let (now, wait) = relay.take_replies(&mut screen, true, false);
         assert!(now.is_empty() && wait.is_some());
         let reply = b"\x1b_Gi=31,r=2;OK\x1b\\";
         let (forwarded, answered) = first.input(reply, true);
@@ -587,7 +601,7 @@ mod tests {
             relay.feed(&mut screen, command);
             relay.feed(&mut screen, b"\x1b[c");
             relay.expect_answers(std::iter::once(&mut viewer));
-            let (now, wait) = relay.take_replies(&mut screen, true);
+            let (now, wait) = relay.take_replies(&mut screen, true, false);
             assert!(now.is_empty(), "{command:?}: DA1 must wait");
             assert!(wait.is_some(), "{command:?}: placement starts a wait");
             assert_eq!(relay.answered(&viewer.feed(b"\x1b_Gi=31;ENOENT: image not found\x1b\\")), b"\x1b[?62;22c");

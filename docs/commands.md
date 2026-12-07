@@ -34,6 +34,10 @@ Talk to programs
                               --children: your helpers). Use it instead of sleep.
   put <t> <file>              send a file beside it, print where it landed
 
+Machines
+  machine add|ls|login|update|rename|rm   machines over SSH or a command
+                              (--via 'fly ssh console -a x --pty=false -C')
+
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code
                               (-i: feed it what is piped in)
@@ -47,8 +51,6 @@ More
   server start|stop|status|restart
                               stop parks kept terminals; next start resumes them or opens shells
   update [--version X|--from <file>]   latest release, at least X, or a build
-  machine add|ls|login|update|rename|rm   other machines, over ssh or a command
-                              (--via 'fly ssh console -a x --pty=false -C')
   connect                     the API over stdin/stdout (ssh box hc connect)
   schema                      the API as JSON Schema, for app builders
 
@@ -313,17 +315,18 @@ List live terminals
 Usage: hc ls [OPTIONS]
 
 Options:
-      --all          Include finished terminals
-      --json         JSON output even in a terminal
-      --label <K=V>  Only terminals carrying all of these labels (repeatable)
-      --table        Print a table even when output is piped
-  -h, --help         Print help
+      --all           Include finished terminals
+      --json          JSON output even in a terminal
+      --on <MACHINE>  List terminals on another machine (see `hc machine ls`)
+      --label <K=V>   Only terminals carrying all of these labels (repeatable)
+      --table         Print a table even when output is piped
+  -h, --help          Print help
 ```
 
 ## hc machine
 
 ```text
-Other machines, reached over ssh
+Other machines
 
 Usage: hc machine [OPTIONS] <COMMAND>
 
@@ -651,9 +654,9 @@ Arguments:
 
 Options:
       --children <CHILDREN>
-          Wait on children instead: all = until none is working, any = next news or a message to you.
+          Wait on children. Use all until none is working, or any for news or a message to you.
           
-          `all`: until none of the children is working (one that hasn't reported yet counts as working). `any`: the parent's unseen news (a turn ended, it blocked, it hit an error, it exited), else the next child to stop working; for the parent itself, also a message typed into it while it worked (reason `message`). A child with a sent launch task counts as working until its turn advances past delivery, or it reports done, blocked, error, or exits. Startup idle does not complete that task in either mode. Without a launch task, idle still counts as stopped.
+          `all`: until none of the children is working (one that hasn't reported yet counts as working). `any`: the parent's unseen news (a turn ended, it blocked, it hit an error, it exited), else the next child to stop working. For the parent itself, a message typed into it while it worked also ends the wait (reason `message`). With no news, message, or working child, `any` returns immediately. A child with a sent launch task counts as working until its turn advances past delivery, or it reports done, blocked, error, or exits. Startup idle does not complete that task in either mode. Without a launch task, idle still counts as stopped.
           
           [possible values: any, all]
 

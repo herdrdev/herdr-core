@@ -303,7 +303,8 @@ fn an_old_core_hands_over_to_an_independent_fixed_core() {
         return;
     };
     let mut s = Session::new();
-    let bin = s.root.join("herdr-core");
+    let bin = s.root.join(".local/bin/herdr-core");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
     std::fs::copy(&old, &bin).unwrap();
     s.bin = bin;
     let id = run(&s, &["sh", "-c", "echo before; while read line; do echo got-$line; done"]);

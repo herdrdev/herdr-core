@@ -13,6 +13,17 @@ struct RunGrant<'a> {
     keep: bool,
 }
 
+/// Callback grant key stored in `t.afar`. Home grants are bound to the
+/// authenticated `(home_id, member_key)` so a new key reusing a retired core id
+/// cannot inherit a former member's callback grant.
+pub(crate) fn grant_key(home_id: Option<iroh::EndpointId>, m: &Machine) -> Option<String> {
+    if let Some(member) = m.target.strip_prefix("home:") {
+        Some(format!("home:{}:{member}", home_id?))
+    } else {
+        Some(m.id.clone())
+    }
+}
+
 impl<'a> RunGrant<'a> {
     fn start(core: &'a Core, m: &Machine, method: &str, params: &Value) -> Option<Self> {
         // An explicit parent is resolved on the destination, not on this core.
@@ -21,14 +32,16 @@ impl<'a> RunGrant<'a> {
         }
         let caller = crate::addr::local(params["caller"].as_str()?, &core.info.id, &core.info.name).ok()?;
         let parent = crate::terminals::parse_id(caller)?;
-        let key = (parent, m.id.clone());
+        let home_id = core.home().map(|h| h.id());
+        let grant = grant_key(home_id, m)?;
+        let key = (parent, grant.clone());
         let mut st = core.lock();
         let t = st.reg.terminals.get(&parent)?;
-        if t.afar.contains(&m.id) && !st.afar_runs.contains_key(&key) {
+        if t.afar.contains(&grant) && !st.afar_runs.contains_key(&key) {
             return None; // A previous launch already made this grant permanent.
         }
         st.afar_runs.entry(key.clone()).or_default().0 += 1;
-        st.reg.terminals.get_mut(&parent)?.afar.insert(m.id.clone());
+        st.reg.terminals.get_mut(&parent)?.afar.insert(grant);
         core.save(&st);
         Some(Self { core, key, keep: true })
     }
@@ -87,7 +100,7 @@ pub(super) async fn forward_once(core: &Core, m: &Machine, method: &str, mut par
         return Err(RpcError::new(
             "needs_update",
             format!("{}'s hc is older and can't pick its own shell", m.name),
-            format!("hc machine update {}", m.name),
+            crate::machines::update_hint(&m.name, m.is_home()),
         ));
     }
     let grant = RunGrant::start(core, m, method, &params);
@@ -99,7 +112,7 @@ pub(super) async fn forward_once(core: &Core, m: &Machine, method: &str, mut par
         "unknown_method" => RpcError::new(
             "needs_update",
             format!("{}'s hc is older and has no {method}", m.name),
-            format!("hc machine update {}", m.name),
+            crate::machines::update_hint(&m.name, m.is_home()),
         ),
         _ => e,
     })?;

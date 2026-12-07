@@ -275,9 +275,20 @@ fn a_lost_holder_takes_its_programs_with_it() {
     let s = Session::new();
     let t = run(&s, &format!("{} exec {}", stubborn(&s, "detached", true), python(&s, "leader", false, false)));
     let pids = started(&s, &["leader", "detached"]);
-    let holder = s.json(&["server", "status"])["holder"]["pid"].as_i64().unwrap();
-    unsafe { libc::kill(holder as i32, libc::SIGKILL) };
+    let holder = s.json(&["server", "status"])["holder"].clone();
+    let pid = holder["pid"].as_i64().unwrap();
+    let instance = holder["instance"].as_str().unwrap();
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     wait_until("holder lost", || s.json(&["get", &t])["reason"] == "holder_lost");
+    let log = std::fs::read_to_string(s.root.join("state/herdr-core/test/core.log")).unwrap();
+    let prefix = format!("core: holder pid={pid} instance={instance}: ");
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with(&prefix) && line.ends_with(", live terminals lost=1, unexpected"))
+            .count(),
+        1,
+        "{log}"
+    );
     gone(&pids);
 }
 

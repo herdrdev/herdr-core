@@ -363,3 +363,46 @@ fn a_restored_title_stack_keeps_the_newest_ten_and_no_control_characters() {
     assert_eq!(t.pop_title(0, 0), None, "its slot stays, restoring nothing");
     assert_eq!(t.pop_title(0, 0).as_deref(), Some("10"));
 }
+
+#[test]
+fn paint_preserves_soft_wrap_for_the_next_resize() {
+    for (rows, history, bytes) in [
+        (5, 2000, "ABCDEFGH"),
+        (5, 2000, "ABCDEFGH\x1b[?7l"),
+        (3, 2000, "ABCDEFGHIJKLMNOPQ"),
+        (3, 0, "ABCDEFGHIJKLMNOPQ"),
+        (3, 0, "ABCD界EFGHIJKLMNO"),
+        // At five columns this has nine history rows, exactly the walk-back cap.
+        (3, 0, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456"),
+    ] {
+        let mut source = Terminal::new(5, rows, 1 << 20);
+        source.write(bytes.as_bytes());
+        let mut viewer = Terminal::new(5, rows, 1 << 20);
+        viewer.write(&source.paint_with_reflow(history, true));
+        source.resize(10, rows);
+        viewer.resize(10, rows);
+        for screen in [&mut source, &mut viewer] {
+            screen.write(b"Z");
+        }
+        assert_eq!(viewer.plain_text(), source.plain_text(), "{bytes:?} with {history} history");
+        assert_eq!(viewer.dec_mode(7), source.dec_mode(7));
+    }
+}
+
+#[test]
+fn the_reflow_paint_bounds_history_for_a_long_wrap() {
+    let mut source = Terminal::new(5, 3, 1 << 20);
+    source.write(&[b'x'; 200]);
+    let mut viewer = Terminal::new(5, 3, 1 << 20);
+    viewer.write(&source.paint_with_reflow(0, true));
+    assert_eq!(viewer.plain_text(), "xxxxxxxxxxxxxxx");
+}
+
+#[test]
+fn legacy_paint_keeps_wrapped_rows_on_a_wider_viewer() {
+    let mut source = Terminal::new(5, 3, 1 << 20);
+    source.write(b"ABCDEFGH");
+    let mut viewer = Terminal::new(10, 3, 1 << 20);
+    viewer.write(&source.paint(0));
+    assert_eq!(viewer.plain_text(), "ABCDE\nFGH");
+}

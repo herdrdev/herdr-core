@@ -184,7 +184,7 @@ fn ssh() -> bool {
     std::env::var_os("SSH_CONNECTION").is_some()
 }
 
-/// Only `serve` uses this path. Holders and programs inherit its coalition.
+/// Cores and Homes use this path. Holders and programs inherit the core's coalition.
 /// SSH is already outside the app, and must retain its existing lifetime.
 pub fn spawn(cmd: &mut Command, log: &Path, clean: bool) -> bool {
     if ssh() {
@@ -291,7 +291,7 @@ fn launch(cmd: &Command, log: &Path, clean: bool) -> io::Result<()> {
 
 fn detach(socket: &Path) -> io::Result<()> {
     let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.arg(SENTINEL).arg(socket).env_remove(DETACH);
+    cmd.arg(SENTINEL).arg(socket).args(std::env::args_os().skip(2)).env_remove(DETACH);
     match unsafe { libc::fork() } {
         -1 => return Err(io::Error::last_os_error()),
         0 => {}
@@ -481,6 +481,9 @@ fn plist(cmd: &Command, log: &Path, label: &str, socket: &Path, mask: libc::mode
     // default environment before it knows how to receive the caller's state.
     for arg in [cmd.get_program(), OsStr::new(SENTINEL)] {
         result.push_str(&format!("<string>{}</string>", xml(arg)?));
+    }
+    if cmd.get_args().eq(["home", "serve"]) {
+        result.push_str("<string>home</string>");
     }
     result.push_str("</array><key>EnvironmentVariables</key><dict>");
     result.push_str(&pair(DETACH, socket.as_os_str())?);
