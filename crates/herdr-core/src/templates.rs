@@ -15,6 +15,9 @@ pub struct Template {
     pub description: String,
     /// Shell command line that starts the agent (the model is written here).
     pub command: String,
+    /// A stdio ACP command, instead of an interactive terminal program.
+    pub acp: bool,
+    pub allow_once: bool,
     pub body: String,
     /// `report` (default): ready at its first status report. `quiet`: ready
     /// once its output goes quiet, for agents that don't report status.
@@ -47,6 +50,8 @@ fn parse(name: &str, text: &str) -> Result<Template, String> {
         name: name.into(),
         description: String::new(),
         command: String::new(),
+        acp: false,
+        allow_once: false,
         body: body.strip_prefix('\n').unwrap_or(body).trim_end().into(),
         ready_when_quiet: false,
         submit: None,
@@ -60,6 +65,16 @@ fn parse(name: &str, text: &str) -> Result<Template, String> {
             "name" => {} // the file name is the name
             "description" => t.description = value,
             "command" => t.command = value,
+            "mode" => match value.as_str() {
+                "acp" => t.acp = true,
+                "pty" => t.acp = false,
+                _ => return Err("mode must be pty or acp".into()),
+            },
+            "permission" => match value.as_str() {
+                "allow-once" => t.allow_once = true,
+                "deny" => t.allow_once = false,
+                _ => return Err("permission must be deny or allow-once".into()),
+            },
             "ready" => t.ready_when_quiet = value == "quiet",
             "submit" => t.submit = Some(value),
             "stop" => t.stop = Some(value),
@@ -69,6 +84,13 @@ fn parse(name: &str, text: &str) -> Result<Template, String> {
     }
     if t.command.is_empty() {
         return Err("no command".into());
+    }
+    if t.acp {
+        if t.ready_when_quiet || t.stop.is_some() || t.submit.is_some() || t.paste_gap_ms.is_some() {
+            return Err("ACP templates do not use PTY readiness or key overrides".into());
+        }
+        t.stop = Some("ctrl+c".into());
+        t.paste_gap_ms = Some(0);
     }
     Ok(t)
 }

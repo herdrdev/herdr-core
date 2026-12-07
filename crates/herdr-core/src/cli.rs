@@ -173,6 +173,9 @@ pub fn main() -> i32 {
             print!("{}", include_str!("../THIRD-PARTY-NOTICES"));
             return 0;
         }
+        [Some("__acp"), Some(policy @ ("deny" | "allow-once")), Some(command)] => {
+            return crate::acp::run(command, *policy == "allow-once");
+        }
         [Some("__resume"), Some(file)] => return crate::resume::helper(std::path::Path::new(file), false),
         [Some("__resume"), Some(file), Some("--first")] => {
             return crate::resume::helper(std::path::Path::new(file), true);

@@ -46,6 +46,11 @@ Without a template, start any interactive agent the same way
 Never use one-shot print modes: the agent must stay steerable. Don't let
 children start agents unless you say so. Codex needs `--no-daemon`.
 
+For an ACP stdio agent, set `mode: acp` and its `command` in a template.
+Run that template by name; `hc send` prompts it and `hc interrupt` cancels
+the active turn. Permission requests are denied and shown in the terminal
+unless the template explicitly opts into `permission: allow-once`.
+
 If a launch says the task was not sent, read the terminal first (a trust
 dialog may be open), fix that, then send the task. Don't blindly resend.
 

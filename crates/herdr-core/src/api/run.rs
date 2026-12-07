@@ -11,6 +11,15 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
     let first = template.as_ref().map(|t| crate::templates::first_message(t, &p.argv[1..].join(" ")));
     match (&template, p.line.take(), p.argv.is_empty()) {
         // A shell line (VAR=value prefixes, quotes, ~); sh replaces itself with a single command.
+        (Some(t), None, _) if t.acp => {
+            let exe = std::env::current_exe().map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            p.argv = vec![
+                exe.to_string_lossy().into_owned(),
+                "__acp".into(),
+                if t.allow_once { "allow-once" } else { "deny" }.into(),
+                t.command.clone(),
+            ];
+        }
         (Some(t), None, _) => p.argv = vec!["sh".into(), "-c".into(), t.command.clone()],
         // The shell is this machine's: the caller may be on another kind.
         (None, Some(line), true) => p.argv = crate::platform::shell_line(&line),
