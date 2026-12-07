@@ -34,6 +34,14 @@ impl Stream {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn set_write_timeout(&self, dur: Option<std::time::Duration>) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.set_write_timeout(dur),
+            Self::Tcp(s) => s.set_write_timeout(dur),
+        }
+    }
+
     /// Unix sockets can probe peer read-close after `SHUT_WR`; TCP cannot.
     pub fn supports_half_close(&self) -> bool {
         matches!(self, Self::Unix(_))

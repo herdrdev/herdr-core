@@ -376,13 +376,21 @@ async fn supervise(core: Arc<Core>, mut id: String) {
                 ) => *since_ms,
                 _ => now_ms(),
             };
+            let unchanged = match (st.lines.get(&id), why.as_str()) {
+                (Some(LineState::NeedsLogin { .. }), "needs_login")
+                | (Some(LineState::NeedsUpdate { .. }), "needs_update") => true,
+                (Some(LineState::Unreachable { why: prev, .. }), cur) => prev == cur,
+                _ => false,
+            };
             let state = match why.as_str() {
                 "needs_login" => LineState::NeedsLogin { since_ms },
                 "needs_update" => LineState::NeedsUpdate { since_ms },
                 _ => LineState::Unreachable { since_ms, why },
             };
             st.lines.insert(id.clone(), state);
-            core.changed.notify_waiters();
+            if !unchanged {
+                core.changed.notify_waiters();
+            }
         };
         let hello = json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::FEATURES});
         let network_before_dial = m.is_network().then(|| core.network()).flatten();

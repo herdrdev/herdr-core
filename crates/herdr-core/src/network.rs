@@ -627,12 +627,6 @@ impl Network {
         hints
     }
 
-    pub(crate) fn wake_peer(&self, target: &str) {
-        if let Some(key) = peer_key(target) {
-            self.wake_peer_key(key);
-        }
-    }
-
     pub(super) fn wake_peer_key(&self, key: EndpointId) {
         let mut view = self.lock_view();
         let entry = view.peer_wake.entry(key).or_insert(0);
