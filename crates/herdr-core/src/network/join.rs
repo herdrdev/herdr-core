@@ -571,7 +571,7 @@ impl Network {
                 names.entry(self.endpoint.id()).or_insert(own);
             }
             let entries = view.local.entries.clone();
-            if core_changed {
+            if name_changed || core_changed {
                 self.reconcile(core, view);
             }
             (entries, names)

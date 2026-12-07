@@ -141,6 +141,24 @@ pub(super) fn format_remaining(exp: u64) -> String {
     }
 }
 
+fn ensure_core_loaded(paths: &Paths, expect_peer: bool) {
+    // `join_network` / `login_hosted` / `create_self_hosted_network` already notify a running core;
+    // starting a stopped core loads `network.json` on boot, so avoid sending a duplicate reload.
+    let Ok(stream) = client::connect_or_start(paths) else { return };
+    if !expect_peer {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if let Ok(r) = client::call(&stream, "machine.list", json!({}))
+            && r["machines"].as_array().is_some_and(|ms| ms.iter().any(|m| m["network"] == true))
+        {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
 pub(super) fn login(paths: &Paths, args: LoginArgs) -> Result<Out, RpcError> {
     let cloud_url = match args.cloud {
         Some(url) => url,
@@ -154,6 +172,7 @@ pub(super) fn login(paths: &Paths, args: LoginArgs) -> Result<Out, RpcError> {
         let _ = writeln!(std::io::stderr(), "Waiting for approval...");
     }))?
     .map_err(io_err)?;
+    ensure_core_loaded(paths, false);
 
     let role = if res.admin { "admin" } else { "member" };
     let relays = if res.relays.is_empty() { "-".into() } else { res.relays.join(", ") };
@@ -284,6 +303,7 @@ pub(super) fn join(paths: &Paths, args: JoinArgs) -> Result<Out, RpcError> {
         .and_then(|stream| client::call(&stream, "server.status", json!({})).ok())
         .and_then(|st| serde_json::from_value::<crate::api::CoreInfo>(st["core"].clone()).ok());
     let res = block_on(crate::network::join_network(paths, &code, args.name, core_info))?.map_err(io_err)?;
+    ensure_core_loaded(paths, true);
     let role = if res.admin { "admin" } else { "member" };
     let human = format!(
         "joined network {} as {role} ({})\n  key: {}",
@@ -335,6 +355,7 @@ pub(super) fn network(
                 args.name,
             ))?
             .map_err(io_err)?;
+            ensure_core_loaded(paths, false);
             let claimed = if res.claimed { " (claimed on relay)" } else { "" };
             let human = format!(
                 "created self-hosted network {}{claimed}\n  relay:       {}\n  fingerprint: {}",

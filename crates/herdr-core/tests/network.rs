@@ -899,7 +899,15 @@ fn machine_state(s: &Session, name: &str) -> Option<String> {
 }
 
 fn wait_connected(s: &Session, name: &str) {
-    wait_until(&format!("{name} connected"), || machine_state(s, name).as_deref() == Some("connected"));
+    let start = std::time::Instant::now();
+    while machine_state(s, name).as_deref() != Some("connected") {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for {name} connected; machine ls = {}",
+            s.json(&["machine", "ls"])
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn exec_stdout(s: &Session, machine: &str, argv: &[&str]) -> String {

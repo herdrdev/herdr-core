@@ -729,7 +729,7 @@ impl Network {
             (hints_to_save, trigger_poll)
         };
         let (name_added, core_changed) = self.record_peer_identity(core, remote, name.as_deref(), core_info.as_ref());
-        if core_changed {
+        if name_added || core_changed {
             self.reconcile(core, self.lock_view());
         }
         if trigger_poll {
