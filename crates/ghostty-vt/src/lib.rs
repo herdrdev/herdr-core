@@ -3,6 +3,9 @@
 use std::ffi::c_void;
 use std::ptr;
 
+/// The version from the vendored Ghostty manifest.
+pub const VERSION: &str = env!("GHOSTTY_VERSION");
+
 mod ffi {
     use std::ffi::c_void;
 
@@ -205,6 +208,8 @@ mod ffi {
         pub fn ghostty_color_scheme_report_encode(scheme: i32, buf: *mut u8, cap: usize, len: *mut usize) -> i32;
         pub fn ghostty_terminal_resize(t: Terminal, cols: u16, rows: u16, cw: u32, ch: u32) -> i32;
         pub fn ghostty_terminal_grid_ref(t: Terminal, point: Point, out: *mut GridRef) -> i32;
+        pub fn ghostty_grid_ref_row(grid: *const GridRef, row: *mut u64) -> i32;
+        pub fn ghostty_row_get(row: u64, data: i32, out: *mut c_void) -> i32;
         pub fn ghostty_formatter_terminal_new(
             alloc: *const c_void,
             out: *mut Formatter,
@@ -599,6 +604,10 @@ impl Terminal {
         unsafe { ffi::ghostty_terminal_resize(self.raw, cols.max(1), rows.max(1), cw, ch) };
     }
 
+    pub fn cell_size(&self) -> (u32, u32) {
+        self.hooks.cell
+    }
+
     pub fn size(&self) -> (u16, u16) {
         let (mut cols, mut rows) = (0u16, 0u16);
         unsafe {
@@ -641,6 +650,18 @@ impl Terminal {
         (unsafe { ffi::ghostty_terminal_grid_ref(self.raw, point, &mut out) } == ffi::SUCCESS).then_some(out)
     }
 
+    fn continues_wrap(&self, tag: i32, y: u32) -> bool {
+        const ROW_WRAP_CONTINUATION: i32 = 2;
+        let Some(grid) = self.grid_ref(tag, 0, y) else { return false };
+        let mut row = 0;
+        let mut wrapped = false;
+        unsafe {
+            ffi::ghostty_grid_ref_row(&grid, &mut row) == ffi::SUCCESS
+                && ffi::ghostty_row_get(row, ROW_WRAP_CONTINUATION, (&raw mut wrapped).cast()) == ffi::SUCCESS
+                && wrapped
+        }
+    }
+
     fn history_rows(&self) -> u32 {
         let mut bar = ffi::Scrollbar::default();
         unsafe { ffi::ghostty_terminal_get(self.raw, ffi::DATA_SCROLLBAR, (&raw mut bar).cast()) };
@@ -666,7 +687,7 @@ impl Terminal {
             size: size_of::<ffi::FormatterOptions>(),
             emit,
             unwrap: joined,
-            trim: joined,
+            trim: emit == ffi::FORMAT_PLAIN && joined,
             extra: ffi::TerminalExtra {
                 size: size_of::<ffi::TerminalExtra>(),
                 // The full palette would paint over the viewer's own theme.
@@ -702,6 +723,11 @@ impl Terminal {
     /// scrollback lines (main screen only), then the screen with its modes,
     /// cursor and title.
     pub fn paint(&self, history: usize) -> Vec<u8> {
+        self.paint_with_reflow(history, false)
+    }
+
+    /// Preserve soft wraps for a viewer that paints at the source grid.
+    pub fn paint_with_reflow(&self, history: usize, reflow: bool) -> Vec<u8> {
         let (cols, rows) = self.size();
         let last = (cols.saturating_sub(1), rows.saturating_sub(1) as u32);
         // A soft reset leaves mouse, focus, paste, sync and key modes alone: turn
@@ -711,6 +737,9 @@ impl Terminal {
 \x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?1l\x1b[?66l\x1b[?2031l\x1b[?2048l\x1b[=0;1u\
 \x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[H\x1b[2J"
             .to_vec();
+        if reflow {
+            out.extend(b"\x1b[?7h");
+        }
         // The formatter only exposes the active screen. Leave alternate mode
         // on a snapshot so the viewer also gets its hidden primary screen,
         // without changing the live terminal or consuming its partial VT input.
@@ -719,28 +748,68 @@ impl Terminal {
             && let Some(mut primary) = Self::restore(&snapshot, usize::MAX)
         {
             primary.write(b"\x18\x1b[?1049l");
-            out = primary.paint(history);
+            out = primary.paint_with_reflow(history, reflow);
         }
         let available = self.history_rows();
-        if history > 0 && available > 0 && !self.alt_screen() {
-            let from = available.saturating_sub(history as u32);
-            if let Some(sel) = self.select(ffi::POINT_HISTORY, (0, from), (last.0, available - 1)) {
-                out.extend(self.format(ffi::FORMAT_VT, Some(&sel), false));
-                // Push those lines up into the viewer's scrollback before painting the screen.
-                out.extend(b"\x1b[0m\r\n".iter().chain(&b"\n".repeat(rows as usize)));
-                out.extend(b"\x1b[H\x1b[2J");
+        if available > 0 && !self.alt_screen() {
+            let history = u32::try_from(history).unwrap_or(u32::MAX);
+            let mut from = available.saturating_sub(history);
+            let mut wraps_into_screen = reflow && self.continues_wrap(ffi::POINT_ACTIVE, 0);
+            if wraps_into_screen {
+                // Preserve the line entering the visible screen within the history
+                // budget or three extra screens. A longer wrap gets a hard break.
+                let floor = available.saturating_sub(history.max(3 * u32::from(rows)));
+                let mut wrap_start = available - 1;
+                while wrap_start > floor && self.continues_wrap(ffi::POINT_HISTORY, wrap_start) {
+                    wrap_start -= 1;
+                }
+                wraps_into_screen = !self.continues_wrap(ffi::POINT_HISTORY, wrap_start);
+                if wraps_into_screen {
+                    from = from.min(wrap_start);
+                }
+            }
+            if from < available {
+                let end = if wraps_into_screen {
+                    self.grid_ref(ffi::POINT_ACTIVE, 0, 0)
+                } else {
+                    self.grid_ref(ffi::POINT_HISTORY, last.0, available - 1)
+                };
+                if let Some((start, end)) = self.grid_ref(ffi::POINT_HISTORY, 0, from).zip(end) {
+                    let sel = ffi::Selection { size: size_of::<ffi::Selection>(), start, end, rectangle: false };
+                    out.extend(self.format_with(ffi::FORMAT_VT, Some(&sel), false, reflow));
+                    out.extend(b"\x1b[0m\r");
+                    if wraps_into_screen {
+                        // The first active cell created the soft wrap across the
+                        // boundary. Leave its row at the top for the screen paint.
+                        out.extend_from_slice(&b"\n".repeat(rows.saturating_sub(1) as usize));
+                        out.extend(b"\x1b[H");
+                    } else {
+                        out.extend_from_slice(&b"\n".repeat(rows as usize + 1));
+                        out.extend(b"\x1b[H\x1b[2J");
+                    }
+                }
             }
         }
         if self.alt_screen() {
             // The primary screen's pen, margins and charsets must not leak into this one.
             out.extend(b"\x1b[?1049h\x1b[!p");
+            if reflow {
+                out.extend(b"\x1b[?7h");
+            }
         }
         if let Some(sel) = self.select(ffi::POINT_ACTIVE, (0, 0), last) {
-            let screen = self.format(ffi::FORMAT_VT, Some(&sel), true);
+            let screen = self.format_with(ffi::FORMAT_VT, Some(&sel), true, reflow);
             // Alternate-screen aliases can disagree with the active screen. Replay
             // only the screen chosen above, not the formatter's independent mode bits.
             // Synchronized output belongs to the old viewer and would freeze a new one.
-            out.extend(strip(&screen, &[b"\x1b[?2026h", b"\x1b[?47h", b"\x1b[?1047h", b"\x1b[?1049h"]));
+            let mut ignored: &[&[u8]] = &[b"\x1b[?2026h", b"\x1b[?47h", b"\x1b[?1047h", b"\x1b[?1049h", b"\x1b[?7l"];
+            if !reflow {
+                ignored = &ignored[..ignored.len() - 1];
+            }
+            out.extend(strip(&screen, ignored));
+        }
+        if reflow && !self.dec_mode(7) {
+            out.extend(b"\x1b[?7l");
         }
         let title = self.title();
         if !title.is_empty() {

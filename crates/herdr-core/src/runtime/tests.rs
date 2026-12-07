@@ -39,6 +39,7 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
             AttachRequest {
                 observe: false,
                 resize_notifications: false,
+                size_control: false,
                 history: 0,
                 size: (80, 24),
                 display: Display::default(),
@@ -159,6 +160,7 @@ async fn handover_carries_held_replies_and_answers_including_final_holder_output
             AttachRequest {
                 observe: false,
                 resize_notifications: false,
+                size_control: false,
                 history: 0,
                 size: (80, 24),
                 display: Display::default(),
@@ -250,6 +252,7 @@ async fn keys_pressed_during_a_paste_follow_its_submit() {
             AttachRequest {
                 observe: false,
                 resize_notifications: false,
+                size_control: false,
                 history: 0,
                 size: (80, 24),
                 display: Display::default(),
@@ -318,7 +321,7 @@ async fn server_stop_succeeds_even_when_the_registry_flush_times_out() {
         Ok(())
     })
     .unwrap();
-    let call = crate::api::Call { core: &core, conn: None, plain: None };
+    let call = crate::api::Call { core: &core, conn: None, plain: None, can_wait: true };
     let started = Instant::now();
     let stop = crate::api::dispatch(&call, "server.stop", json!({})).await;
     release.send(()).unwrap();
@@ -387,7 +390,7 @@ async fn label_and_kill_reply_with_the_record_observed_before_flushing() {
             id
         };
         let reply = {
-            let call = crate::api::Call { core: &core, conn: None, plain: None };
+            let call = crate::api::Call { core: &core, conn: None, plain: None, can_wait: true };
             let request =
                 crate::api::dispatch(&call, method, json!({"terminal": crate::terminals::address(id), "labels": {}}));
             tokio::pin!(request);
@@ -455,7 +458,7 @@ async fn a_prepared_restart_survives_sigterm_and_rejects_stop() {
     };
     paths.create_dirs().unwrap();
     let core = Core::start(paths, CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
-    let call = crate::api::Call { core: &core, conn: None, plain: None };
+    let call = crate::api::Call { core: &core, conn: None, plain: None, can_wait: true };
     crate::api::dispatch(&call, "server.restart", serde_json::json!({})).await.unwrap();
     crate::restart::on_sigterm(&core);
     assert!(core.paths.state.join("restart-env.json").exists(), "SIGTERM keeps the explicit restart's note");
@@ -782,10 +785,119 @@ fn adopting_a_holder_announces_a_status_its_tail_changed() {
     let events = status_events_on_crash_adoption(b"\x1b]7501;state=working\x1b\\\x1b]7501;state=idle\x1b\\");
     assert_eq!(events.len(), 1, "one status event for the final word, not one per replayed report: {events:?}");
     assert_eq!(events[0]["data"]["status"]["state"], "idle");
+    assert!(events[0]["data"]["status_ms"].is_u64(), "status events carry the machine timestamp");
 }
 
 #[test]
 fn adopting_a_holder_whose_tail_repeats_the_status_announces_nothing() {
     let events = status_events_on_crash_adoption(b"\x1b]7501;state=working\x1b\\");
     assert!(events.is_empty(), "a replay of what subscribers already heard: {events:?}");
+}
+
+#[tokio::test]
+async fn cancelled_stitch_restores_viewport_before_releasing_busy_gate() {
+    let root = crate::test_tmp().join(format!("hc-stitch-cancel-{}", platform::random_hex()));
+    let paths = Paths {
+        state: root.join("state"),
+        config: root.join("config.toml"),
+        socket: root.join("run/core.sock"),
+        holder_socket: root.join("run/core.holder.sock"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+    let (writer, rx) = mpsc::channel::<Vec<u8>>();
+    let (bye, bye_rx) = mpsc::channel::<()>();
+    let id = {
+        let mut st = core.lock();
+        st.holders.push(Link { writer, pid: 1, instance: "fake".into(), current: true, bye, bye_rx: Some(bye_rx) });
+        let id = st
+            .reg
+            .create(
+                crate::terminals::NewTerminal { argv: vec!["tui".into()], cols: 40, rows: 6, ..Default::default() },
+                now_ms(),
+            )
+            .unwrap();
+        st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
+        st.screens.insert(id, Screen::new(40, 6, core.history_bytes()));
+        st.relays.insert(id, Relay::default());
+        id
+    };
+
+    let render = |top: usize| -> Vec<u8> {
+        let mut out = String::from("\x1b[H\x1b[2J");
+        for row in 0..6 {
+            if row > 0 {
+                out.push_str("\r\n");
+            }
+            out.push_str(&format!("line {:03}", top + row + 1));
+        }
+        out.into_bytes()
+    };
+    // Enter alt screen + SGR mouse wheel mode and draw bottom page (lines 45..=50).
+    let mut init = b"\x1b[?1049h\x1b[?1000h\x1b[?1006h".to_vec();
+    init.extend_from_slice(&render(44));
+    core.output(&mut core.lock(), id, &init);
+
+    let (scrolled_up_tx, scrolled_up_rx) = tokio::sync::oneshot::channel();
+    let c2 = core.clone();
+    let tui = std::thread::spawn(move || {
+        let mut top = 44usize;
+        let mut sent_up = Some(scrolled_up_tx);
+        let mut saw_restore_while_stitching = false;
+        while let Ok(frame) = rx.recv() {
+            if frame.len() < 9 || frame[0] != proto::INPUT {
+                continue;
+            }
+            let data = String::from_utf8_lossy(&frame[9..]);
+            let ups = data.matches("\x1b[<64;").count();
+            let downs = data.matches("\x1b[<65;").count();
+            if ups > 0 {
+                top = top.saturating_sub(ups);
+                c2.output(&mut c2.lock(), id, &render(top));
+                if top < 44
+                    && let Some(tx) = sent_up.take()
+                {
+                    let _ = tx.send(());
+                }
+            }
+            if downs > 0 {
+                let prev = top;
+                top = (top + downs).min(44);
+                if top != prev {
+                    if top == 44 && c2.lock().stitching.contains(&id) {
+                        saw_restore_while_stitching = true;
+                    }
+                    c2.output(&mut c2.lock(), id, &render(top));
+                }
+            }
+        }
+        saw_restore_while_stitching
+    });
+
+    // Start stitch, then drop its future as soon as upward scrolling has moved the viewport.
+    {
+        let stitch = core.stitch(id, 40);
+        tokio::pin!(stitch);
+        let mut up = scrolled_up_rx;
+        tokio::select! {
+            _ = &mut stitch => panic!("stitch finished before cancellation"),
+            _ = &mut up => {},
+        }
+    }
+
+    // The background local task must restore the bottom page before clearing st.stitching and gate.busy.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while core.lock().stitching.contains(&id) {
+        assert!(Instant::now() < deadline, "cancelled stitch never finished cleanup");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let bottom = core.lock().screens[&id].screen_rows().join("\n");
+    assert!(bottom.contains("line 050"), "viewport must be restored to bottom page: {bottom}");
+    assert_eq!(core.lock().gates.entry(id).or_default().viewer(b"ok", true), b"ok");
+
+    // Close the fake link channel and verify restoration happened while stitching was still active.
+    core.lock().holders.clear();
+    assert!(tui.join().unwrap(), "viewport restoration must complete before stitching releases");
+    drop(core);
+    remove_root(&root);
 }

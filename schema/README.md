@@ -58,6 +58,7 @@ most 16 MiB.
 | 4 | FOCUS | viewer → core: 1 gained focus, 0 lost it |
 | 5 | FACTS | viewer → core: JSON display facts (`Display` in the schema) |
 | 6 | AUTOMATIC_INPUT | viewer → core: terminal-generated reply bytes, not human activity |
+| 7 | SIZE_CONTROL | core → viewer: u16 LE cols, u16 LE rows, u8 flags (bit 0 means this viewer leads) |
 
 Channel 0 carries JSON-RPC both ways. Calls on it run side by side.
 
@@ -73,8 +74,7 @@ The viewer sends keys as DATA on the same channel, and RESIZE,
 FOCUS and FACTS as it changes. The last active viewer sets the size
 (active: it attached, typed, resized or gained focus); `observe` viewers never type or resize.
 Automatic query answers (including mode 2048 reports, kitty graphics and XTGETTCAP
-replies) use AUTOMATIC_INPUT, not DATA. Their bytes reach the program unchanged,
-including duplicates from multiple viewers, but do not take size/display ownership
+replies) use AUTOMATIC_INPUT, not DATA. These replies do not take size/display ownership
 or reset the human quiet period. They follow the same input serialization as DATA.
 Tag replies at their source, never by inspecting their bytes; arbitrary splits are valid.
 Cores advertise `automatic_input` in `hello.features`; `terminal.attach` confirms
@@ -82,7 +82,35 @@ Cores advertise `automatic_input` in `hello.features`; `terminal.attach` confirm
 sending kind 6; absent/false means send DATA (legacy activity behavior). Old cores
 ignore unknown local frame kinds, so sending kind 6 without negotiation loses input.
 Relays preserve the tag and close a previously capable stream if support is lost
-on reconnect; attach again to negotiate the fallback. Untagged DATA is unchanged.
+on reconnect; attach again to negotiate the fallback.
+
+### Ordered size control
+
+A viewer can request `size_control: true` on `terminal.attach` when
+`hello.features` includes `size_control`. Require `size_control: true` in the attach
+reply before using this contract. Each relay checks both directions of hello
+and the downstream attach reply. If a relayed channel loses support while
+reconnecting, it closes with `{"reason":"size_control_lost"}`. Attach again
+to negotiate the available behavior.
+
+Apply SIZE_CONTROL at its position in the byte stream, before the following
+DATA. The first notice gives the actual grid and control state before the
+attach paint. Each applied resize sends a notice even when the program has no
+output. A same-size handoff sends a notice to the previous and new leaders.
+Ordinary resizes have no replacement paint. On reconnect or lost output, the
+core sends the latest notice followed by a recovery paint. Negotiated paints
+preserve soft wraps so the viewer and core can reflow the same grid. Notices
+use no DATA credit.
+
+A viewer can include `"size":{"cols":80,"rows":24}` alongside the display fields
+of FACTS. This updates its preferred grid without claiming control. The core
+applies the preference while that viewer leads. RESIZE, entering focus, and
+human DATA claim control. Attach with `resumed: true` to join passively.
+For mode 2048, the core sends geometry using the negotiated leader's display
+facts. Negotiated viewers suppress their locally generated mode 2048 replies.
+
+### Legacy observer resize notifications
+
 Observers may opt in with `resize_notifications: true` on `terminal.attach`:
 the client must apply incoming RESIZE before consuming subsequent DATA.
 The reply confirms `resize_notifications: true` only when every core on the path
@@ -107,7 +135,8 @@ CREDIT for the bytes it has written out. A viewer that falls more than
 4 MiB behind gets a fresh repaint instead of the backlog. A stalled stream
 never blocks channel 0 or other streams.
 
-A viewer detaches by sending CLOSE; the core answers with an empty CLOSE.
+A viewer detaches by sending CLOSE. The core discards queued output and
+answers with an empty CLOSE, including on relayed streams.
 When the program ends, the core sends CLOSE with
 `{"reason":"exited","exit_code":0,"signal":null}` (`reason` as in the
 terminal record: exited, killed, server_stop, ...).
@@ -134,7 +163,7 @@ Each event's `data`, and how to apply it to a snapshot:
 | `keep` | `{keep}` | set `keep` |
 | `finished` | `{reason, exit_code, signal, finished_ms}` | set `state: "finished"` and these, and drop `foreground`; status is cleared just before (a `status` event) |
 | `removed` | `{}` | drop it |
-| `status` | `{status, records, reported}`: the root status (null when cleared), every record by key, whether it ever reported | replace all three |
+| `status` | `{status, records, reported, status_ms}`: the root status (null when cleared), every record by key, whether it ever reported, and when the root state last changed (epoch ms, or null) | replace all fields present, keeping the last known timestamp for older peers that omit it |
 | `turn` | `{turn, state}`: the turn counter after a turn ended, and the word it ended on | set `turn` |
 | `title` | `{title}` | set `title` |
 | `labels` | `{labels}`: all labels now; plus `record` (the whole `Terminal`) when it newly matches your filter | replace `labels`; with `record`, add it; with a label filter, a terminal that no longer matches leaves your view (you still get this event) |

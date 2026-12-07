@@ -13,19 +13,21 @@ use std::sync::Arc;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::*;
-use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::IO::*;
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Pipes::*;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::core::BOOL;
 
-fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+pub(super) use super::windows_pty::resolve;
+use super::windows_pty::{env_block, quote};
+
+pub(super) fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     s.encode_wide().chain(Some(0)).collect()
 }
 
-fn check(ok: BOOL) -> io::Result<()> {
+pub(super) fn check(ok: BOOL) -> io::Result<()> {
     if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
@@ -190,17 +192,9 @@ pub fn connect(path: &Path) -> io::Result<Stream> {
     Err(io::Error::from(io::ErrorKind::TimedOut))
 }
 
-/// Who may open our pipes: this account and SYSTEM (the default also lets
-/// everyone read, and names Administrators as owner when elevated). The
-/// integrity label keeps lower processes out: an unelevated program can't
-/// drive an elevated hc.
-fn pipe_security() -> io::Result<*const SECURITY_ATTRIBUTES> {
-    use windows_sys::Win32::Security::Authorization::*;
+fn owner_sid_and_level() -> io::Result<(String, &'static str)> {
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::*;
-    static MADE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    if let Some(sa) = MADE.get() {
-        return Ok(*sa as *const SECURITY_ATTRIBUTES);
-    }
     unsafe {
         let mut token = null_mut();
         check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token))?;
@@ -223,7 +217,20 @@ fn pipe_security() -> io::Result<*const SECURITY_ATTRIBUTES> {
             &mut n,
         ))?;
         let level = if elevation.TokenIsElevated != 0 { "HI" } else { "ME" };
-        let sddl = wide(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid_text})S:(ML;;NRNW;;;{level})").as_ref());
+        Ok((sid_text, level))
+    }
+}
+
+fn security_attributes_from_sddl(
+    cache: &std::sync::OnceLock<usize>,
+    build: impl FnOnce() -> io::Result<String>,
+) -> io::Result<*const SECURITY_ATTRIBUTES> {
+    use windows_sys::Win32::Security::Authorization::*;
+    if let Some(sa) = cache.get() {
+        return Ok(*sa as *const SECURITY_ATTRIBUTES);
+    }
+    let sddl = wide(build()?.as_ref());
+    unsafe {
         let mut sd = null_mut();
         check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
@@ -237,8 +244,30 @@ fn pipe_security() -> io::Result<*const SECURITY_ATTRIBUTES> {
             lpSecurityDescriptor: sd,
             bInheritHandle: 0,
         }));
-        Ok(*MADE.get_or_init(|| sa as *const _ as usize) as *const SECURITY_ATTRIBUTES)
+        Ok(*cache.get_or_init(|| sa as *const _ as usize) as *const SECURITY_ATTRIBUTES)
     }
+}
+
+/// Who may open our pipes: this account and SYSTEM (the default also lets
+/// everyone read, and names Administrators as owner when elevated). The
+/// integrity label keeps lower processes out: an unelevated program can't
+/// drive an elevated hc.
+fn pipe_security() -> io::Result<*const SECURITY_ATTRIBUTES> {
+    static MADE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    security_attributes_from_sddl(&MADE, || {
+        let (sid_text, level) = owner_sid_and_level()?;
+        Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid_text})S:(ML;;NRNW;;;{level})"))
+    })
+}
+
+/// Protected owner-only DACL for state directories (no inherited ACLs; files created
+/// inside inherit SYSTEM + current user full control).
+fn dir_security() -> io::Result<*const SECURITY_ATTRIBUTES> {
+    static MADE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    security_attributes_from_sddl(&MADE, || {
+        let (sid_text, _) = owner_sid_and_level()?;
+        Ok(format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;{sid_text})"))
+    })
 }
 
 fn new_instance(name: &[u16], first: bool) -> io::Result<Pipe> {
@@ -378,16 +407,93 @@ pub fn endpoints(_state: &Path) -> (PathBuf, String) {
     (PathBuf::from(r"\\.\pipe\"), format!("herdr-core-{user}-"))
 }
 
+pub(crate) fn home_endpoint(state: &Path, session: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let (run, prefix) = endpoints(state);
+    // Encode session and state folder so isolated sessions and profiles serve independently.
+    let digest = Sha256::digest(state.as_os_str().as_encoded_bytes());
+    let suffix: String = digest[..12].iter().map(|byte| format!("{byte:02x}")).collect();
+    run.join(format!("home-{prefix}{session}-{suffix}"))
+}
+
+pub(crate) fn open_secret_temp(path: &Path) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let name = wide(path.as_os_str());
+    let handle = unsafe {
+        CreateFileW(name.as_ptr(), GENERIC_WRITE, 0, pipe_security()?, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, null_mut())
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
+}
+
 pub fn private_dir(path: &Path) -> io::Result<()> {
     if path.as_os_str().to_string_lossy().starts_with(r"\\.\pipe") {
         return Ok(());
     }
-    std::fs::create_dir_all(path)
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let sa = dir_security()?;
+    let name = wide(path.as_os_str());
+    unsafe {
+        if CreateDirectoryW(name.as_ptr(), sa) == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn tighten_private_dir(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    if path.as_os_str().to_string_lossy().starts_with(r"\\.\pipe") {
+        return Ok(());
+    }
+    private_dir(path)?;
+    let sa = dir_security()?;
+    let name = wide(path.as_os_str());
+    unsafe {
+        let mut present: BOOL = 0;
+        let mut defaulted: BOOL = 0;
+        let mut dacl: *mut ACL = null_mut();
+        check(GetSecurityDescriptorDacl((*sa).lpSecurityDescriptor, &mut present, &mut dacl, &mut defaulted))?;
+        let status = SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null_mut(),
+        );
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+    }
+    Ok(())
 }
 
 /// A new file with the user state directory's inherited permissions.
 pub fn private_file(path: &Path) -> io::Result<File> {
     std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+pub(crate) fn open_state_temp(path: &Path) -> io::Result<File> {
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(path)
 }
 
 pub fn is_link(metadata: &std::fs::Metadata) -> bool {
@@ -429,6 +535,36 @@ pub fn make_executable(_: &Path) -> io::Result<()> {
 
 /// The files of a release, as they sit beside herdr-core.exe.
 const RELEASE: [&str; 3] = ["herdr-core.exe", r"conpty\conpty.dll", r"conpty\x64\OpenConsole.exe"];
+
+/// The executable path of a running process, when the OS can report it.
+pub fn process_exe(pid: u32) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    unsafe {
+        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if raw.is_null() {
+            return None;
+        }
+        let _handle = OwnedHandle::from_raw_handle(raw);
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        if QueryFullProcessImageNameW(raw as HANDLE, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len) == 0 {
+            return None;
+        }
+        Some(PathBuf::from(std::ffi::OsString::from_wide(&path[..len as usize])))
+    }
+}
+
+/// Default user-level install locations (never PATH).
+pub fn default_install_candidates() -> Vec<PathBuf> {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else { return Vec::new() };
+    let dir = PathBuf::from(local).join(r"Programs\herdr-core");
+    vec![dir.join("herdr-core.exe"), dir.join("hc.exe")]
+}
 
 /// Puts the release whose herdr-core.exe is `from` where `dest`'s folder
 /// is. Windows won't overwrite a running file but will rename one: every
@@ -575,8 +711,8 @@ pub fn file_identity(m: &std::fs::Metadata) -> String {
 /// stdin/stdout to NUL and stderr to `log`. It inherits only those two
 /// handles: std's spawn hands down every inheritable one, and a pipe of an
 /// ssh session living on in the daemon keeps that session from ending.
-pub fn spawn_detached(cmd: Command, log: File) -> io::Result<()> {
-    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+pub fn spawn_detached(cmd: Command, log: File, clean: bool) -> io::Result<()> {
+    let mut env: BTreeMap<String, String> = if clean { BTreeMap::new() } else { std::env::vars().collect() };
     for (k, v) in cmd.get_envs() {
         let k = k.to_string_lossy().into_owned();
         match v {
@@ -738,515 +874,4 @@ pub fn machine_id() -> Option<String> {
 /// Windows has no SIGTERM handoff; a requested restart is bounded by its expiry.
 pub fn boot_id() -> io::Result<Option<String>> {
     Ok(None)
-}
-
-// --- Terminals: ConPTY ----------------------------------------------------
-
-type CreatePc = unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> i32;
-type ResizePc = unsafe extern "system" fn(HPCON, COORD) -> i32;
-type ClosePc = unsafe extern "system" fn(HPCON);
-
-struct ConPty {
-    create: CreatePc,
-    resize: ResizePc,
-    close: ClosePc,
-}
-
-/// The ConPTY shipped beside hc (`conpty\conpty.dll`): Windows' own drops
-/// input escape sequences agents answer with. Windows' own if none is there.
-/// A broken or incompatible one fails each start, never the process.
-fn conpty() -> io::Result<&'static ConPty> {
-    use windows_sys::Win32::System::LibraryLoader::*;
-    static API: std::sync::OnceLock<Result<ConPty, String>> = std::sync::OnceLock::new();
-    let api = API.get_or_init(|| {
-        let bundled = std::env::current_exe()
-            .ok()
-            .and_then(|e| Some(e.parent()?.join(r"conpty\conpty.dll")))
-            .filter(|p| p.is_file());
-        let from = bundled.as_ref().map_or_else(|| "kernel32.dll".into(), |p| p.display().to_string());
-        // SAFETY: the names are NUL-terminated wide strings that outlive the
-        // calls; a loaded module stays loaded for the life of the process.
-        let module = unsafe {
-            match &bundled {
-                Some(dll) => LoadLibraryW(wide(dll.as_os_str()).as_ptr()),
-                None => GetModuleHandleW(wide("kernel32.dll".as_ref()).as_ptr()),
-            }
-        };
-        if module.is_null() {
-            return Err(format!("cannot load ConPTY from {from}: {}", io::Error::last_os_error()));
-        }
-        type Proc = unsafe extern "system" fn() -> isize;
-        // SAFETY: `module` is loaded; each name is a C string literal.
-        let get = |name: &std::ffi::CStr| {
-            unsafe { GetProcAddress(module, name.as_ptr().cast()) }.ok_or_else(|| format!("{from} has no {name:?}"))
-        };
-        // SAFETY: these exports have exactly these signatures (consoleapi.h).
-        unsafe {
-            Ok(ConPty {
-                create: std::mem::transmute::<Proc, CreatePc>(get(c"CreatePseudoConsole")?),
-                resize: std::mem::transmute::<Proc, ResizePc>(get(c"ResizePseudoConsole")?),
-                close: std::mem::transmute::<Proc, ClosePc>(get(c"ClosePseudoConsole")?),
-            })
-        }
-    });
-    api.as_ref().map_err(|e| io::Error::other(e.clone()))
-}
-
-/// Closes once: when its program ended (so the last output arrives and its
-/// reader ends), or when the terminal is let go.
-struct PseudoConsole(std::sync::Mutex<Option<usize>>);
-
-impl PseudoConsole {
-    fn close(&self) {
-        if let Some(hpc) = self.0.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            // A console exists only if ConPTY loaded.
-            if let Ok(api) = conpty() {
-                unsafe { (api.close)(hpc as HPCON) };
-            }
-        }
-    }
-}
-
-impl Drop for PseudoConsole {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
-/// A program on its own pseudo console, everything it starts in one job.
-pub struct Pty {
-    console: Arc<PseudoConsole>,
-    input: File,
-    output: File,
-    job: OwnedHandle,
-    pid: u32,
-}
-
-pub struct Process {
-    pid: u32,
-    handle: OwnedHandle,
-    console: Arc<PseudoConsole>,
-}
-
-impl Process {
-    pub fn id(&self) -> u32 {
-        self.pid
-    }
-}
-
-/// `program` as Windows starts it: found on PATH with PATHEXT, batch files
-/// through cmd (npm installs agents as `.cmd` shims).
-fn command_line(argv: &[String], env: &BTreeMap<String, String>) -> io::Result<Vec<u16>> {
-    let program = argv.first().ok_or_else(|| io::Error::other("empty argv"))?;
-    let path = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.clone()).unwrap_or_default();
-    let exts = env
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("PATHEXT"))
-        .map_or(".COM;.EXE;.BAT;.CMD".into(), |(_, v)| v.clone());
-    let found = resolve(program, &path, &exts)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{program}: not found on PATH")))?;
-    let ext = found.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    if ext == "cmd" || ext == "bat" {
-        return batch_line(&found, &argv[1..]).map(|l| wide(l.as_ref()));
-    }
-    if super::is_shell_line(argv) {
-        return Ok(wide(format!("{} /d /s /c \"{}\"", quote(&found.display().to_string()), argv[4]).as_ref()));
-    }
-    let line: Vec<String> =
-        std::iter::once(found.display().to_string()).chain(argv[1..].iter().cloned()).map(|a| quote(&a)).collect();
-    Ok(wide(line.join(" ").as_ref()))
-}
-
-/// A .cmd/.bat (how npm installs agents) runs through cmd, which reads
-/// `& | < > ^ %` itself: each argument is quoted, `"` doubled and `%`
-/// defused, so a prompt arrives as one literal argument (the scheme Rust's
-/// std uses since BatBadBut). cmd can't carry a line break in an argument.
-fn batch_line(script: &Path, args: &[String]) -> io::Result<String> {
-    let mut line = format!("cmd.exe /e:ON /v:OFF /d /c \"\"{}\"", script.display());
-    for arg in args {
-        if arg.contains(['\r', '\n', '\0']) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{} is a batch file: it can't take an argument with a line break", script.display()),
-            ));
-        }
-        let plain =
-            |c: char| c.is_ascii_alphanumeric() || r"#$*+-./:?@\_".contains(c) || !c.is_ascii() && !c.is_control();
-        let quoted = arg.is_empty() || arg.ends_with('\\') || !arg.chars().all(plain);
-        line.push(' ');
-        if quoted {
-            line.push('"');
-        }
-        let mut slashes = 0;
-        for c in arg.chars() {
-            match c {
-                '\\' => slashes += 1,
-                '"' => {
-                    line.push_str(&"\\".repeat(slashes));
-                    line.push('"'); // doubled
-                    slashes = 0;
-                }
-                // `%cd:~,%` expands to nothing, so `%VAR%` can't pair up.
-                '%' => {
-                    line.push_str("%%cd:~,");
-                    slashes = 0;
-                }
-                _ => slashes = 0,
-            }
-            line.push(c);
-        }
-        if quoted {
-            line.push_str(&"\\".repeat(slashes));
-            line.push('"');
-        }
-    }
-    line.push('"');
-    Ok(line)
-}
-
-fn resolve(program: &str, path: &str, exts: &str) -> Option<PathBuf> {
-    let with_exts = |base: PathBuf| -> Option<PathBuf> {
-        if base.extension().is_some() && base.is_file() {
-            return Some(base);
-        }
-        exts.split(';')
-            .filter(|e| !e.is_empty())
-            .map(|e| PathBuf::from(format!("{}{e}", base.display())))
-            .find(|p| p.is_file())
-    };
-    let p = Path::new(program);
-    if p.components().count() > 1 || p.is_absolute() {
-        return with_exts(p.to_path_buf());
-    }
-    std::env::split_paths(path).find_map(|dir| with_exts(dir.join(program)))
-}
-
-/// One argument as Windows' command line parsing reads it back.
-fn quote(arg: &str) -> String {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
-        return arg.into();
-    }
-    let mut out = String::from("\"");
-    let mut slashes = 0;
-    for c in arg.chars() {
-        match c {
-            '\\' => slashes += 1,
-            '"' => {
-                out.push_str(&"\\".repeat(slashes * 2 + 1));
-                out.push('"');
-                slashes = 0;
-            }
-            c => {
-                out.push_str(&"\\".repeat(slashes));
-                out.push(c);
-                slashes = 0;
-            }
-        }
-    }
-    out.push_str(&"\\".repeat(slashes * 2));
-    out.push('"');
-    out
-}
-
-fn env_block(env: &BTreeMap<String, String>) -> Vec<u16> {
-    let mut block: Vec<u16> = Vec::new();
-    for (k, v) in env {
-        block.extend(format!("{k}={v}").encode_utf16());
-        block.push(0);
-    }
-    block.push(0);
-    block
-}
-
-pub fn spawn_pty(
-    argv: &[String],
-    env: &BTreeMap<String, String>,
-    cwd: &str,
-    cols: u16,
-    rows: u16,
-) -> io::Result<(Pty, Process)> {
-    let mut cmd = command_line(argv, env)?;
-    let mut block = env_block(env);
-    let cwd = wide(cwd.as_ref());
-    unsafe {
-        // Ctrl+C ignored is inherited (an ssh session sets it): the program
-        // inherits ours, so take Ctrl+C again.
-        SetConsoleCtrlHandler(None, 0);
-        let (mut in_r, mut in_w, mut out_r, mut out_w) = (null_mut(), null_mut(), null_mut(), null_mut());
-        check(CreatePipe(&mut in_r, &mut in_w, null(), 0))?;
-        check(CreatePipe(&mut out_r, &mut out_w, null(), 0))?;
-        let (in_r, input, output, out_w) = (
-            OwnedHandle::from_raw_handle(in_r as RawHandle),
-            File::from_raw_handle(in_w as RawHandle),
-            File::from_raw_handle(out_r as RawHandle),
-            OwnedHandle::from_raw_handle(out_w as RawHandle),
-        );
-        let mut hpc: HPCON = 0;
-        let hr = (conpty()?.create)(
-            COORD { X: cols as i16, Y: rows as i16 },
-            in_r.as_raw_handle() as HANDLE,
-            out_w.as_raw_handle() as HANDLE,
-            0,
-            &mut hpc,
-        );
-        if hr != 0 {
-            return Err(io::Error::other(format!("CreatePseudoConsole failed: {hr:#x}")));
-        }
-        let console = Arc::new(PseudoConsole(std::sync::Mutex::new(Some(hpc as usize))));
-
-        // Everything it starts goes with it: killed when the job's last handle
-        // closes (us, or the holder dying). Breakaway lets hc's own core and
-        // holders, started from inside, outlive it.
-        let job = CreateJobObjectW(null(), null());
-        if job.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let job = OwnedHandle::from_raw_handle(job as RawHandle);
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-        check(SetInformationJobObject(
-            job.as_raw_handle() as HANDLE,
-            JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        ))?;
-
-        let mut n = 0usize;
-        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut n);
-        let mut attrs = vec![0u8; n];
-        let list = attrs.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
-        check(InitializeProcThreadAttributeList(list, 1, 0, &mut n))?;
-        check(UpdateProcThreadAttribute(
-            list,
-            0,
-            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-            hpc as *const c_void,
-            size_of::<HPCON>(),
-            null_mut(),
-            null(),
-        ))?;
-        let mut si: STARTUPINFOEXW = zeroed();
-        si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        si.lpAttributeList = list;
-        // Otherwise it inherits the holder's own stdio and writes there, not
-        // into the pseudo console.
-        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        si.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
-        si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
-        si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
-        let mut pi: PROCESS_INFORMATION = zeroed();
-        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
-        let started = CreateProcessW(
-            null(),
-            cmd.as_mut_ptr(),
-            null(),
-            null(),
-            0,
-            flags,
-            block.as_mut_ptr().cast(),
-            cwd.as_ptr(),
-            &si.StartupInfo,
-            &mut pi,
-        );
-        DeleteProcThreadAttributeList(list);
-        check(started)?;
-        let handle = OwnedHandle::from_raw_handle(pi.hProcess as RawHandle);
-        let thread = OwnedHandle::from_raw_handle(pi.hThread as RawHandle);
-        AssignProcessToJobObject(job.as_raw_handle() as HANDLE, handle.as_raw_handle() as HANDLE);
-        ResumeThread(thread.as_raw_handle() as HANDLE);
-        // The console holds its own ends now.
-        drop((in_r, out_w));
-        let process = Process { pid: pi.dwProcessId, handle, console: console.clone() };
-        Ok((Pty { console, input, output, job, pid: pi.dwProcessId }, process))
-    }
-}
-
-/// The holder doesn't gather reads here (see `holder::GATHERS`), so it never asks.
-impl super::PtyOutput for File {
-    fn read_now(&mut self, _buf: &mut [u8]) -> io::Result<Option<usize>> {
-        Ok(None)
-    }
-}
-
-impl Pty {
-    pub fn reader(&self) -> io::Result<File> {
-        self.output.try_clone()
-    }
-
-    pub fn writer(&self) -> io::Result<File> {
-        self.input.try_clone()
-    }
-
-    pub fn resize(&self, cols: u16, rows: u16) {
-        if let Some(hpc) = *self.console.0.lock().unwrap_or_else(|p| p.into_inner())
-            && let Ok(api) = conpty()
-        {
-            unsafe { (api.resize)(hpc as HPCON, COORD { X: cols as i16, Y: rows as i16 }) };
-        }
-    }
-
-    /// No process groups on a pseudo console: a known shell's newest child,
-    /// else the terminal's first process.
-    pub fn foreground(&self) -> i32 {
-        super::windows_foreground::in_front(self.job.as_raw_handle() as HANDLE, self.pid) as i32
-    }
-
-    /// Ctrl+C through the console for an interrupt; anything harder ends the
-    /// whole job (Windows has no hangup or terminate to ask with).
-    pub fn signal(&self, _pid: u32, signal: i32) {
-        if signal == super::signal::INT {
-            let _ = (&self.input).write_all(b"\x03");
-        } else {
-            unsafe { TerminateJobObject(self.job.as_raw_handle() as HANDLE, 1) };
-        }
-    }
-
-    pub fn hang_up(&self, _pid: u32, still_open: bool) {
-        if still_open {
-            unsafe { TerminateJobObject(self.job.as_raw_handle() as HANDLE, 1) };
-        }
-    }
-}
-
-/// Waits for it to end: (exit code, no signal on Windows). Then closes its
-/// console, so its last output arrives and the reader ends.
-pub fn wait(child: &mut Process) -> io::Result<(Option<i32>, Option<i32>)> {
-    unsafe {
-        WaitForSingleObject(child.handle.as_raw_handle() as HANDLE, INFINITE);
-        let mut code = 0u32;
-        check(GetExitCodeProcess(child.handle.as_raw_handle() as HANDLE, &mut code))?;
-        child.console.close();
-        Ok((Some(code as i32), None))
-    }
-}
-
-// --- The console (attach, picker) --------------------------------------------
-
-pub mod console {
-    use super::*;
-
-    static TERMINATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-    unsafe extern "system" fn on_ctrl(_: u32) -> BOOL {
-        TERMINATED.store(true, std::sync::atomic::Ordering::SeqCst);
-        1
-    }
-
-    /// Ctrl+Break, closing the window, logoff: a flag the input loop sees, so
-    /// the console is given back.
-    pub fn catch_termination() {
-        unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
-    }
-
-    pub fn terminated() -> bool {
-        TERMINATED.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn std(which: STD_HANDLE) -> HANDLE {
-        unsafe { GetStdHandle(which) }
-    }
-
-    /// Keys as VT bytes in, VT sequences out, nothing cooked.
-    pub struct RawMode(Option<(u32, u32, u32, u32)>);
-
-    impl RawMode {
-        pub fn enter() -> RawMode {
-            unsafe {
-                let (mut input, mut output) = (0u32, 0u32);
-                if GetConsoleMode(std(STD_INPUT_HANDLE), &mut input) == 0
-                    || GetConsoleMode(std(STD_OUTPUT_HANDLE), &mut output) == 0
-                {
-                    return RawMode(None);
-                }
-                let (cp_out, cp_in) = (GetConsoleOutputCP(), GetConsoleCP());
-                let raw_in = (input & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT))
-                    | ENABLE_VIRTUAL_TERMINAL_INPUT;
-                SetConsoleMode(std(STD_INPUT_HANDLE), raw_in);
-                SetConsoleMode(
-                    std(STD_OUTPUT_HANDLE),
-                    output | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN,
-                );
-                // Both ways: keys are read as bytes in the input code page,
-                // and the program's console takes UTF-8.
-                SetConsoleOutputCP(65001);
-                SetConsoleCP(65001);
-                RawMode(Some((input, output, cp_out, cp_in)))
-            }
-        }
-    }
-
-    impl Drop for RawMode {
-        fn drop(&mut self) {
-            if let Some((input, output, cp_out, cp_in)) = self.0 {
-                unsafe {
-                    SetConsoleMode(std(STD_INPUT_HANDLE), input);
-                    SetConsoleMode(std(STD_OUTPUT_HANDLE), output);
-                    SetConsoleOutputCP(cp_out);
-                    SetConsoleCP(cp_in);
-                }
-            }
-        }
-    }
-
-    pub fn stdin() -> std::mem::ManuallyDrop<File> {
-        std::mem::ManuallyDrop::new(unsafe { File::from_raw_handle(std(STD_INPUT_HANDLE) as RawHandle) })
-    }
-
-    pub fn stdout() -> std::mem::ManuallyDrop<File> {
-        std::mem::ManuallyDrop::new(unsafe { File::from_raw_handle(std(STD_OUTPUT_HANDLE) as RawHandle) })
-    }
-
-    pub fn out(bytes: &[u8]) {
-        let _ = stdout().write_all(bytes);
-    }
-
-    pub fn window_size() -> (u16, u16) {
-        unsafe {
-            let mut info: CONSOLE_SCREEN_BUFFER_INFO = zeroed();
-            if GetConsoleScreenBufferInfo(std(STD_OUTPUT_HANDLE), &mut info) != 0 {
-                let w = info.srWindow;
-                return ((w.Right - w.Left + 1) as u16, (w.Bottom - w.Top + 1) as u16);
-            }
-        }
-        (80, 24)
-    }
-
-    /// Waits up to `ms` for keys; returns what arrived (empty: nothing yet,
-    /// None: input closed). Console events that aren't keys (focus, resize,
-    /// mouse) wake the wait without bytes: those are taken off and skipped.
-    pub fn read_stdin(ms: i32) -> Option<Vec<u8>> {
-        unsafe {
-            let h = std(STD_INPUT_HANDLE);
-            if WaitForSingleObject(h, ms.max(0) as u32) != WAIT_OBJECT_0 {
-                return Some(Vec::new());
-            }
-            let mut mode = 0u32;
-            if GetConsoleMode(h, &mut mode) != 0 {
-                let mut events: [INPUT_RECORD; 32] = zeroed();
-                let mut n = 0u32;
-                if PeekConsoleInputW(h, events.as_mut_ptr(), events.len() as u32, &mut n) == 0 {
-                    return None;
-                }
-                // Shift, Ctrl, Alt, Win or a lock key alone type nothing, and
-                // ReadFile would wait for a key that does. (Arrows count: VT
-                // mode turns them into bytes as they are read.)
-                let modifier = |vk: u16| matches!(vk, 0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0x90 | 0x91 | 0xA0..=0xA5);
-                let key = events[..n as usize].iter().any(|e| {
-                    e.EventType == KEY_EVENT as u16
-                        && e.Event.KeyEvent.bKeyDown != 0
-                        && !modifier(e.Event.KeyEvent.wVirtualKeyCode)
-                });
-                if !key {
-                    ReadConsoleInputW(h, events.as_mut_ptr(), n, &mut n);
-                    return Some(Vec::new());
-                }
-            }
-            let mut buf = [0u8; 8192];
-            let mut got = 0u32;
-            if ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut got, null_mut()) == 0 || got == 0 {
-                return None;
-            }
-            Some(buf[..got as usize].to_vec())
-        }
-    }
 }
