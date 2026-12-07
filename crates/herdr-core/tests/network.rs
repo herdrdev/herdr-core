@@ -1281,3 +1281,63 @@ fn self_hosted_relay_migration_with_claim_moves_live_peers() {
     wait_connected(&a, "box-b");
     assert_eq!(exec_stdout(&a, "box-b", &["echo", "after-move"]).trim(), "after-move");
 }
+
+#[test]
+fn invite_hidden_decoupled_from_ttl_and_rejects_nobody_off() {
+    let rt = TestRuntime::new();
+    let relay = SelfHostedRelay::start(&rt.handle());
+    let a = Session::new();
+    let b = Session::new();
+    let c = Session::new();
+
+    let _ = a.json(&[
+        "network",
+        "new",
+        "--relay",
+        &relay.url,
+        "--ca-sha256",
+        &relay.ca_sha256,
+        "--claim",
+        &relay.claim_token,
+        "--name",
+        "admin",
+    ]);
+    let _ = a.json(&["server", "status"]);
+    wait_until("admin connected", || a.json(&["network", "status"])["sync_state"] == "connected");
+
+    // Nonsensical dead-end policy must be rejected on invite.
+    let (_, bad_inv) = a.err(&["--json", "invite", "--inbound", "nobody", "--outbound", "off"]);
+    assert_eq!(bad_inv["error"]["kind"], "invalid_params");
+
+    // --ttl alone sets expiry without hiding the machine (temporary == false).
+    let ttl_inv = a.json(&["invite", "--ttl", "2h"]);
+    let _ = b.json(&["join", ttl_inv["token"].as_str().unwrap(), "--name", "expiring"]);
+    wait_connected(&a, "expiring");
+    let expiring = a.json(&["machine", "ls"])["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "expiring")
+        .cloned()
+        .expect("expiring listed");
+    assert_eq!(expiring["temporary"], false, "ttl must not hide machine: {expiring}");
+    assert!(expiring["expires_at"].as_u64().is_some());
+
+    // --hidden without --ttl hides the joined machine on the inviter's core without setting expiry.
+    let hidden_inv = a.json(&["invite", "--outbound", "off", "--hidden"]);
+    let _ = c.json(&["join", hidden_inv["token"].as_str().unwrap(), "--name", "hidden-box"]);
+    wait_connected(&a, "hidden-box");
+    let hidden = a.json(&["machine", "ls"])["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "hidden-box")
+        .cloned()
+        .expect("hidden-box listed");
+    assert_eq!(hidden["temporary"], true, "--hidden must hide machine: {hidden}");
+    assert!(hidden["expires_at"].is_null(), "--hidden alone must not set expiry: {hidden}");
+
+    // Nonsensical dead-end policy must also be rejected on machine access.
+    let (_, bad_acc) = a.err(&["--json", "machine", "access", "expiring", "--inbound", "nobody", "--outbound", "off"]);
+    assert_eq!(bad_acc["error"]["kind"], "invalid_params");
+}

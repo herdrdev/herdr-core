@@ -109,6 +109,7 @@ pub(crate) struct InviteRequest {
     pub outbound: Scope,
     pub expires_at: Option<u64>,
     pub ttl_secs: Option<u64>,
+    pub hidden: bool,
 }
 
 #[derive(Clone)]
@@ -123,6 +124,7 @@ pub(crate) struct PendingInvite {
     pub expires_at_policy: Option<u64>,
     pub invite_expires_at: u64,
     pub reserved_by: Option<EndpointId>,
+    pub hidden: bool,
 }
 
 impl fmt::Debug for PendingInvite {
@@ -902,6 +904,7 @@ impl Network {
             expires_at_policy: req.expires_at,
             invite_expires_at,
             reserved_by: None,
+            hidden: req.hidden,
         };
         invites.insert(id, stored.clone());
         Ok(PendingInvite { join_token, ..stored })

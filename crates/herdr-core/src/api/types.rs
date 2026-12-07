@@ -892,11 +892,11 @@ pub struct MachineAddParams {
     #[arg(long, value_name = "COMMAND")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
-    /// Mark it short-lived (a sandbox for a task), so clients can show it apart
-    /// from machines that stay. hc treats it like any other; remove it with
+    /// Hide from interactive pickers and client sidebars (e.g. short-lived
+    /// sandboxes). hc treats it like any other machine; remove it with
     /// `hc machine rm`.
-    #[arg(long = "temp")]
-    #[serde(default)]
+    #[arg(long = "hidden", alias = "temp")]
+    #[serde(default, alias = "hidden")]
     pub temporary: bool,
     /// Copy this hc there when it has none or one too old, without asking
     /// (for scripts; in a terminal you are asked).

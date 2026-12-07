@@ -341,19 +341,28 @@ impl HttpClient {
     }
 
     async fn dispatch(&self, req: Request<Full<Bytes>>, max_body: usize) -> Result<RawResponse, ClientError> {
-        let tcp = TcpStream::connect((self.base.connect_host.as_str(), self.base.port))
-            .await
-            .map_err(|e| ClientError::Transport(format!("connect {}: {}", self.base.host_header, e)))?;
-        let _ = tcp.set_nodelay(true);
+        let proxy = super::proxy::for_target(self.base.https, &self.base.connect_host, self.base.port)
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let io = if let Some(proxy) = proxy {
+            super::proxy::connect_tunnel(&proxy, &self.base.connect_host, self.base.port)
+                .await
+                .map_err(|e| ClientError::Transport(format!("connect {}: {}", self.base.host_header, e)))?
+        } else {
+            let tcp = TcpStream::connect((self.base.connect_host.as_str(), self.base.port))
+                .await
+                .map_err(|e| ClientError::Transport(format!("connect {}: {}", self.base.host_header, e)))?;
+            let _ = tcp.set_nodelay(true);
+            super::proxy::ProxyStream::Plain(tcp)
+        };
         if let Some(tls) = &self.tls {
             let name = self.base.server_name.clone().expect("https URL has TLS server name");
             let stream = tokio_rustls::TlsConnector::from(tls.clone())
-                .connect(name, tcp)
+                .connect(name, io)
                 .await
                 .map_err(|e| ClientError::Transport(format!("TLS handshake {}: {}", self.base.host_header, e)))?;
             send_over(stream, req, max_body).await
         } else {
-            send_over(tcp, req, max_body).await
+            send_over(io, req, max_body).await
         }
     }
 

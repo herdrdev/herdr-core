@@ -139,6 +139,10 @@ impl Stream {
     pub fn set_read_timeout(&self, _: Option<std::time::Duration>) -> io::Result<()> {
         Ok(())
     }
+
+    pub fn supports_half_close(&self) -> bool {
+        false
+    }
 }
 
 impl Read for Stream {

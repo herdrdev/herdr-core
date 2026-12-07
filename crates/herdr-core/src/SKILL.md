@@ -9,7 +9,9 @@ of them and take over. Exact flags: `hc <command> --help`.
 
 - **Terminal.** Every program runs in its own terminal with an address like
   `t7`, a name you choose, or `vps/t7` on another machine. It keeps running
-  when you stop watching. `$HC_TERMINAL_ID` is your own address.
+  when you stop watching. `$HC_TERMINAL_ID` is your own address. In `hc ls`,
+  the `where` field shows the app space/tab name (e.g. `app / tab`) when a
+  terminal has no explicit `name`.
 - **Sub-agent.** An agent you start is your child. Give it one clear job and
   a clear scope. Children end when you end.
 - **Talking.** You type into a terminal with `hc send`. A child answers you
@@ -98,9 +100,9 @@ encrypted peer-to-peer network (`hc login`, `hc invite`, `hc join`,
 `--on`. Your own file tools only touch this machine; use hc for files there.
 
 ```sh
-hc machine add vps                       # an ssh host; --via <cmd> for anything else
+hc machine add vps                       # an ssh host; --via <cmd>, --hidden for sandboxes
 hc run --on vps --cwd /srv/app cargo test
-hc ls --on vps                          # terminal addresses like vps/t7
+hc ls --on vps                          # terminal addresses like vps/t7 (check `where` for app tabs)
 hc exec --on vps git status             # short command, exact output
 hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
 ```

@@ -112,8 +112,15 @@ pub fn serve() -> io::Result<()> {
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
-                    let (read, write) = accepted?;
-                    tokio::spawn(connection(core.clone(), read, write));
+                    match accepted {
+                        Ok((read, write)) => {
+                            tokio::spawn(connection(core.clone(), read, write));
+                        }
+                        Err(err) => {
+                            eprintln!("core: accept failed: {err}");
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        }
+                    }
                 }
                 _ = core.stop.notified() => break,
                 // Keep programs/screens, but only an explicit restart preserves environment.

@@ -48,10 +48,25 @@ impl Core {
         sockets.sort();
         let mut adopted = HashSet::new();
         for socket in sockets {
-            match platform::connect(&socket) {
+            let connected = match platform::connect(&socket) {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                    platform::connect(&socket)
+                }
+                other => other,
+            };
+            match connected {
                 Ok(stream) => adopted.extend(self.take_over(stream, false, &socket, None)?),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    eprintln!("core: refused holder endpoint {}: {err}", socket.display());
+                }
                 Err(_) => {
-                    platform::remove_endpoint(&socket); // its holder is gone
+                    platform::remove_endpoint(&socket); // its holder is gone (or stale port reused)
                 }
             }
         }

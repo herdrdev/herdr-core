@@ -101,6 +101,54 @@ fn normalize_pins(pins: BTreeMap<String, [u8; 32]>) -> BTreeMap<String, [u8; 32]
     pins.into_iter().map(|(host, sha)| (normalize_pin_host(&host), sha)).collect()
 }
 
+const MAX_CA_BUNDLE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn load_ca_bundle(path: &std::path::Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    use rustls::pki_types::pem::PemObject;
+    use std::io::Read;
+
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    if meta.len() > MAX_CA_BUNDLE_BYTES {
+        return Err(format!("exceeds {MAX_CA_BUNDLE_BYTES} bytes"));
+    }
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_CA_BUNDLE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_CA_BUNDLE_BYTES {
+        return Err(format!("exceeds {MAX_CA_BUNDLE_BYTES} bytes"));
+    }
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&bytes).filter_map(Result::ok).collect();
+    if certs.is_empty() {
+        return Err("no PEM certificates found".into());
+    }
+    let mut probe = RootCertStore::empty();
+    let (added, _) = probe.add_parsable_certificates(certs.iter().cloned());
+    if added == 0 {
+        return Err("no valid X.509 certificates found".into());
+    }
+    Ok(certs)
+}
+
+fn env_extra_ca_certs() -> &'static [CertificateDer<'static>] {
+    static EXTRA: std::sync::OnceLock<Vec<CertificateDer<'static>>> = std::sync::OnceLock::new();
+    EXTRA.get_or_init(|| {
+        let Some(raw) = std::env::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty()) else {
+            return Vec::new();
+        };
+        let path = std::path::PathBuf::from(raw);
+        match load_ca_bundle(&path) {
+            Ok(certs) => certs,
+            Err(err) => {
+                eprintln!("network: ignoring SSL_CERT_FILE ({}): {err}", path.display());
+                Vec::new()
+            }
+        }
+    })
+}
+
 #[derive(Debug)]
 pub(crate) struct HostTlsVerifier {
     pins: BTreeMap<String, [u8; 32]>,
@@ -110,7 +158,18 @@ pub(crate) struct HostTlsVerifier {
 
 impl HostTlsVerifier {
     pub(crate) fn new(pins: BTreeMap<String, [u8; 32]>, provider: Arc<CryptoProvider>) -> io::Result<Self> {
-        let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        Self::with_extra_roots(pins, provider, env_extra_ca_certs())
+    }
+
+    fn with_extra_roots(
+        pins: BTreeMap<String, [u8; 32]>,
+        provider: Arc<CryptoProvider>,
+        extra: &[CertificateDer<'static>],
+    ) -> io::Result<Self> {
+        let mut roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        if !extra.is_empty() {
+            roots.add_parsable_certificates(extra.iter().cloned());
+        }
         let webpki =
             WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build().map_err(error)?;
         Ok(Self { pins: normalize_pins(pins), provider, webpki })
@@ -238,7 +297,7 @@ fn parse_relay_parts(raw: &str) -> io::Result<(&'static str, String, Option<u16>
     Ok((scheme, bare_host.to_string(), authority.port_u16(), uri.path().to_string()))
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
     if let Some(ip) = resolver::ipv6_alias(bare) {
         return ip.is_loopback();
@@ -295,8 +354,19 @@ pub(crate) async fn endpoint(
     } else {
         let mut configs = Vec::with_capacity(relays.len());
         let mut pins = BTreeMap::new();
+        let mut effective_proxy: Option<Option<String>> = None;
         for spec in relays {
             let (scheme, bare_host, port, path) = parse_relay_parts(&spec.url)?;
+            let effective_port = port.unwrap_or(if scheme == "https" { 443 } else { 80 });
+            let relay_proxy =
+                super::proxy::for_target(scheme == "https", &bare_host, effective_port)?.map(|p| p.raw_url);
+            match &effective_proxy {
+                None => effective_proxy = Some(relay_proxy),
+                Some(prev) if prev != &relay_proxy => {
+                    return Err(invalid_input("relays have conflicting proxy settings (check HTTPS_PROXY / NO_PROXY)"));
+                }
+                Some(_) => {}
+            }
             if let Some(pin) = spec.ca_sha256 {
                 let host_key = normalize_pin_host(&bare_host);
                 if let Some(prev) = pins.insert(host_key, pin)
@@ -312,7 +382,14 @@ pub(crate) async fn endpoint(
             }
             configs.push(cfg);
         }
-        builder.relay_mode(RelayMode::Custom(RelayMap::from_iter(configs))).ca_tls_config(ca_tls_config(pins))
+        let mut b =
+            builder.relay_mode(RelayMode::Custom(RelayMap::from_iter(configs))).ca_tls_config(ca_tls_config(pins));
+        if let Some(Some(raw_proxy)) = effective_proxy {
+            let parsed: iroh::RelayUrl =
+                raw_proxy.parse().map_err(|_| invalid_input("invalid proxy URL for relay endpoint"))?;
+            b = b.proxy_url(parsed.into());
+        }
+        b
     };
 
     let v4 = binds.iter().any(SocketAddr::is_ipv4);
@@ -580,7 +657,31 @@ mod tests {
 
         // Wrong pin is rejected.
         let wrong = HostTlsVerifier::new(BTreeMap::from([("relay.local".into(), [0x55; 32])]), pq_provider()).unwrap();
-        assert!(wrong.verify_server_cert(&leaf_der, &[ca_der], &dns, &[], now).is_err());
+        assert!(wrong.verify_server_cert(&leaf_der, std::slice::from_ref(&ca_der), &dns, &[], now).is_err());
+
+        // Additive SSL_CERT_FILE bundle trusts an unpinned host signed by that CA,
+        // while an explicit pin still overrides it.
+        let dir = crate::test_tmp().join(format!("hc-ca-bundle-{}", crate::platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pem_path = dir.join("proxy-ca.pem");
+        std::fs::write(&pem_path, ca_cert.pem()).unwrap();
+        let loaded = load_ca_bundle(&pem_path).unwrap();
+        let with_extra = HostTlsVerifier::with_extra_roots(BTreeMap::new(), pq_provider(), &loaded).unwrap();
+        assert!(with_extra.verify_server_cert(&leaf_der, &[], &dns, &[], now).is_ok());
+        let pinned_wrong = HostTlsVerifier::with_extra_roots(
+            BTreeMap::from([("relay.local".into(), [0x55; 32])]),
+            pq_provider(),
+            &loaded,
+        )
+        .unwrap();
+        assert!(pinned_wrong.verify_server_cert(&leaf_der, &[ca_der], &dns, &[], now).is_err());
+
+        // Missing or empty/garbage files fail soft.
+        assert!(load_ca_bundle(&dir.join("missing.pem")).is_err());
+        let garbage = dir.join("garbage.pem");
+        std::fs::write(&garbage, "not a pem").unwrap();
+        assert!(load_ca_bundle(&garbage).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -75,6 +75,8 @@ pub struct LocalNetwork {
     pub seen_removed: BTreeSet<EndpointId>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub blocked: BTreeSet<EndpointId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub hidden: BTreeSet<EndpointId>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub names: BTreeMap<EndpointId, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -442,6 +444,7 @@ mod tests {
             entries: vec![genesis],
             seen_removed: BTreeSet::new(),
             blocked: BTreeSet::new(),
+            hidden: BTreeSet::new(),
             names: BTreeMap::new(),
             ticket: Some(CachedTicket { token: "tok.sig".into(), exp: 1_700_086_400 }),
             equivocation: None,

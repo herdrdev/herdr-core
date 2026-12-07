@@ -138,6 +138,7 @@ fn build_local_network(
         entries,
         seen_removed,
         blocked: BTreeSet::new(),
+        hidden: BTreeSet::new(),
         names: BTreeMap::new(),
         ticket,
         equivocation: None,
@@ -423,6 +424,7 @@ struct ReservedInvite {
     inbound: Scope,
     outbound: Scope,
     expires_at_policy: Option<u64>,
+    hidden: bool,
     retry: bool,
 }
 
@@ -470,6 +472,7 @@ fn reserve_invite(
         inbound: inv.inbound.clone(),
         outbound: inv.outbound.clone(),
         expires_at_policy: inv.expires_at_policy,
+        hidden: inv.hidden,
         retry,
     };
     match inv.reserved_by {
@@ -560,23 +563,25 @@ impl Network {
             return Err("network access denied".into());
         }
         let (name_changed, core_changed) = self.record_peer_identity(core, remote, name.as_deref(), core_info.as_ref());
-        let (entries, names) = {
-            let view = self.lock_view();
+        let (entries, names, hidden_changed) = {
+            let mut view = self.lock_view();
             if !live_ok(&view) {
                 return Err("network access denied".into());
             }
+            let hidden_changed =
+                if reserved.hidden { view.local.hidden.insert(remote) } else { view.local.hidden.remove(&remote) };
             let mut names = view.local.names.clone();
             let own = self.own_name(core, &view);
             if chain::valid_member_name(&own) {
                 names.entry(self.endpoint.id()).or_insert(own);
             }
             let entries = view.local.entries.clone();
-            if name_changed || core_changed {
+            if name_changed || core_changed || hidden_changed {
                 self.reconcile(core, view);
             }
-            (entries, names)
+            (entries, names, hidden_changed)
         };
-        if name_changed {
+        if name_changed || hidden_changed {
             let _ = self.persist_view(core).await;
         }
         Ok(SyncMsg::JoinResponse { entries, names })
@@ -643,6 +648,7 @@ mod tests {
             expires_at_policy: Some(2_000),
             invite_expires_at: 1_000,
             reserved_by: None,
+            hidden: false,
         };
         let mut invites = BTreeMap::from([("deadbeef".into(), inv)]);
 

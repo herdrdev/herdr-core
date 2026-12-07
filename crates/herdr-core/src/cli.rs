@@ -751,9 +751,9 @@ fn connect(paths: &Paths) -> Result<(), RpcError> {
         forward(&mut std::io::BufReader::new(&mut *crate::platform::console::stdin()), &mut to_core, &input);
         let mut owed = input.lock().unwrap();
         owed.input_done = true;
-        // A pipe can't half-close, so on Windows the core never sees this end:
-        // close once every plain request has its reply.
-        if cfg!(unix) || owed.replies == 0 {
+        // Transports without half-close (Windows pipes, loopback TCP) cannot
+        // distinguish SHUT_WR from disconnect: close once plain replies finish.
+        if to_core.supports_half_close() || owed.replies == 0 {
             let _ = to_core.shutdown(std::net::Shutdown::Write);
         }
     });
@@ -774,7 +774,7 @@ fn connect(paths: &Paths) -> Result<(), RpcError> {
             owed.replies = owed.replies.saturating_sub(1);
             counting = !(owed.plain_ended && owed.replies == 0);
         }
-        if cfg!(windows) && owed.input_done && owed.replies == 0 {
+        if !stream.supports_half_close() && owed.input_done && owed.replies == 0 {
             break;
         }
     }

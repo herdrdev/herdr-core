@@ -7,6 +7,7 @@ mod join;
 mod links;
 mod login;
 pub(crate) mod net;
+mod proxy;
 mod rpc;
 pub(crate) mod store;
 mod supervisor;
@@ -228,6 +229,8 @@ pub struct NetworkInviteCreateParams {
     pub outbound: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -485,7 +488,7 @@ impl Network {
             .members
             .values()
             .filter(|m| m.key != me && view.trusts(me, m.key, true))
-            .map(|m| (m.key, m.policy.expires_at.is_some()))
+            .map(|m| (m.key, view.local.hidden.contains(&m.key)))
             .collect();
 
         for (key, temporary) in outgoing {

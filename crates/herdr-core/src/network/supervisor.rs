@@ -266,14 +266,18 @@ async fn run(
         }
     }
 
-    // Hosted mode: try refreshing a missing or near-expiry relay ticket before building Endpoint.
-    // On transient cloud outage (even with an expired ticket), still start Endpoint so direct
-    // LAN/Tailscale P2P works while `ticket_refresh_loop` retries cloud with exponential backoff.
+    // Hosted mode: refresh a missing or near-expiry relay ticket before building Endpoint,
+    // unless the ticket is already still valid and capped at our own membership expiry
+    // (cloud cannot extend it, so blocking startup would only add delay).
     if let NetworkMode::Hosted { cloud_url, .. } = &local.mode {
         let cloud_url = cloud_url.clone();
         let now = clock();
-        let needs_ticket =
-            local.ticket.as_ref().is_none_or(|ticket| now.saturating_add(TICKET_REFRESH_LEAD_SECS) >= ticket.exp);
+        let member_exp = state.members.get(&me).and_then(|m| m.policy.expires_at);
+        let capped_and_valid =
+            |ticket: &CachedTicket| member_exp.is_some_and(|m_exp| ticket.exp >= m_exp && now < ticket.exp);
+        let needs_ticket = local.ticket.as_ref().is_none_or(|ticket| {
+            !capped_and_valid(ticket) && now.saturating_add(TICKET_REFRESH_LEAD_SECS) >= ticket.exp
+        });
         if needs_ticket {
             let client = HttpClient::cloud(&cloud_url).map_err(|e| RunError::Permanent(io::Error::from(e)))?;
             let net_hex = hex_encode(&local.network_id);
@@ -300,14 +304,9 @@ async fn run(
                     eprintln!("core: hosted relay access cut (starting endpoint for direct P2P): {msg}");
                 }
                 Err(err) => {
-                    let still_valid = local.ticket.as_ref().is_some_and(|t| clock() < t.exp);
-                    if still_valid {
-                        eprintln!("core: ticket refresh failed (continuing with cached ticket): {err}");
-                    } else {
-                        eprintln!(
-                            "core: ticket refresh failed with expired ticket (starting endpoint for direct P2P; retrying cloud): {err}"
-                        );
-                    }
+                    eprintln!(
+                        "core: relay ticket fetch failed (starting endpoint for direct P2P; retrying cloud): {err}"
+                    );
                 }
             }
         }
@@ -723,19 +722,31 @@ async fn ticket_refresh_loop(network: &Arc<Network>, core: &Arc<Core>) -> Result
     let mut err_backoff = Duration::from_secs(TICKET_MIN_WAIT_SECS);
     let mut retry_delay: Option<Duration> = None;
     loop {
+        let changed = network.link_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+
         let next_hosted = {
             let view = network.lock_view();
+            let member_exp = view.state.members.get(&network.own_key()).and_then(|m| m.policy.expires_at);
             match &view.local.mode {
                 NetworkMode::Hosted { cloud_url, .. } => {
                     let exp = view.local.ticket.as_ref().map(|t| t.exp).unwrap_or(0);
-                    Some((cloud_url.clone(), exp))
+                    Some((cloud_url.clone(), exp, member_exp))
                 }
                 NetworkMode::SelfHosted { .. } => None,
             }
         };
-        let Some((cloud_url, exp)) = next_hosted else {
+        let Some((cloud_url, exp, member_exp)) = next_hosted else {
             return std::future::pending().await;
         };
+
+        // If the ticket is already capped at our member expiry, cloud cannot extend it;
+        // wait until an admin extends/clears our expiry (which fires `link_changed`).
+        if retry_delay.is_none() && member_exp.is_some_and(|m_exp| exp >= m_exp && exp > clock()) {
+            changed.await;
+            continue;
+        }
 
         let delay = retry_delay.take().unwrap_or_else(|| ticket_refresh_delay(clock(), exp));
         tokio::time::sleep(delay).await;
@@ -752,6 +763,11 @@ async fn ticket_refresh_loop(network: &Arc<Network>, core: &Arc<Core>) -> Result
 
         match client.fetch_member_ticket(&network.secret_key, &network.id_hex()).await {
             Ok(resp) => {
+                if resp.exp <= exp && exp > clock() {
+                    // Cloud returned a ticket capped at or before our current expiry; avoid reload churn.
+                    changed.await;
+                    continue;
+                }
                 let mut candidate = network.lock_view().local.clone();
                 candidate.ticket = Some(CachedTicket { token: resp.ticket, exp: resp.exp });
                 if let NetworkMode::Hosted { relays, .. } = &mut candidate.mode

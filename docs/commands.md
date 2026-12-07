@@ -264,6 +264,7 @@ Options:
       --inbound <SCOPE>   Who may connect to the invited device: everyone, nobody, or comma-separated names/keys
       --outbound <SCOPE>  Who the invited device may connect to: everyone, off, or comma-separated names/keys
       --ttl <DURATION>    Member access duration (e.g. 2h, 7d); implies --no-admin
+      --hidden            Hide the invited device from interactive pickers and client sidebars on this machine
       --list              List active pending invitations held by this core
       --cancel [<ID>]     Cancel a pending invitation by id prefix, or omit ID to cancel all pending invitations
   -h, --help              Print help
@@ -434,7 +435,7 @@ Arguments:
 Options:
       --json               JSON output even in a terminal
       --via <COMMAND>      Reach it with this command instead of ssh: it is given a shell line to run there as its last argument, like ssh (`ssh -p 2222 -i key user@ip`, `fly ssh console -a app --pty=false -C`). It must pass bytes both ways untouched and ask nothing. Needs --name. On Windows, a program and its arguments (CommandLineToArgvW split, no shell), with the remote line appended as one argument, no console window; Unix stays an sh line. WSL: --via 'wsl.exe -d Ubuntu -e sh -c' --name wsl
-      --temp               Mark it short-lived (a sandbox for a task), so clients can show it apart from machines that stay. hc treats it like any other; remove it with `hc machine rm`
+      --hidden             Hide from interactive pickers and client sidebars (e.g. short-lived sandboxes). hc treats it like any other machine; remove it with `hc machine rm`
       --install            Copy this hc there when it has none or one too old, without asking (for scripts; in a terminal you are asked)
       --name <NAME>        What to call it here (default: the target's host)
       --session <SESSION>  The hc session on that machine (default: its default)

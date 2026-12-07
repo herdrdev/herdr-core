@@ -6,9 +6,9 @@ use super::supervisor::reload;
 use super::sync;
 use super::{
     Network, NetworkAccessResult, NetworkBlockResult, NetworkBlockedMember, NetworkInviteCancelResult,
-    NetworkInviteCreateParams, NetworkInviteResult, NetworkLeaveResult, NetworkMemberView, NetworkRelaysResult,
-    NetworkRevokeResult, NetworkShadowedMember, NetworkStatusResult, SyncState, View, format_scope, is_network_machine,
-    member_views, parse_scope, random_bytes, relay_endpoints_for,
+    NetworkInviteCreateParams, NetworkInviteResult, NetworkLeaveResult, NetworkRelaysResult, NetworkRevokeResult,
+    NetworkShadowedMember, NetworkStatusResult, SyncState, View, format_scope, is_network_machine, member_views,
+    parse_scope, random_bytes, relay_endpoints_for,
 };
 use crate::machines::Machine;
 use crate::paths::{Paths, read_state};
@@ -20,6 +20,9 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+
+const DEAD_END_SCOPE_ERR: &str =
+    "cannot combine --inbound nobody and --outbound off: no device could connect in either direction";
 
 struct MigrationGuard<'a>(&'a std::sync::atomic::AtomicBool);
 
@@ -157,6 +160,9 @@ impl Network {
                 Some(raw) => parse_scope(raw, &view.local, &view.state)?,
                 None => chain::Scope::Everyone,
             };
+            if inbound == chain::Scope::Nobody && outbound == chain::Scope::Nobody {
+                return Err(RpcError::invalid_params(DEAD_END_SCOPE_ERR));
+            }
             let member_expires_at = p
                 .ttl
                 .as_deref()
@@ -188,6 +194,7 @@ impl Network {
                 outbound,
                 expires_at: member_expires_at,
                 ttl_secs: Some(sync::INVITE_TTL_SECS),
+                hidden: p.hidden,
             })
             .map_err(append_rpc_error)?;
 
@@ -336,6 +343,13 @@ impl Network {
                 Some(raw) => parse_scope(raw, &view.local, &view.state)?,
                 None => current.policy.outbound.clone(),
             };
+            if (p.inbound.is_some() || p.outbound.is_some())
+                && next_inbound == chain::Scope::Nobody
+                && next_outbound == chain::Scope::Nobody
+            {
+                return Err(RpcError::invalid_params(DEAD_END_SCOPE_ERR)
+                    .with_hint("use `hc machine rm` to revoke or `hc machine block` to block locally"));
+            }
             let next_expiry =
                 if p.no_expiry {
                     None
@@ -499,13 +513,11 @@ impl Network {
         Ok(NetworkRelaysResult { relays, rev: entry.rev })
     }
 
-    fn list_members(&self) -> Vec<NetworkMemberView> {
-        let view = self.lock_view();
-        member_views(&view.local, &view.state, &view.peer_cores, self.endpoint.id())
-    }
-
     pub(crate) fn merge_machine_views(&self, machines: &mut Vec<crate::remote::MachineView>) {
-        let members = self.list_members();
+        let (members, hidden) = {
+            let view = self.lock_view();
+            (member_views(&view.local, &view.state, &view.peer_cores, self.endpoint.id()), view.local.hidden.clone())
+        };
         let mut represented = BTreeSet::new();
         let mut shadowed_cores = BTreeSet::new();
         for view in machines.iter_mut() {
@@ -539,7 +551,7 @@ impl Network {
                     name: member.name,
                     target,
                     via: false,
-                    temporary: member.expires_at.is_some(),
+                    temporary: member.key.parse::<EndpointId>().ok().is_some_and(|k| hidden.contains(&k)),
                     session: None,
                     id,
                     host: String::new(),

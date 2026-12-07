@@ -2317,6 +2317,14 @@
           }
         },
         {
+          "name": "hidden",
+          "required": false,
+          "schema": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        {
           "name": "inbound",
           "required": false,
           "schema": {
@@ -5114,12 +5122,12 @@
           }
         },
         {
-          "description": "Mark it short-lived (a sandbox for a task), so clients can show it apart\nfrom machines that stay. hc treats it like any other; remove it with\n`hc machine rm`.",
+          "description": "Hide from interactive pickers and client sidebars (e.g. short-lived\nsandboxes). hc treats it like any other machine; remove it with\n`hc machine rm`.",
           "name": "temporary",
           "required": false,
           "schema": {
             "default": false,
-            "description": "Mark it short-lived (a sandbox for a task), so clients can show it apart\nfrom machines that stay. hc treats it like any other; remove it with\n`hc machine rm`.",
+            "description": "Hide from interactive pickers and client sidebars (e.g. short-lived\nsandboxes). hc treats it like any other machine; remove it with\n`hc machine rm`.",
             "type": "boolean"
           }
         },

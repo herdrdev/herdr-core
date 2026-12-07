@@ -31,8 +31,11 @@ pub(super) struct InviteArgs {
     /// Member access duration (e.g. 2h, 7d); implies --no-admin.
     #[arg(long, value_name = "DURATION")]
     pub ttl: Option<String>,
+    /// Hide the invited device from interactive pickers and client sidebars on this machine.
+    #[arg(long, alias = "temp")]
+    pub hidden: bool,
     /// List active pending invitations held by this core.
-    #[arg(long, conflicts_with_all = ["cancel", "admin", "no_admin", "inbound", "outbound", "ttl"])]
+    #[arg(long, conflicts_with_all = ["cancel", "admin", "no_admin", "inbound", "outbound", "ttl", "hidden"])]
     pub list: bool,
     /// Cancel a pending invitation by id prefix, or omit ID to cancel all pending invitations.
     #[arg(
@@ -40,7 +43,7 @@ pub(super) struct InviteArgs {
         value_name = "ID",
         num_args = 0..=1,
         default_missing_value = "",
-        conflicts_with_all = ["list", "admin", "no_admin", "inbound", "outbound", "ttl"]
+        conflicts_with_all = ["list", "admin", "no_admin", "inbound", "outbound", "ttl", "hidden"]
     )]
     pub cancel: Option<String>,
 }
@@ -206,7 +209,13 @@ pub(super) fn invite(
     } else {
         None
     };
-    let params = NetworkInviteCreateParams { admin, inbound: args.inbound, outbound: args.outbound, ttl: args.ttl };
+    let params = NetworkInviteCreateParams {
+        admin,
+        inbound: args.inbound,
+        outbound: args.outbound,
+        ttl: args.ttl,
+        hidden: args.hidden,
+    };
     let r = call("network.invite.create", to(&params))?;
     Ok(Out { human: format_invite_created(&r, tty_size), json: r })
 }
