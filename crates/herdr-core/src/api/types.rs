@@ -357,6 +357,7 @@ pub struct RunParams {
     #[serde(default)]
     pub rm: bool,
     /// Recover a lost terminal in place using its OSC 7577 resume command, if available, or a shell.
+    /// On Unix, a kept terminal starts a shell if its program dies from SIGKILL.
     #[arg(long)]
     #[serde(default)]
     pub keep: bool,

@@ -506,7 +506,7 @@ Options:
       --no-notify          Don't type notes about it into its parent
       --outlive-parent     Keep it running when its parent's program ends (by default it ends too)
       --rm                 Remove it right after it exits (once a waiting parent has the exit code)
-      --keep               Recover a lost terminal in place using its OSC 7577 resume command, if available, or a shell
+      --keep               Recover a lost terminal in place using its OSC 7577 resume command, if available, or a shell. On Unix, a kept terminal starts a shell if its program dies from SIGKILL
       --bg                 Start it and come back at once (a server, several workers)
       --timeout <TIMEOUT>  Seconds before a wait checks in, leaving it running (default: config `wait_timeout`, else 180)
   -h, --help               Print help
