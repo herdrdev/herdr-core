@@ -712,6 +712,15 @@ impl Network {
     }
 }
 
+pub(super) fn hosted_qad_port(url: &str) -> Option<u16> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split('/').next()?;
+    let host_port =
+        authority.strip_prefix('[').and_then(|s| s.split_once(']').map(|(_, tail)| tail)).unwrap_or(authority);
+    let port = host_port.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()).unwrap_or(443);
+    (port != 0).then_some(port)
+}
+
 pub(super) fn relay_endpoints_for(mode: &store::NetworkMode, state: &chain::NetworkState) -> Vec<chain::RelayEndpoint> {
     match mode {
         // Hosted mode strictly uses cloud-supplied relay inventory, never chain SetRelays.
@@ -721,7 +730,12 @@ pub(super) fn relay_endpoints_for(mode: &store::NetworkMode, state: &chain::Netw
             } else {
                 relays.clone()
             };
-            urls.into_iter().map(|url| chain::RelayEndpoint { url, qad_port: None, ca_sha256: None }).collect()
+            urls.into_iter()
+                .map(|url| {
+                    let qad_port = hosted_qad_port(&url);
+                    chain::RelayEndpoint { url, qad_port, ca_sha256: None }
+                })
+                .collect()
         }
         store::NetworkMode::SelfHosted { .. } => state.relays.clone(),
     }
@@ -789,7 +803,11 @@ mod tests {
             cloud_url: DEFAULT_CLOUD_URL.into(),
             relays: vec!["https://relay-eu1.herdr.dev".into()],
         };
-        assert_eq!(relay_endpoints_for(&hosted, &state)[0].url, "https://relay-eu1.herdr.dev");
+        let hosted_eps = relay_endpoints_for(&hosted, &state);
+        assert_eq!(hosted_eps[0].url, "https://relay-eu1.herdr.dev");
+        assert_eq!(hosted_eps[0].qad_port, Some(443));
+        assert_eq!(hosted_qad_port("http://127.0.0.1:8080"), None);
+        assert_eq!(hosted_qad_port("https://[::1]:8443"), Some(8443));
 
         let hosted_empty = store::NetworkMode::Hosted { cloud_url: DEFAULT_CLOUD_URL.into(), relays: vec![] };
         assert_eq!(relay_endpoints_for(&hosted_empty, &state).len(), DEFAULT_PUBLIC_RELAYS.len());

@@ -298,12 +298,10 @@ pub(crate) async fn join_network(
             for url in ordered_hosted_join_relays(&invite, &boot_relays) {
                 let spec = match invite.relays.iter().find(|r| r.url == url) {
                     Some(ep) => RelayConfigSpec::from_endpoint(ep, Some(boot_ticket.token.clone()))?,
-                    None => RelayConfigSpec {
-                        url,
-                        qad_port: None,
-                        ca_sha256: None,
-                        auth_token: Some(boot_ticket.token.clone()),
-                    },
+                    None => {
+                        let qad_port = super::hosted_qad_port(&url);
+                        RelayConfigSpec { url, qad_port, ca_sha256: None, auth_token: Some(boot_ticket.token.clone()) }
+                    }
                 };
                 specs.push(spec);
             }
