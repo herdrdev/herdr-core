@@ -327,6 +327,15 @@ pub(crate) fn relay_url(raw: &str) -> io::Result<iroh::RelayUrl> {
     relay_url_from_parts(scheme, &bare_host, port, &path)
 }
 
+pub(crate) fn relay_config(spec: &RelayConfigSpec) -> io::Result<iroh::RelayConfig> {
+    let mut cfg = iroh::RelayConfig::from(relay_url(&spec.url)?);
+    cfg.quic = spec.qad_port.map(iroh_relay::RelayQuicConfig::new);
+    if let Some(token) = &spec.auth_token {
+        cfg = cfg.with_auth_token(token.clone());
+    }
+    Ok(cfg)
+}
+
 pub(crate) async fn endpoint(
     key: SecretKey,
     alpns: &[&[u8]],
@@ -356,7 +365,7 @@ pub(crate) async fn endpoint(
         let mut pins = BTreeMap::new();
         let mut effective_proxy: Option<Option<String>> = None;
         for spec in relays {
-            let (scheme, bare_host, port, path) = parse_relay_parts(&spec.url)?;
+            let (scheme, bare_host, port, _path) = parse_relay_parts(&spec.url)?;
             let effective_port = port.unwrap_or(if scheme == "https" { 443 } else { 80 });
             let relay_proxy =
                 super::proxy::for_target(scheme == "https", &bare_host, effective_port)?.map(|p| p.raw_url);
@@ -375,12 +384,7 @@ pub(crate) async fn endpoint(
                     return Err(invalid_input("conflicting ca_sha256 pins for relay host"));
                 }
             }
-            let mut cfg = iroh::RelayConfig::from(relay_url_from_parts(scheme, &bare_host, port, &path)?);
-            cfg.quic = spec.qad_port.map(iroh_relay::RelayQuicConfig::new);
-            if let Some(token) = &spec.auth_token {
-                cfg = cfg.with_auth_token(token.clone());
-            }
-            configs.push(cfg);
+            configs.push(relay_config(spec)?);
         }
         let mut b =
             builder.relay_mode(RelayMode::Custom(RelayMap::from_iter(configs))).ca_tls_config(ca_tls_config(pins));

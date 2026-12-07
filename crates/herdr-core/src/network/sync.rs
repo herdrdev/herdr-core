@@ -76,6 +76,8 @@ pub(super) enum SyncMsg {
         core_info: Option<CoreInfo>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         hints: Vec<SocketAddr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        home_relay: Option<String>,
     },
     PushEntries {
         network_id: [u8; 32],
@@ -269,10 +271,6 @@ fn live_client_sync(conns: &[WeakConnectionHandle]) -> Option<Connection> {
     conns.iter().filter_map(|w| w.upgrade()).find(|c| c.close_reason().is_none() && c.side().is_client())
 }
 
-fn has_live_sync(conns: &[WeakConnectionHandle]) -> bool {
-    conns.iter().any(|w| w.upgrade().is_some_and(|c| c.close_reason().is_none()))
-}
-
 fn track_sync_conn(view: &mut View, peer: EndpointId, conn: &Connection, replace_client: bool) -> bool {
     let slot = view.sync_conns.entry(peer).or_default();
     prune_sync_conns(slot);
@@ -315,6 +313,23 @@ fn filter_hints(raw: Vec<SocketAddr>, allow_loopback: bool) -> Vec<SocketAddr> {
     hints.dedup();
     hints.truncate(MAX_HINTS);
     hints
+}
+
+fn select_peer_relays(
+    urls: &[iroh::RelayUrl],
+    saved: Option<&str>,
+    own_home: Option<&iroh::RelayUrl>,
+    all_relays: bool,
+) -> (Vec<iroh::RelayUrl>, bool) {
+    let preferred = if all_relays {
+        None
+    } else {
+        saved
+            .and_then(|s| urls.iter().find(|u| u.as_str() == s))
+            .cloned()
+            .or_else(|| own_home.and_then(|own| urls.iter().find(|u| u.as_str() == own.as_str())).cloned())
+    };
+    if let Some(relay) = preferred { (vec![relay], urls.len() > 1) } else { (urls.to_vec(), false) }
 }
 
 impl Network {
@@ -382,9 +397,25 @@ impl Network {
         !self.live_invites(chain::clock()).is_empty()
     }
 
-    fn peer_endpoint_addr(&self, view: &View, peer_key: EndpointId) -> EndpointAddr {
+    /// Builds a peer's `EndpointAddr`. When `all_relays` is false, prefers the peer's
+    /// validated last-known home relay, or our own current home relay on first contact
+    /// (avoiding cross-region fan-out). Returns `(addr, used_targeted_relay)`.
+    pub(super) fn peer_endpoint_addr(
+        &self,
+        view: &View,
+        peer_key: EndpointId,
+        all_relays: bool,
+    ) -> (EndpointAddr, bool) {
         let mut addr = EndpointAddr::new(peer_key);
-        for url in self.relay_urls(view) {
+        let urls = self.relay_urls(view);
+        let own_home = self.endpoint.addr().relay_urls().next().cloned();
+        let (relays, targeted) = select_peer_relays(
+            &urls,
+            view.peer_relays.get(&peer_key).map(String::as_str),
+            own_home.as_ref(),
+            all_relays,
+        );
+        for url in relays {
             addr = addr.with_relay_url(url);
         }
         let allow_lo = allow_loopback_hints(&self.relay_endpoints(view));
@@ -395,7 +426,41 @@ impl Network {
                 }
             }
         }
-        addr
+        (addr, targeted)
+    }
+
+    pub(super) fn clear_peer_relay(&self, peer_key: EndpointId) {
+        self.lock_view().peer_relays.remove(&peer_key);
+    }
+
+    /// Dials `key` via its targeted relay first, falling back to all configured relays once on
+    /// non-fatal failure when `allow_fallback` is true. Clears any stale saved relay on fallback success.
+    pub(super) async fn connect_with_fallback<T, F, Fut>(
+        &self,
+        key: EndpointId,
+        allow_fallback: bool,
+        slow_timeout: Duration,
+        mut dial: F,
+    ) -> Result<io::Result<T>, tokio::time::error::Elapsed>
+    where
+        F: FnMut(EndpointAddr) -> Fut,
+        Fut: std::future::Future<Output = io::Result<T>>,
+    {
+        let (addr, targeted) = self.peer_endpoint_addr(&self.lock_view(), key, false);
+        let first_timeout = if targeted && allow_fallback { Duration::from_secs(5) } else { slow_timeout };
+        match tokio::time::timeout(first_timeout, dial(addr)).await {
+            Ok(Ok(conn)) => Ok(Ok(conn)),
+            Ok(Err(e)) if e.kind() == io::ErrorKind::PermissionDenied || net::dial_kx_mismatch(&e) => Ok(Err(e)),
+            _ if targeted && allow_fallback => {
+                let fallback_addr = self.peer_endpoint_addr(&self.lock_view(), key, true).0;
+                let res = tokio::time::timeout(Duration::from_secs(5), dial(fallback_addr)).await;
+                if matches!(res, Ok(Ok(_))) {
+                    self.clear_peer_relay(key);
+                }
+                res
+            }
+            other => other,
+        }
     }
 
     fn build_hello(&self, core: &Core, peer: EndpointId) -> SyncMsg {
@@ -411,6 +476,7 @@ impl Network {
                 share,
             )
         };
+        let home_relay = self.endpoint.addr().relay_urls().next().map(ToString::to_string);
         SyncMsg::Hello {
             network_id: self.network_id,
             rev,
@@ -418,6 +484,7 @@ impl Network {
             name: chain::valid_member_name(&name).then_some(name),
             core_info: share_terminal.then(|| core.info.clone()),
             hints: if share_terminal { filter_hints(self.own_hints(allow_lo), allow_lo) } else { Vec::new() },
+            home_relay,
         }
     }
 
@@ -455,9 +522,8 @@ impl Network {
                             if *target != self.endpoint.id() =>
                         {
                             let view = self.lock_view();
-                            let was_live = view.shared.get(target).is_some_and(|s| s.is_live())
-                                || view.sync_conns.get(target).is_some_and(|c| has_live_sync(c));
-                            Some((*target, self.peer_endpoint_addr(&view, *target), was_live))
+                            let was_live = view.peer_live(*target);
+                            Some((*target, self.peer_endpoint_addr(&view, *target, true).0, was_live))
                         }
                         _ => None,
                     };
@@ -580,6 +646,8 @@ impl Network {
                     let view_mut = &mut *view;
                     view_mut.peer_cores.retain(|k, _| view_mut.state.members.contains_key(k));
                     view_mut.hints.retain(|k, _| view_mut.state.members.contains_key(k));
+                    view_mut.peer_relays.retain(|k, _| view_mut.state.members.contains_key(k));
+                    view_mut.peer_wake.retain(|k, _| view_mut.state.members.contains_key(k));
                     if own_removed {
                         self.set_sync(SyncState::Removed);
                     }
@@ -660,9 +728,11 @@ impl Network {
                 break;
             }
             let reply = match msg {
-                SyncMsg::Hello { network_id, rev, head_hash, name, core_info, hints } => {
+                SyncMsg::Hello { network_id, rev, head_hash, name, core_info, hints, home_relay } => {
                     match self
-                        .process_peer_hello(&core, remote, network_id, rev, head_hash, name, core_info, hints)
+                        .process_peer_hello(
+                            &core, remote, network_id, rev, head_hash, name, core_info, hints, home_relay,
+                        )
                         .await
                     {
                         Ok(()) => self.build_hello(&core, remote),
@@ -708,12 +778,13 @@ impl Network {
         name: Option<String>,
         core_info: Option<CoreInfo>,
         hints: Vec<SocketAddr>,
+        home_relay: Option<String>,
     ) -> Result<(), String> {
         if network_id != self.network_id {
             return Err("network_id mismatch".into());
         }
         let me = self.endpoint.id();
-        let (hints_to_save, trigger_poll) = {
+        let (hints_to_save, relays_to_save, trigger_poll, should_wake) = {
             let mut view = self.lock_view();
             if !view.can_sync_peer(me, remote) {
                 return Err("network access denied".into());
@@ -726,13 +797,24 @@ impl Network {
                     view.hints.insert(remote, f);
                     view.hints.clone()
                 });
+            let relays_to_save = home_relay
+                .filter(|raw| self.relay_urls(&view).iter().any(|u| u.as_str() == raw.as_str()))
+                .filter(|url| view.peer_relays.get(&remote) != Some(url))
+                .map(|url| {
+                    view.peer_relays.insert(remote, url);
+                    view.peer_relays.clone()
+                });
             let trigger_poll =
                 peer_rev > view.state.rev || (peer_rev == view.state.rev && peer_head_hash != view.state.head_hash);
-            (hints_to_save, trigger_poll)
+            let should_wake = view.trusts(me, remote, true) && !view.shared.get(&remote).is_some_and(|s| s.is_live());
+            (hints_to_save, relays_to_save, trigger_poll, should_wake)
         };
         let (name_added, core_changed) = self.record_peer_identity(core, remote, name.as_deref(), core_info.as_ref());
         if name_added || core_changed {
             self.reconcile(core, self.lock_view());
+        }
+        if should_wake {
+            self.wake_peer_key(remote);
         }
         if trigger_poll {
             self.poll_now.notify_one();
@@ -740,54 +822,65 @@ impl Network {
         if name_added {
             let _ = self.persist_view(core).await;
         }
+        if let Some(relays) = relays_to_save {
+            let _ = store::save_peer_relays(&core.paths, &relays);
+        }
         if let Some(hints) = hints_to_save {
             let _ = store::save_hints(&core.paths, &hints);
         }
         Ok(())
     }
 
-    pub(super) async fn sync_peer(&self, core: &Arc<Core>, peer_key: EndpointId) {
+    pub(super) async fn sync_peer(&self, core: &Arc<Core>, peer_key: EndpointId, allow_fallback: bool) {
         let me = self.endpoint.id();
         if peer_key == me {
             return;
         }
-        let (existing_conn, addr) = {
+        let existing_conn = {
             let view = self.lock_view();
             if !view.can_sync_peer(me, peer_key) {
                 return;
             }
-            let conn = view.sync_conns.get(&peer_key).and_then(|c| live_client_sync(c));
-            (conn, self.peer_endpoint_addr(&view, peer_key))
+            view.sync_conns.get(&peer_key).and_then(|c| live_client_sync(c))
         };
 
         let conn = match existing_conn {
             Some(conn) => conn,
-            None => match tokio::time::timeout(SYNC_TIMEOUT, self.endpoint.connect(addr, NET_SYNC_ALPN)).await {
-                Ok(Ok(conn)) => {
-                    let mut view = self.lock_view();
-                    if !view.can_sync_peer(me, peer_key) {
-                        conn.close(2u32.into(), b"network access denied");
+            None => {
+                let dial = self
+                    .connect_with_fallback(peer_key, allow_fallback, SYNC_TIMEOUT, |addr| async move {
+                        self.endpoint.connect(addr, NET_SYNC_ALPN).await.map_err(io::Error::other)
+                    })
+                    .await;
+                match dial {
+                    Ok(Ok(conn)) => {
+                        let mut view = self.lock_view();
+                        if !view.can_sync_peer(me, peer_key) {
+                            conn.close(2u32.into(), b"network access denied");
+                            return;
+                        }
+                        track_sync_conn(&mut view, peer_key, &conn, true);
+                        conn
+                    }
+                    Ok(Err(err)) => {
+                        if net::dial_kx_mismatch(&err) {
+                            net::log_kx_mismatch();
+                            self.set_sync(SyncState::KxMismatch);
+                        }
                         return;
                     }
-                    track_sync_conn(&mut view, peer_key, &conn, true);
-                    conn
+                    Err(_) => return,
                 }
-                Ok(Err(err)) => {
-                    if net::dial_kx_mismatch(&io::Error::other(err)) {
-                        net::log_kx_mismatch();
-                        self.set_sync(SyncState::KxMismatch);
-                    }
-                    return;
-                }
-                Err(_) => return,
-            },
+            }
         };
 
         let hello = self.build_hello(core, peer_key);
-        if let Ok(SyncMsg::Hello { network_id, rev, head_hash, name, core_info, hints }) =
+        if let Ok(SyncMsg::Hello { network_id, rev, head_hash, name, core_info, hints, home_relay }) =
             exchange_frame(&conn, &hello, SYNC_TIMEOUT, MAX_SYNC_FRAME).await
         {
-            let _ = self.process_peer_hello(core, peer_key, network_id, rev, head_hash, name, core_info, hints).await;
+            let _ = self
+                .process_peer_hello(core, peer_key, network_id, rev, head_hash, name, core_info, hints, home_relay)
+                .await;
         }
     }
 
@@ -814,7 +907,7 @@ impl Network {
             }
             for (&p, s) in &view.shared {
                 if !active.contains_key(&p) && s.is_live() && view.can_sync_peer(me, p) {
-                    dial.insert(p, self.peer_endpoint_addr(&view, p));
+                    dial.insert(p, self.peer_endpoint_addr(&view, p, false).0);
                 }
             }
             if let Some((target, addr, was_live)) = extra_target
@@ -834,7 +927,7 @@ impl Network {
                     && view.can_sync_peer(me, p)
                     && bg.len() < MAX_BACKGROUND_PUSHES
                 {
-                    bg.push(self.peer_endpoint_addr(&view, p));
+                    bg.push(self.peer_endpoint_addr(&view, p, false).0);
                 }
             }
             (active, dial, bg)
@@ -1045,5 +1138,26 @@ mod tests {
             }
             _ => panic!("expected Equivocated outcome"),
         }
+    }
+
+    #[test]
+    fn select_peer_relays_targets_saved_or_own_home_and_rejects_untrusted() {
+        let eu = net::relay_url("https://relay-eu1.herdr.dev").unwrap();
+        let us = net::relay_url("https://relay-us1.herdr.dev").unwrap();
+        let urls = vec![eu.clone(), us.clone()];
+
+        // Known allowlisted peer home relay is targeted exclusively.
+        assert_eq!(select_peer_relays(&urls, Some(us.as_str()), Some(&eu), false), (vec![us.clone()], true));
+        // Untrusted / removed saved relay falls back to our own home relay.
+        assert_eq!(select_peer_relays(&urls, Some("https://evil.example"), Some(&eu), false), (vec![eu.clone()], true));
+        // First contact without a saved relay targets our own home relay first.
+        assert_eq!(select_peer_relays(&urls, None, Some(&eu), false), (vec![eu.clone()], true));
+        // Explicit fallback returns the full allowlisted relay list.
+        assert_eq!(select_peer_relays(&urls, Some(us.as_str()), Some(&eu), true), (urls.clone(), false));
+        // Single-relay networks never mark a dial as targeted (no fallback needed).
+        assert_eq!(
+            select_peer_relays(std::slice::from_ref(&eu), Some(eu.as_str()), Some(&eu), false),
+            (vec![eu], false)
+        );
     }
 }

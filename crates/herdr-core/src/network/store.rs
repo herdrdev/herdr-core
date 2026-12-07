@@ -11,6 +11,7 @@ use std::time::Duration;
 pub const LOCAL_NETWORK_VERSION: u8 = 1;
 
 pub type Hints = BTreeMap<EndpointId, Vec<SocketAddr>>;
+pub type PeerRelays = BTreeMap<EndpointId, String>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -252,6 +253,10 @@ pub fn hints_path(paths: &Paths) -> PathBuf {
     paths.state.join("network-hints.json")
 }
 
+pub fn peer_relays_path(paths: &Paths) -> PathBuf {
+    paths.state.join("network-peer-relays.json")
+}
+
 pub fn udp_path(paths: &Paths) -> PathBuf {
     paths.state.join("network-udp.json")
 }
@@ -351,6 +356,15 @@ pub fn load_hints(paths: &Paths) -> Hints {
 pub fn save_hints(paths: &Paths, hints: &Hints) -> io::Result<()> {
     crate::platform::private_dir(&paths.state)?;
     write_secret_nosync(&hints_path(paths), &serde_json::to_vec(hints)?)
+}
+
+pub fn load_peer_relays(paths: &Paths) -> PeerRelays {
+    read_state(&peer_relays_path(paths)).unwrap_or_default()
+}
+
+pub fn save_peer_relays(paths: &Paths, relays: &PeerRelays) -> io::Result<()> {
+    crate::platform::private_dir(&paths.state)?;
+    write_secret_nosync(&peer_relays_path(paths), &serde_json::to_vec(relays)?)
 }
 
 pub fn load_ports(paths: &Paths) -> Ports {

@@ -442,14 +442,44 @@ impl Network {
         }
     }
 
-    pub async fn wait_for_peer_link(&self, target: &str) {
-        let Ok(key) = target.strip_prefix(super::TARGET).unwrap_or_default().parse::<EndpointId>() else {
+    pub(crate) fn peer_link_token(&self, target: &str) -> (Option<u64>, u64) {
+        let Some(key) = super::peer_key(target) else {
+            return (None, 0);
+        };
+        let view = self.lock_view();
+        (shared_entry(&view, key).map(|(id, _)| id), view.peer_wake.get(&key).copied().unwrap_or(0))
+    }
+
+    pub async fn wait_for_peer_link(&self, target: &str, since: (Option<u64>, u64)) {
+        let Some(key) = super::peer_key(target) else {
             std::future::pending::<()>().await;
             return;
         };
-        let current = shared_entry(&self.lock_view(), key).map(|(id, _)| id);
-        if self.wait_for_shared_conn(key, current).await.is_err() {
-            std::future::pending::<()>().await;
+        let me = self.endpoint.id();
+        let (current_shared, current_wake) = since;
+        loop {
+            let changed = self.link_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let ready = {
+                let view = self.lock_view();
+                if !view.trusts(me, key, true) {
+                    None
+                } else {
+                    Some(
+                        shared_entry(&view, key).is_some_and(|(id, _)| Some(id) != current_shared)
+                            || view.peer_wake.get(&key).copied().unwrap_or(0) != current_wake,
+                    )
+                }
+            };
+            match ready {
+                None => {
+                    std::future::pending::<()>().await;
+                    return;
+                }
+                Some(true) => return,
+                Some(false) => changed.await,
+            }
         }
     }
 
@@ -486,6 +516,10 @@ impl Network {
             };
             if self.share(core, &conn, true).await? {
                 tokio::spawn(self.clone().serve_shared(core.clone(), conn.clone()));
+                if self.lock_view().can_sync_peer(me, key) {
+                    let (net, c) = (self.clone(), core.clone());
+                    tokio::spawn(async move { net.sync_peer(&c, key, true).await });
+                }
                 return Ok(conn);
             }
         }
@@ -761,10 +795,12 @@ mod tests {
             local,
             state,
             hints: BTreeMap::new(),
+            peer_relays: BTreeMap::new(),
             peer_cores: BTreeMap::new(),
             lines: vec![Line { conn: shared.weak_handle(), outgoing: true, policy, ended: Arc::downgrade(&ended) }],
             shared: BTreeMap::new(),
             sync_conns: BTreeMap::from([(ep_b.id(), vec![sync1.weak_handle(), sync2.weak_handle()])]),
+            peer_wake: BTreeMap::new(),
             next_shared_id: 0,
         };
         insert_shared(&mut view, ep_a.id(), ep_b.id(), &shared, [1u8; 32]);

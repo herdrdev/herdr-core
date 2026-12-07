@@ -313,30 +313,38 @@ pub async fn dialed(core: &Core, id: &str) {
 /// The open line to `m` (waiting while it is first dialed), or why there is none.
 pub(super) async fn line(core: &Core, m: &Machine) -> Result<Arc<Line>, RpcError> {
     dialed(core, &m.id).await;
-    let st = core.lock();
-    match st.lines.get(&m.id) {
-        Some(LineState::Connected(line)) => Ok(line.clone()),
-        Some(LineState::NeedsLogin { .. }) => Err(RpcError::new(
-            "unavailable",
-            format!("{} needs a login typed by a person", m.name),
-            if cfg!(windows) {
-                format!("set up its SSH keys, then: hc machine login {}", m.name)
-            } else {
-                format!("in a terminal: hc machine login {}", m.name)
-            },
-        )),
-        Some(LineState::NeedsUpdate { .. }) => Err(RpcError::new(
-            "needs_update",
-            format!("{}'s hc speaks another protocol generation", m.name),
-            crate::machines::update_hint(&m.name, m.is_network()),
-        )),
-        Some(LineState::Unreachable { why, .. }) => Err(RpcError::new(
-            "unavailable",
-            format!("{} is unreachable: {why}", m.name),
-            "hc machine ls shows when it comes back",
-        )),
-        _ => Err(RpcError::new("unavailable", format!("still connecting to {}", m.name), "try again in a moment")),
+    let (result, wake_network) = {
+        let st = core.lock();
+        let wake = m.is_network() && matches!(st.lines.get(&m.id), Some(LineState::Unreachable { .. }));
+        let res = match st.lines.get(&m.id) {
+            Some(LineState::Connected(line)) => Ok(line.clone()),
+            Some(LineState::NeedsLogin { .. }) => Err(RpcError::new(
+                "unavailable",
+                format!("{} needs a login typed by a person", m.name),
+                if cfg!(windows) {
+                    format!("set up its SSH keys, then: hc machine login {}", m.name)
+                } else {
+                    format!("in a terminal: hc machine login {}", m.name)
+                },
+            )),
+            Some(LineState::NeedsUpdate { .. }) => Err(RpcError::new(
+                "needs_update",
+                format!("{}'s hc speaks another protocol generation", m.name),
+                crate::machines::update_hint(&m.name, m.is_network()),
+            )),
+            Some(LineState::Unreachable { why, .. }) => Err(RpcError::new(
+                "unavailable",
+                format!("{} is unreachable: {why}", m.name),
+                "hc machine ls shows when it comes back",
+            )),
+            _ => Err(RpcError::new("unavailable", format!("still connecting to {}", m.name), "try again in a moment")),
+        };
+        (res, wake)
+    };
+    if wake_network && let Some(network) = core.network() {
+        network.wake_peer(&m.target);
     }
+    result
 }
 
 /// Sends a call to `m` and returns the reply with addresses as this core sees them.

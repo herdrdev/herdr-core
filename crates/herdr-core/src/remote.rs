@@ -283,8 +283,30 @@ pub fn view(st: &State, m: &Machine) -> MachineView {
     }
 }
 
+const NETWORK_RECONNECT_MAX: Duration = Duration::from_secs(300);
+const NETWORK_RECONNECT_JITTER_MS: u64 = 60_000;
+const NETWORK_FALLBACK_INTERVAL: u32 = 6;
+
+fn reconnect_max_override() -> Option<Duration> {
+    std::env::var("HC_RECONNECT_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis)
+}
+
 fn reconnect_max() -> Duration {
-    Duration::from_millis(std::env::var("HC_RECONNECT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(30_000))
+    reconnect_max_override().unwrap_or(Duration::from_secs(30))
+}
+
+fn next_network_backoff(current: Duration) -> Duration {
+    if let Some(cap) = reconnect_max_override() {
+        return (current * 2).min(cap);
+    }
+    let next = (current * 4).min(NETWORK_RECONNECT_MAX);
+    if next >= NETWORK_RECONNECT_MAX {
+        let mut b = [0u8; 8];
+        let _ = aws_lc_rs::rand::fill(&mut b);
+        next + Duration::from_millis(u64::from_le_bytes(b) % NETWORK_RECONNECT_JITTER_MS)
+    } else {
+        next
+    }
 }
 
 /// Keeps the line to every added machine up.
@@ -329,6 +351,7 @@ pub fn forget(core: &Core, st: &mut State, id: &str) {
 async fn supervise(core: Arc<Core>, mut id: String) {
     let mut backoff = Duration::from_millis(250);
     let mut login_backoff = Duration::ZERO;
+    let mut attempt = 0u32;
     let mut net_target: Option<String> = None;
     loop {
         let Some(mut m) = core
@@ -362,9 +385,13 @@ async fn supervise(core: Arc<Core>, mut id: String) {
             core.changed.notify_waiters();
         };
         let hello = json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::FEATURES});
+        let network_before_dial = m.is_network().then(|| core.network()).flatten();
+        let wake_token = network_before_dial.as_ref().map_or((None, 0), |n| n.peer_link_token(&m.target));
+        let allow_fallback =
+            attempt == 0 || (backoff >= NETWORK_RECONNECT_MAX && attempt.is_multiple_of(NETWORK_FALLBACK_INTERVAL));
         let dialed = if m.is_network() {
-            match core.network() {
-                Some(network) => network.dial(&core, &m, hello).await,
+            match &network_before_dial {
+                Some(network) => network.dial(&core, &m, hello, allow_fallback).await,
                 None => Err(RpcError::new("unavailable", "network is unavailable", "see core.log")),
             }
         } else {
@@ -399,6 +426,7 @@ async fn supervise(core: Arc<Core>, mut id: String) {
                     }
                 }
                 hold(&core, &m, d).await;
+                attempt = 0;
                 // Dial again at once: most drops are a restart there. Calls meanwhile
                 // wait for that dial instead of failing; only a failed one is "down".
                 core.lock().lines.insert(id.clone(), LineState::Connecting);
@@ -423,15 +451,21 @@ async fn supervise(core: Arc<Core>, mut id: String) {
         let network = m.is_network().then(|| core.network()).flatten();
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {
-                backoff = (backoff * 2).min(reconnect_max());
+                if m.is_network() {
+                    backoff = next_network_backoff(backoff);
+                    attempt = attempt.wrapping_add(1).max(1);
+                } else {
+                    backoff = (backoff * 2).min(reconnect_max());
+                }
             }
             _ = async {
                 match &network {
-                    Some(network) => network.wait_for_peer_link(&m.target).await,
+                    Some(network) => network.wait_for_peer_link(&m.target, wake_token).await,
                     None => std::future::pending::<()>().await,
                 }
             } => {
                 backoff = Duration::from_millis(250);
+                attempt = 0;
             }
         }
     }

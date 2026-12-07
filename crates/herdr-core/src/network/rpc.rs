@@ -724,7 +724,7 @@ fn leave_local(paths: &Paths) -> io::Result<NetworkLeaveResult> {
     let deleted_join = store::remove_if_exists(&store::pending_join_path(paths))?;
     let deleted_login = store::remove_if_exists(&store::pending_login_path(paths))?;
     let deleted_claim = store::remove_if_exists(&store::pending_claim_path(paths))?;
-    for path in [store::hints_path(paths), store::udp_path(paths)] {
+    for path in [store::hints_path(paths), store::peer_relays_path(paths), store::udp_path(paths)] {
         store::remove_if_exists(&path)?;
     }
     let left = deleted_network || deleted_join || deleted_login || deleted_claim;

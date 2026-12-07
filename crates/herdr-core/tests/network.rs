@@ -236,12 +236,15 @@ impl AccessControl for HostedRelayAccess {
 struct HostedRelay {
     url: String,
     admitted_peers: Arc<Mutex<BTreeSet<EndpointId>>>,
+    relay: RelayService,
+    handle: tokio::runtime::Handle,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for HostedRelay {
     fn drop(&mut self) {
         self.task.abort();
+        self.handle.block_on(self.relay.shutdown());
     }
 }
 
@@ -249,7 +252,7 @@ impl HostedRelay {
     fn start(handle: &tokio::runtime::Handle, verifier: EndpointId) -> Self {
         let admitted_peers = Arc::new(Mutex::new(BTreeSet::new()));
         let access = Arc::new(HostedRelayAccess { verifier, admitted_peers: admitted_peers.clone() });
-        let (addr, task) = handle.block_on(async move {
+        let (addr, relay, task) = handle.block_on(async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let relay = RelayService::new(
@@ -260,17 +263,18 @@ impl HostedRelay {
                 access,
                 Arc::new(Metrics::default()),
             );
+            let accept_relay = relay.clone();
             let task = tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
-                    let relay = relay.clone();
+                    let relay = accept_relay.clone();
                     tokio::spawn(serve_relay_conn(TokioIo::new(MaybeTlsStream::Plain(stream)), relay, |_| async {
                         empty_resp(StatusCode::NOT_FOUND)
                     }));
                 }
             });
-            (addr, task)
+            (addr, relay, task)
         });
-        Self { url: format!("http://{addr}"), admitted_peers, task }
+        Self { url: format!("http://{addr}"), admitted_peers, relay, handle: handle.clone(), task }
     }
 
     fn admitted_peer_count(&self) -> usize {
@@ -288,7 +292,7 @@ struct PendingDeviceLogin {
 }
 
 struct CloudState {
-    relay_url: String,
+    relays: Vec<String>,
     ticket_signer: SecretKey,
     networks: BTreeMap<[u8; 32], (Vec<ChainEntry>, NetworkState)>,
     pending_logins: BTreeMap<String, PendingDeviceLogin>,
@@ -316,8 +320,12 @@ impl Drop for MockCloud {
 
 impl MockCloud {
     fn start(handle: &tokio::runtime::Handle, relay_url: String, ticket_signer: SecretKey) -> Self {
+        Self::start_multi(handle, vec![relay_url], ticket_signer)
+    }
+
+    fn start_multi(handle: &tokio::runtime::Handle, relays: Vec<String>, ticket_signer: SecretKey) -> Self {
         let state = Arc::new(Mutex::new(CloudState {
-            relay_url,
+            relays,
             ticket_signer,
             networks: BTreeMap::new(),
             pending_logins: BTreeMap::new(),
@@ -493,7 +501,7 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
             let (ticket, exp) = sign_relay_ticket(&st.ticket_signer, pending.key, net_id, ttl);
             json_resp(
                 StatusCode::OK,
-                &json!({ "status": "approved", "network_id": hex_encode(&net_id), "relays": [st.relay_url.clone()], "ticket": ticket, "exp": exp }),
+                &json!({ "status": "approved", "network_id": hex_encode(&net_id), "relays": st.relays.clone(), "ticket": ticket, "exp": exp }),
             )
         }
         (&Method::POST, "/api/v1/bootstrap/register") => {
@@ -531,7 +539,7 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
             let (ticket, exp) = sign_relay_ticket(&st.ticket_signer, pubkey, net_id, 300);
             json_resp(
                 StatusCode::OK,
-                &json!({ "network_id": hex_encode(&net_id), "relays": [st.relay_url.clone()], "ticket": ticket, "exp": exp }),
+                &json!({ "network_id": hex_encode(&net_id), "relays": st.relays.clone(), "ticket": ticket, "exp": exp }),
             )
         }
         (&Method::POST, "/api/v1/ticket") => {
@@ -556,7 +564,7 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
             let (ticket, exp) = sign_relay_ticket(&st.ticket_signer, caller, net_id, ttl);
             json_resp(
                 StatusCode::OK,
-                &json!({ "network_id": hex_encode(&net_id), "relays": [st.relay_url.clone()], "ticket": ticket, "exp": exp }),
+                &json!({ "network_id": hex_encode(&net_id), "relays": st.relays.clone(), "ticket": ticket, "exp": exp }),
             )
         }
         (method, p) if p.starts_with("/api/v1/net/") => {
@@ -1340,4 +1348,83 @@ fn invite_hidden_decoupled_from_ttl_and_rejects_nobody_off() {
     // Nonsensical dead-end policy must also be rejected on machine access.
     let (_, bad_acc) = a.err(&["--json", "machine", "access", "expiring", "--inbound", "nobody", "--outbound", "off"]);
     assert_eq!(bad_acc["error"]["kind"], "invalid_params");
+}
+
+#[test]
+fn multi_relay_persists_peer_home_relay_and_recovers_from_stale_hint() {
+    let rt = TestRuntime::new();
+    let ticket_signer = SecretKey::generate();
+    let relay1 = HostedRelay::start(&rt.handle(), ticket_signer.public());
+    let relay2 = HostedRelay::start(&rt.handle(), ticket_signer.public());
+    let (url1, url2) = (relay1.url.clone(), relay2.url.clone());
+    let cloud = MockCloud::start_multi(&rt.handle(), vec![url1.clone(), url2.clone()], ticket_signer);
+    let mut r1 = Some(relay1);
+    let mut r2 = Some(relay2);
+
+    let a = Session::new();
+    let b = Session::new();
+
+    let login = a.json(&["login", "--cloud", &cloud.url, "--name", "box-a"]);
+    let a_key = login["own_key"].as_str().unwrap().to_string();
+    let _ = a.json(&["server", "status"]);
+    wait_until("box-a connected", || a.json(&["network", "status"])["sync_state"] == "connected");
+
+    // Invite box-b as outbound=off so it cannot dial box-a back; box-a must dial it directly
+    // and rely on its own relay fallback + box-b's re-home announcement.
+    let inv = a.json(&["invite", "--outbound", "off"]);
+    let _ = join_via_stdin(&b, inv["token"].as_str().unwrap(), "box-b");
+    wait_connected(&a, "box-b");
+    let b_key = b.json(&["network", "status"])["own_key"].as_str().unwrap().to_string();
+    assert_eq!(exec_stdout(&a, "box-b", &["echo", "initial-ok"]).trim(), "initial-ok");
+
+    let a_state = a.root.join("state/herdr-core/test");
+    let b_state = b.root.join("state/herdr-core/test");
+    let a_relays_path = a_state.join("network-peer-relays.json");
+    let b_relays_path = b_state.join("network-peer-relays.json");
+    let read_peer_relay = |path: &std::path::Path, key: &str| -> Option<String> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        val.get(key)?.as_str().map(String::from)
+    };
+    wait_until_for("box-a persisted box-b home relay", Duration::from_secs(15), || {
+        read_peer_relay(&a_relays_path, &b_key).is_some()
+    });
+    let initial_b_relay = read_peer_relay(&a_relays_path, &b_key).unwrap();
+    let initial_b_norm = initial_b_relay.trim_end_matches('/');
+    assert!(
+        initial_b_norm == url1.trim_end_matches('/') || initial_b_norm == url2.trim_end_matches('/'),
+        "unexpected persisted relay {initial_b_relay} (relays: {url1}, {url2})"
+    );
+    wait_until_for("box-b persisted box-a home relay", Duration::from_secs(15), || {
+        read_peer_relay(&b_relays_path, &a_key).is_some()
+    });
+
+    // Drop whichever relay box-b was using so box-b fails over and announces its new home relay.
+    let surviving = if initial_b_norm == url1.trim_end_matches('/') {
+        drop(r1.take());
+        url2
+    } else {
+        drop(r2.take());
+        url1
+    };
+    wait_until_for("box-a learned box-b new home relay after failover", Duration::from_secs(15), || {
+        read_peer_relay(&a_relays_path, &b_key)
+            .is_some_and(|r| r.trim_end_matches('/') == surviving.trim_end_matches('/'))
+    });
+
+    // Now restart box-a with a stale dead peer_relay and no direct IP hints.
+    // Because box-b is outbound=off, box-a must recover via its own relay fallback.
+    let _ = a.json(&["server", "stop"]);
+    let mut a_relays: Value = serde_json::from_str(&std::fs::read_to_string(&a_relays_path).unwrap()).unwrap();
+    a_relays[&b_key] = Value::String(initial_b_relay);
+    std::fs::write(&a_relays_path, serde_json::to_vec_pretty(&a_relays).unwrap()).unwrap();
+    let _ = std::fs::remove_file(a_state.join("network-hints.json"));
+    let _ = a.json(&["server", "status"]);
+
+    wait_connected(&a, "box-b");
+    assert_eq!(exec_stdout(&a, "box-b", &["echo", "failover-ok"]).trim(), "failover-ok");
+    wait_until_for("box-a refreshed stale peer_relay to surviving relay", Duration::from_secs(15), || {
+        read_peer_relay(&a_relays_path, &b_key)
+            .is_some_and(|r| r.trim_end_matches('/') == surviving.trim_end_matches('/'))
+    });
 }

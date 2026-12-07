@@ -7,7 +7,7 @@ use super::sync::CHAIN_PAGE_LIMIT;
 use super::{Network, SyncState, View, mirror_client_for, random_bytes, relay_endpoints_for, removed_error};
 use crate::paths::Paths;
 use crate::runtime::Core;
-use iroh::{EndpointId, SecretKey};
+use iroh::{EndpointId, SecretKey, Watcher};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -338,6 +338,7 @@ async fn run(
 
     let initial_sync = if local.equivocation.is_some() { SyncState::Equivocated } else { SyncState::Offline };
     let hints = store::load_hints(&core.paths);
+    let peer_relays = store::load_peer_relays(&core.paths);
     let invites = core.network_enrollment.invites_for(local.network_id, me);
     let network = Arc::new(Network {
         network_id: local.network_id,
@@ -347,10 +348,12 @@ async fn run(
             local,
             state,
             hints,
+            peer_relays,
             peer_cores: BTreeMap::new(),
             lines: Vec::new(),
             shared: BTreeMap::new(),
             sync_conns: BTreeMap::new(),
+            peer_wake: BTreeMap::new(),
             next_shared_id: 0,
         }),
         invites,
@@ -535,6 +538,10 @@ async fn expiry_loop(network: &Network, core: &Arc<Core>) {
     }
 }
 
+const MAX_HELLO_PEERS_PER_TICK: usize = 16;
+const MAX_HELLO_CONCURRENCY: usize = 8;
+const RELAY_FAILOVER_GRACE: Duration = Duration::from_secs(2);
+
 async fn mirror_poll_loop(network: &Arc<Network>, core: &Arc<Core>) -> Result<RunOutcome, RunError> {
     let mut last_etag: Option<String> = None;
     let mut poll_tick = tokio::time::interval(MIRROR_POLL_INTERVAL);
@@ -545,42 +552,180 @@ async fn mirror_poll_loop(network: &Arc<Network>, core: &Arc<Core>) -> Result<Ru
     poll_tick.tick().await;
     hello_tick.tick().await;
 
+    let mut addr_watch = network.endpoint.watch_addr();
+    let mut addr_watch_closed = false;
+    let mut last_home_relay: Option<iroh::RelayUrl> = addr_watch.get().relay_urls().next().cloned();
+    let mut relay_status = network.endpoint.home_relay_status();
+    let mut relay_status_closed = false;
+    let mut was_relay_connected = relay_status.get().iter().any(|s| s.is_connected());
+    let mut relay_failover_at: Option<tokio::time::Instant> = None;
+    let mut pending_announce = false;
+    // JoinSet aborts any in-flight hello batch automatically if mirror_poll_loop is cancelled.
+    let mut hello_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    let mut hello_cursor = 0usize;
     let mut first = true;
     loop {
+        if pending_announce && hello_tasks.is_empty() {
+            pending_announce = false;
+            spawn_hello_peers(network, core, true, &mut hello_tasks, &mut hello_cursor);
+        }
         if !first {
             tokio::select! {
                 _ = poll_tick.tick() => {}
                 _ = network.poll_now.notified() => {}
                 _ = hello_tick.tick() => {
-                    sync_hello_peers(network, core).await;
+                    spawn_hello_peers(network, core, false, &mut hello_tasks, &mut hello_cursor);
                     continue;
                 }
+                updated = addr_watch.updated(), if !addr_watch_closed => {
+                    match updated {
+                        Ok(addr) => {
+                            let next_home = addr.relay_urls().next().cloned();
+                            if next_home != last_home_relay {
+                                last_home_relay = next_home.clone();
+                                if next_home.is_some() {
+                                    pending_announce = true;
+                                }
+                            }
+                        }
+                        Err(_) => addr_watch_closed = true,
+                    }
+                    continue;
+                }
+                updated = relay_status.updated(), if !relay_status_closed => {
+                    match updated {
+                        Ok(statuses) => {
+                            if statuses.iter().any(|s| s.is_connected()) {
+                                if !was_relay_connected {
+                                    pending_announce = true;
+                                }
+                                was_relay_connected = true;
+                                relay_failover_at = None;
+                            } else if was_relay_connected
+                                && relay_failover_at.is_none()
+                                && network.relay_urls(&network.lock_view()).len() > 1
+                            {
+                                relay_failover_at = Some(tokio::time::Instant::now() + RELAY_FAILOVER_GRACE);
+                            }
+                        }
+                        Err(_) => relay_status_closed = true,
+                    }
+                    continue;
+                }
+                _ = async {
+                    match relay_failover_at {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    relay_failover_at = None;
+                    was_relay_connected = false;
+                    // Re-inserting an existing relay triggers iroh's RelayMapChange re-probe immediately
+                    // (endpoint.network_change() is a no-op when local NICs have not changed).
+                    let probe_entry = {
+                        let view = network.lock_view();
+                        build_relay_specs(&view.local, &view.state)
+                            .ok()
+                            .and_then(|specs| specs.first().and_then(|s| net::relay_config(s).ok()))
+                            .map(|cfg| (cfg.url.clone(), Arc::new(cfg)))
+                    };
+                    if let Some((url, cfg)) = probe_entry {
+                        let _ = network.endpoint.insert_relay(url, cfg).await;
+                    }
+                    continue;
+                }
+                _ = hello_tasks.join_next(), if !hello_tasks.is_empty() => continue,
             }
         }
+        let startup = first;
         first = false;
 
         match poll_mirror_once(network, core, &mut last_etag).await {
             Ok(Some(outcome)) => return Ok(outcome),
             Ok(None) => {
-                sync_hello_peers(network, core).await;
+                if startup {
+                    pending_announce = true;
+                }
             }
             Err(err) => return Err(err),
         }
     }
 }
 
-async fn sync_hello_peers(network: &Arc<Network>, core: &Arc<Core>) {
-    let me = network.own_key();
-    let peers: Vec<EndpointId> = {
-        let view = network.lock_view();
-        view.state.members.keys().copied().filter(|&k| k != me && view.can_sync_peer(me, k)).take(16).collect()
-    };
-    let mut tasks = tokio::task::JoinSet::new();
-    for peer in peers {
-        let (network, core) = (network.clone(), core.clone());
-        tasks.spawn(async move { network.sync_peer(&core, peer).await });
+fn spawn_hello_peers(
+    network: &Arc<Network>,
+    core: &Arc<Core>,
+    announce: bool,
+    tasks: &mut tokio::task::JoinSet<()>,
+    cursor: &mut usize,
+) {
+    if !tasks.is_empty() {
+        return;
     }
-    while tasks.join_next().await.is_some() {}
+    let me = network.own_key();
+    let sync_state = *network.sync_state.lock().unwrap_or_else(|p| p.into_inner());
+    let peers = {
+        let view = network.lock_view();
+        let (picked, next) = select_hello_peers(&view, sync_state, me, announce, *cursor);
+        *cursor = next;
+        picked
+    };
+    if peers.is_empty() {
+        return;
+    }
+    let (network, core) = (network.clone(), core.clone());
+    tasks.spawn(async move {
+        let mut batch = tokio::task::JoinSet::new();
+        for peer in peers {
+            if batch.len() >= MAX_HELLO_CONCURRENCY {
+                let _ = batch.join_next().await;
+            }
+            let (network, core) = (network.clone(), core.clone());
+            batch.spawn(async move { network.sync_peer(&core, peer, true).await });
+        }
+        while batch.join_next().await.is_some() {}
+    });
+}
+
+fn select_hello_peers(
+    view: &View,
+    sync_state: SyncState,
+    me: EndpointId,
+    announce: bool,
+    cursor: usize,
+) -> (Vec<EndpointId>, usize) {
+    let syncable: Vec<EndpointId> =
+        view.state.members.keys().copied().filter(|&k| k != me && view.can_sync_peer(me, k)).collect();
+    if syncable.is_empty() {
+        return (Vec::new(), 0);
+    }
+    if matches!(view.local.mode, NetworkMode::Hosted { .. }) && sync_state == SyncState::Connected {
+        let mut picked = Vec::new();
+        let mut announced_inbound = 0usize;
+        for k in syncable {
+            if view.peer_live(k) {
+                picked.push(k);
+            } else if announce
+                && announced_inbound < MAX_HELLO_PEERS_PER_TICK
+                && !view.trusts(me, k, true)
+                && view.trusts(me, k, false)
+            {
+                // Inbound-only devices never dial via remote::supervise; announce on startup, reconnect, or re-home.
+                picked.push(k);
+                announced_inbound += 1;
+            }
+        }
+        return (picked, 0);
+    }
+    // Self-hosted mode or offline hosted mirror: rotate through all syncable peers for P2P gossip.
+    let len = syncable.len();
+    let start = cursor % len;
+    let count = len.min(MAX_HELLO_PEERS_PER_TICK);
+    let mut picked = Vec::with_capacity(count);
+    for offset in 0..count {
+        picked.push(syncable[(start + offset) % len]);
+    }
+    (picked, (start + count) % len)
 }
 
 async fn pull_mirror_pages(
@@ -826,5 +971,104 @@ mod tests {
         // Near/past expiry clamps to minimum 30s to prevent tight loops.
         assert_eq!(ticket_refresh_delay(now, now + 20), Duration::from_secs(30));
         assert_eq!(ticket_refresh_delay(now, now.saturating_sub(100)), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn select_hello_peers_skips_offline_in_hosted_connected_and_rotates_when_offline() {
+        use crate::network::chain::{ChainEntry, NetworkState, Op, Scope};
+        use crate::network::store::{LOCAL_NETWORK_VERSION, LocalNetwork};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let founder = SecretKey::generate();
+        let g = ChainEntry::sign_genesis(
+            &Op::Genesis {
+                version: 1,
+                created_at: 1_700_000_000,
+                founding_admin: founder.public(),
+                relays: vec![crate::network::chain::RelayEndpoint {
+                    url: "https://relay-eu1.herdr.dev".into(),
+                    qad_port: None,
+                    ca_sha256: None,
+                }],
+                recovery_pubkey: None,
+                salt: [9u8; 32],
+            },
+            &founder,
+        )
+        .unwrap();
+        let mut state = NetworkState::from_genesis(&g).unwrap();
+        let net_id = state.network_id;
+        let mut entries = vec![g];
+
+        // 19 regular members (outbound=everyone, inbound=everyone) + 1 outbound-off admin-reachable member.
+        let mut peer_keys = Vec::new();
+        for i in 0..20 {
+            let k = SecretKey::generate();
+            let op = Op::AddMember {
+                key: k.public(),
+                core_id: None,
+                admin: false,
+                inbound: Scope::Everyone,
+                outbound: if i == 19 { Scope::Nobody } else { Scope::Everyone },
+                expires_at: None,
+                pop_signature: chain::sign_join_pop(net_id, &k),
+            };
+            let e = ChainEntry::sign_next(net_id, state.rev + 1, state.head_hash, &op, &founder).unwrap();
+            state = state.apply_entry(&e).unwrap();
+            entries.push(e);
+            peer_keys.push(k.public());
+        }
+
+        let local = LocalNetwork {
+            version: LOCAL_NETWORK_VERSION,
+            key: founder.to_bytes(),
+            network_id: net_id,
+            mode: NetworkMode::Hosted {
+                cloud_url: "https://cloud.herdr.dev".into(),
+                relays: vec!["https://relay-eu1.herdr.dev".into()],
+            },
+            entries,
+            seen_removed: BTreeSet::new(),
+            blocked: BTreeSet::new(),
+            hidden: BTreeSet::new(),
+            names: BTreeMap::new(),
+            ticket: None,
+            equivocation: None,
+            self_name: None,
+        };
+        let view = View {
+            local,
+            state,
+            hints: BTreeMap::new(),
+            peer_relays: BTreeMap::new(),
+            peer_cores: BTreeMap::new(),
+            lines: Vec::new(),
+            shared: BTreeMap::new(),
+            sync_conns: BTreeMap::new(),
+            peer_wake: BTreeMap::new(),
+            next_shared_id: 0,
+        };
+
+        // Hosted + Connected: never dials offline outbound peers when none are live.
+        let (picked, _) = select_hello_peers(&view, SyncState::Connected, founder.public(), false, 0);
+        assert!(picked.is_empty(), "hosted connected must not dial offline peers: {picked:?}");
+
+        // From the outbound=off peer's perspective: on startup it announces once to members that can dial it.
+        let inbound_only = peer_keys[19];
+        let (startup_picked, _) = select_hello_peers(&view, SyncState::Connected, inbound_only, true, 0);
+        assert_eq!(startup_picked.len(), MAX_HELLO_PEERS_PER_TICK);
+        let (steady_picked, _) = select_hello_peers(&view, SyncState::Connected, inbound_only, false, 0);
+        assert!(steady_picked.is_empty(), "steady-state hosted connected must not dial offline peers");
+
+        // Hosted + Offline: rotates across all 20 peers without starving peers 17..20.
+        let (batch1, cursor1) = select_hello_peers(&view, SyncState::Offline, founder.public(), false, 0);
+        assert_eq!(batch1.len(), MAX_HELLO_PEERS_PER_TICK);
+        assert_eq!(cursor1, MAX_HELLO_PEERS_PER_TICK);
+        let (batch2, cursor2) = select_hello_peers(&view, SyncState::Offline, founder.public(), false, cursor1);
+        assert_eq!(batch2.len(), MAX_HELLO_PEERS_PER_TICK);
+        assert_eq!(cursor2, (MAX_HELLO_PEERS_PER_TICK * 2) % 20);
+        let mut seen: BTreeSet<EndpointId> = batch1.into_iter().collect();
+        seen.extend(batch2);
+        assert_eq!(seen.len(), 20, "rotation across ticks must reach every member");
     }
 }

@@ -23,7 +23,7 @@ pub use sync::PendingInviteSummary;
 use crate::machines::{Dialed, Machine};
 use crate::rpc::RpcError;
 use crate::runtime::Core;
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, Watcher};
+use iroh::{Endpoint, EndpointId, SecretKey, Watcher};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -99,10 +99,12 @@ struct View {
     local: store::LocalNetwork,
     state: chain::NetworkState,
     hints: store::Hints,
+    peer_relays: store::PeerRelays,
     peer_cores: BTreeMap<EndpointId, crate::api::CoreInfo>,
     lines: Vec<links::Line>,
     shared: BTreeMap<EndpointId, links::Shared>,
     sync_conns: BTreeMap<EndpointId, Vec<iroh::endpoint::WeakConnectionHandle>>,
+    peer_wake: BTreeMap<EndpointId, u64>,
     next_shared_id: u64,
 }
 
@@ -113,6 +115,14 @@ impl View {
 
     fn can_sync_peer(&self, me: EndpointId, peer: EndpointId) -> bool {
         links::can_sync(&self.state, &self.local.blocked, &self.local.seen_removed, me, peer)
+    }
+
+    fn peer_live(&self, key: EndpointId) -> bool {
+        self.shared.get(&key).is_some_and(|s| s.is_live())
+            || self
+                .sync_conns
+                .get(&key)
+                .is_some_and(|c| c.iter().any(|w| w.upgrade().is_some_and(|c| c.close_reason().is_none())))
     }
 }
 
@@ -277,8 +287,12 @@ pub struct NetworkRelaysResult {
 
 // --- Core integration helpers ------------------------------------------------
 
+pub(super) fn peer_key(target: &str) -> Option<EndpointId> {
+    target.strip_prefix(TARGET)?.parse().ok()
+}
+
 pub(crate) fn is_target(target: &str) -> bool {
-    target.strip_prefix(TARGET).is_some_and(|key| key.parse::<EndpointId>().is_ok())
+    peer_key(target).is_some()
 }
 
 pub(super) fn is_network_machine(m: &Machine) -> bool {
@@ -613,41 +627,38 @@ impl Network {
         hints
     }
 
+    pub(crate) fn wake_peer(&self, target: &str) {
+        if let Some(key) = peer_key(target) {
+            self.wake_peer_key(key);
+        }
+    }
+
+    pub(super) fn wake_peer_key(&self, key: EndpointId) {
+        let mut view = self.lock_view();
+        let entry = view.peer_wake.entry(key).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        drop(view);
+        self.link_changed.notify_waiters();
+    }
+
     pub(crate) async fn dial(
         self: &Arc<Self>,
         core: &Arc<Core>,
         m: &Machine,
         hello: Value,
+        allow_fallback: bool,
     ) -> Result<Dialed, RpcError> {
         let unavailable =
             |why: String| RpcError::new("unreachable", format!("cannot reach {}: {why}", m.name), "hc machine ls");
-        let key: EndpointId = m
-            .target
-            .strip_prefix(TARGET)
-            .unwrap_or_default()
-            .parse()
-            .map_err(|_| RpcError::invalid_params("invalid network key"))?;
+        let key = peer_key(&m.target).ok_or_else(|| RpcError::invalid_params("invalid network key"))?;
         if !self.trusts(key, true) {
             return Err(unavailable(REMOVED_MSG.into()));
         }
-        let mut addr = EndpointAddr::new(key);
-        let has_relays = {
-            let view = self.lock_view();
-            let urls = self.relay_urls(&view);
-            let loopback_relays = urls.iter().all(|u| net::is_loopback_url(u.as_str()));
-            for url in &urls {
-                addr = addr.with_relay_url(url.clone());
-            }
-            if let Some(peer_hints) = view.hints.get(&key) {
-                for hint in
-                    peer_hints.iter().filter(|h| net::routable(h.ip()) || (loopback_relays && h.ip().is_loopback()))
-                {
-                    addr = addr.with_ip_addr(*hint);
-                }
-            }
-            !urls.is_empty()
-        };
-        let conn = match tokio::time::timeout(Duration::from_secs(10), self.connect_peer(core, addr)).await {
+        let has_relays = !self.relay_urls(&self.lock_view()).is_empty();
+        let connect_res = self
+            .connect_with_fallback(key, allow_fallback, Duration::from_secs(10), |addr| self.connect_peer(core, addr))
+            .await;
+        let conn = match connect_res {
             Ok(Ok(conn)) => conn,
             Ok(Err(e)) if net::dial_kx_mismatch(&e) => {
                 net::log_kx_mismatch();
