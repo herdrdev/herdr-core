@@ -51,6 +51,10 @@ case "$1" in
         if [ "$1" = survive ]; then
             exec env -u HC_SCOPE sh -c 'trap "" HUP; touch "$RESUME_TRIGGER"; while [ ! -f "$RESUME_CLEARED" ]; do sleep 0.03; done' </dev/null >/dev/null 2>&1
         fi
+        if [ "$1" = slow-exit ]; then
+            printf '%s' "$$" > "$HOME/slow-owner"
+            HC_SLOW_EXIT_FIXTURE=1 exec "$RESUME_TEST_BINARY" --exact stop_waits_for_the_resume_owner </dev/null >/dev/null 2>&1
+        fi
         read -r line || :
         ;;
 esac
@@ -321,6 +325,44 @@ fn restart_preserves_the_program_and_stop_restores_a_first_process() {
     f.verify_resume(&t);
     s.json(&["keys", &t, "enter"]);
     wait_until("direct program's ordinary exit ends the terminal", || get(s, &t)["state"] == "finished");
+}
+
+#[test]
+fn stop_waits_for_the_resume_owner() {
+    if std::env::var_os("HC_SLOW_EXIT_FIXTURE").is_some() {
+        // The old owner has lost its PTY, but needs time to finish shutdown.
+        assert_ne!(unsafe { libc::setsid() }, -1);
+        fs::write(std::env::var_os("RESUME_TRIGGER").unwrap(), b"").unwrap();
+        let release = PathBuf::from(std::env::var_os("RESUME_CLEARED").unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while !release.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        return;
+    }
+    if !can_resume() {
+        return;
+    }
+    let mut f = Fixture::new(bash());
+    f.session.env.push(("RESUME_TEST_BINARY".into(), std::env::current_exe().unwrap().to_str().unwrap().into()));
+    let s = &f.session;
+    let t = f.start("slow-exit", false);
+    let anchor = run(s, &["--keep", "--", "/bin/sh", "-i"]);
+    let anchor_pid = get(s, &anchor)["pid"].clone();
+    wait_until("resume owner detached after saving its command", || s.root.join("trigger").exists() && f.has_word(&t));
+    let owner = fs::read_to_string(s.root.join("slow-owner")).unwrap().parse().unwrap();
+    s.json(&["server", "stop"]);
+    s.json(&["server", "start"]);
+    wait_until("control shell recovered", || {
+        let pid = get(s, &anchor)["pid"].clone();
+        !pid.is_null() && pid != anchor_pid
+    });
+    let deferred = get(s, &t)["pid"].is_null() && f.has_word(&t);
+    let owner_was_alive = pid_alive(owner);
+    fs::write(s.root.join("cleared"), b"").unwrap();
+    assert!(owner_was_alive);
+    assert!(deferred, "recovery discarded the resume command while its owner was still alive");
+    f.verify_resume(&t);
 }
 
 #[test]
