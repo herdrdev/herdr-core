@@ -3,11 +3,22 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 
+const IPV6_ALIAS_SUFFIX: &str = ".herdr-net.invalid";
+const LEGACY_IPV6_ALIAS_SUFFIX: &str = ".herdr-home.invalid";
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct System;
 
+pub(super) fn format_ipv6_alias(ip: Ipv6Addr) -> String {
+    format!("ip6-{:032x}{IPV6_ALIAS_SUFFIX}", ip.to_bits())
+}
+
 pub(super) fn ipv6_alias(host: &str) -> Option<Ipv6Addr> {
-    let hex = host.strip_prefix("ip6-")?.strip_suffix(".herdr-home.invalid")?;
+    let rest = host.strip_prefix("ip6-")?;
+    let hex = rest.strip_suffix(IPV6_ALIAS_SUFFIX).or_else(|| rest.strip_suffix(LEGACY_IPV6_ALIAS_SUFFIX))?;
+    if hex.len() != 32 {
+        return None;
+    }
     Some(Ipv6Addr::from_bits(u128::from_str_radix(hex, 16).ok()?))
 }
 

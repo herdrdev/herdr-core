@@ -34,9 +34,15 @@ Talk to programs
                               --children: your helpers). Use it instead of sleep.
   put <t> <file>              send a file beside it, print where it landed
 
-Machines
-  machine add|ls|login|update|rename|rm   machines over SSH or a command
-                              (--via 'fly ssh console -a x --pty=false -C')
+Machines & Network
+  machine add|ls|login|update|rename|rm|access|block
+                              SSH, command (--via 'fly ssh console -a x --pty=false -C'),
+                              and encrypted network devices
+  login [--cloud <url>]       sign in to Herdr Cloud to start your device network
+  invite [--no-admin]         mint, list (--list), or cancel (--cancel) a 10m invite
+  join [code]                 join a network with an invite code (or stdin/prompt)
+  network status|leave|new|relays
+                              inspect, leave locally, create a self-hosted network, or set relays
 
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code
@@ -244,6 +250,41 @@ Options:
   -h, --help               Print help
 ```
 
+## hc invite
+
+```text
+Invite another device to join your network (or list/cancel pending invites)
+
+Usage: hc invite [OPTIONS]
+
+Options:
+      --admin             Grant admin privileges (default unless --ttl or restricted --outbound is set)
+      --json              JSON output even in a terminal
+      --no-admin          Invite as a non-admin device
+      --inbound <SCOPE>   Who may connect to the invited device: everyone, nobody, or comma-separated names/keys
+      --outbound <SCOPE>  Who the invited device may connect to: everyone, off, or comma-separated names/keys
+      --ttl <DURATION>    Member access duration (e.g. 2h, 7d); implies --no-admin
+      --list              List active pending invitations held by this core
+      --cancel [<ID>]     Cancel a pending invitation by id prefix, or omit ID to cancel all pending invitations
+  -h, --help              Print help
+```
+
+## hc join
+
+```text
+Join an existing network with an invite code
+
+Usage: hc join [OPTIONS] [CODE]
+
+Arguments:
+  [CODE]  Invitation code (`herdr-invite/1:...`). Omit to read from stdin or a prompt
+
+Options:
+      --json         JSON output even in a terminal
+      --name <NAME>  Name for this device in the network
+  -h, --help         Print help
+```
+
 ## hc keep
 
 ```text
@@ -307,6 +348,20 @@ Options:
   -h, --help  Print help
 ```
 
+## hc login
+
+```text
+Sign in to Herdr Cloud to start or attach your encrypted device network
+
+Usage: hc login [OPTIONS]
+
+Options:
+      --cloud <URL>  Hosted Herdr Cloud URL (default: config `cloud_url`, else https://cloud.herdr.dev)
+      --json         JSON output even in a terminal
+      --name <NAME>  Name for this device in the network
+  -h, --help         Print help
+```
+
 ## hc ls
 
 ```text
@@ -332,16 +387,38 @@ Usage: hc machine [OPTIONS] <COMMAND>
 
 Commands:
   add     Add a machine you reach with ssh: hc machine add vps
-  ls      List the machines added here
+  ls      List SSH and network machines
   login   Log in again (a password or code) after the machine says it needs one. On Windows: reconnect once its SSH keys work
   update  Copy this hc there and restart hc there (its terminals keep running)
-  rename  Give a machine a new name here
-  rm      Forget a machine (its terminals keep running there)
+  rename  Give an SSH machine a new name here
+  rm      Forget an SSH machine or revoke a network device (admins only)
+  access  Update a network device's inbound/outbound scope, admin role, or expiry (admins only)
+  block   Block or unblock a network device locally on this core
   help    Print this message or the help of the given subcommand(s)
 
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
+```
+
+## hc machine access
+
+```text
+Update a network device's inbound/outbound scope, admin role, or expiry (admins only)
+
+Usage: hc machine access [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>  Network device name or key prefix
+
+Options:
+      --inbound <INBOUND>    Who may connect to this device: everyone, nobody, or comma-separated names/keys
+      --json                 JSON output even in a terminal
+      --outbound <OUTBOUND>  Who this device may connect to: everyone, off, or comma-separated names/keys
+      --admin <on|off>       Promote or demote admin privileges (on|off)
+      --extend <DURATION>    Set a new expiry duration from now (e.g. 2h, 7d)
+      --no-expiry            Remove expiry so the device does not expire
+  -h, --help                 Print help
 ```
 
 ## hc machine add
@@ -364,6 +441,22 @@ Options:
   -h, --help               Print help
 ```
 
+## hc machine block
+
+```text
+Block or unblock a network device locally on this core
+
+Usage: hc machine block [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>  Network device name or key prefix
+
+Options:
+      --json  JSON output even in a terminal
+      --off   Allow this device again under the network's access rules
+  -h, --help  Print help
+```
+
 ## hc machine login
 
 ```text
@@ -382,7 +475,7 @@ Options:
 ## hc machine ls
 
 ```text
-List the machines added here
+List SSH and network machines
 
 Usage: hc machine ls [OPTIONS]
 
@@ -394,7 +487,7 @@ Options:
 ## hc machine rename
 
 ```text
-Give a machine a new name here
+Give an SSH machine a new name here
 
 Usage: hc machine rename [OPTIONS] <MACHINE> <NEW_NAME>
 
@@ -410,7 +503,7 @@ Options:
 ## hc machine rm
 
 ```text
-Forget a machine (its terminals keep running there)
+Forget an SSH machine or revoke a network device (admins only)
 
 Usage: hc machine rm [OPTIONS] <MACHINE>
 
@@ -431,6 +524,82 @@ Usage: hc machine update [OPTIONS] <MACHINE>
 
 Arguments:
   <MACHINE>  The machine's name
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc network
+
+```text
+Inspect, leave, create, or configure your device network
+
+Usage: hc network [OPTIONS] <COMMAND>
+
+Commands:
+  status  Show network membership, relays, sync state, members, and local blocks
+  leave   Forget local network credentials and disconnect network peers (local terminals stay running)
+  new     Create a fresh self-hosted network using your own relay
+  relays  Update the relay endpoint for a self-hosted network
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc network leave
+
+```text
+Forget local network credentials and disconnect network peers (local terminals stay running)
+
+Usage: hc network leave [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc network new
+
+```text
+Create a fresh self-hosted network using your own relay
+
+Usage: hc network new [OPTIONS] --relay <URL>
+
+Options:
+      --json             JSON output even in a terminal
+      --relay <URL>      Self-hosted relay HTTPS URL (e.g. https://relay.example.com)
+      --ca-sha256 <HEX>  SHA-256 hex digest of a custom CA certificate for the relay
+      --qad-port <PORT>  Custom QUIC address discovery UDP port on the relay
+      --claim <TOKEN>    One-time claim token printed by `herdr-relay --self-hosted` to register genesis
+      --name <NAME>      Name for this device in the network
+  -h, --help             Print help
+```
+
+## hc network relays
+
+```text
+Update the relay endpoint for a self-hosted network
+
+Usage: hc network relays [OPTIONS] --set <URL>
+
+Options:
+      --json             JSON output even in a terminal
+      --set <URL>        New self-hosted relay HTTPS URL
+      --ca-sha256 <HEX>  SHA-256 hex digest of a custom CA certificate for the relay
+      --qad-port <PORT>  Custom QUIC address discovery UDP port on the relay
+      --claim <TOKEN>    One-time claim token from a new self-hosted relay when migrating to a different relay URL
+  -h, --help             Print help
+```
+
+## hc network status
+
+```text
+Show network membership, relays, sync state, members, and local blocks
+
+Usage: hc network status [OPTIONS]
 
 Options:
       --json  JSON output even in a terminal

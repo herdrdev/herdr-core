@@ -407,15 +407,6 @@ pub fn endpoints(_state: &Path) -> (PathBuf, String) {
     (PathBuf::from(r"\\.\pipe\"), format!("herdr-core-{user}-"))
 }
 
-pub(crate) fn home_endpoint(state: &Path, session: &str) -> PathBuf {
-    use sha2::{Digest, Sha256};
-    let (run, prefix) = endpoints(state);
-    // Encode session and state folder so isolated sessions and profiles serve independently.
-    let digest = Sha256::digest(state.as_os_str().as_encoded_bytes());
-    let suffix: String = digest[..12].iter().map(|byte| format!("{byte:02x}")).collect();
-    run.join(format!("home-{prefix}{session}-{suffix}"))
-}
-
 pub(crate) fn open_secret_temp(path: &Path) -> io::Result<File> {
     use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
     match std::fs::remove_file(path) {

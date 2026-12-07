@@ -161,11 +161,6 @@ pub fn endpoints(state: &Path) -> (PathBuf, String) {
     (run.map_or_else(|| state.to_path_buf(), |run| run.join("herdr-core")), String::new())
 }
 
-pub(crate) fn home_endpoint(state: &Path, session: &str) -> PathBuf {
-    let (run, _) = endpoints(state);
-    run.join("home").join(format!("{session}.sock"))
-}
-
 pub(crate) fn open_secret_temp(path: &Path) -> io::Result<File> {
     open_state_temp(path)
 }
