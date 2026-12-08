@@ -17,6 +17,10 @@
             "description": "True only when the entire path sends RESIZE before replacement paints.\nFalse or absent means the observer must track size changes separately.",
             "type": "boolean"
           },
+          "size_control": {
+            "description": "The entire attach path supports ordered SIZE_CONTROL (kind 7).",
+            "type": "boolean"
+          },
           "terminal": {
             "$ref": "#/components/schemas/Terminal"
           }
@@ -25,7 +29,8 @@
           "channel",
           "terminal",
           "resize_notifications",
-          "automatic_input"
+          "automatic_input",
+          "size_control"
         ],
         "type": "object"
       },
@@ -399,6 +404,150 @@
         ],
         "type": "object"
       },
+      "HomeBlockResult": {
+        "properties": {
+          "blocked": {
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "blocked"
+        ],
+        "type": "object"
+      },
+      "HomeBlockedMember": {
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "HomeLeaveResult": {
+        "properties": {
+          "home_notified": {
+            "description": "Whether the Home accepted the signed self-removal before forgetting the key locally.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "left": {
+            "description": "True if a saved Home enrollment was forgotten; false if already not in a Home.",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "The departed member's name on the Home, when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "left"
+        ],
+        "type": "object"
+      },
+      "HomeShadowedMember": {
+        "properties": {
+          "machine": {
+            "description": "Local SSH machine name colliding on the same core id.",
+            "type": "string"
+          },
+          "member": {
+            "description": "Home member name hidden by the local SSH entry.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "member",
+          "machine"
+        ],
+        "type": "object"
+      },
+      "HomeStatusResult": {
+        "properties": {
+          "address": {
+            "description": "Primary Home server address (`host:port`, when joined).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "blocked": {
+            "description": "Members locally blocked on this core.",
+            "items": {
+              "$ref": "#/components/schemas/HomeBlockedMember"
+            },
+            "type": "array"
+          },
+          "control": {
+            "description": "Control link state: `connected`, `offline`, or `removed`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "control_error": {
+            "description": "An observed compatibility problem with the control link.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "home_id": {
+            "description": "Home endpoint id (when joined).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "joined": {
+            "description": "Whether this core has a saved Home enrollment.",
+            "type": "boolean"
+          },
+          "key": {
+            "description": "This core's member endpoint id (when joined).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "This core's member name in the Home (when known).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shadowed": {
+            "description": "Home members hidden by a local SSH machine with the same core id.",
+            "items": {
+              "$ref": "#/components/schemas/HomeShadowedMember"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "joined",
+          "blocked"
+        ],
+        "type": "object"
+      },
       "IdleOrWorking": {
         "enum": [
           "idle",
@@ -481,7 +630,7 @@
             "type": "array"
           },
           "terminals": {
-            "description": "This machine's terminals, then each connected machine's (`machine/t7`).",
+            "description": "The requested machine's terminals (`machine/t7`), or this machine's\nterminals followed by each connected machine's.",
             "items": {
               "$ref": "#/components/schemas/Terminal"
             },
@@ -604,6 +753,10 @@
       "MachineView": {
         "description": "A machine as `machine ls` and `ls` show it: its profile and its line now.",
         "properties": {
+          "home": {
+            "description": "This machine is enrolled in the Home.",
+            "type": "boolean"
+          },
           "host": {
             "description": "What that core calls itself (its hostname).",
             "type": "string"
@@ -634,6 +787,13 @@
           },
           "session": {
             "description": "The hc session there (null: its default).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shadows_home": {
+            "description": "When this local SSH entry hides a Home member with the same core id, that member's name.",
             "type": [
               "string",
               "null"
@@ -745,7 +905,7 @@
             "type": "string"
           },
           "why": {
-            "description": "Why only the screen: \"working\", \"blocked\" or \"error\" (a full-screen app\nis not scrolled in these states).",
+            "description": "Why it is incomplete. Only the screen: \"working\", \"blocked\" or \"error\"\n(a full-screen app is not scrolled in these states). Stitched: \"gap\" (it\nscrolled past blank rows taller than the screen, like a picture; text on\nboth sides is there, rows in between may be missing) or \"unaligned\" (it\nlost its place; what it read before that is there).",
             "type": [
               "string",
               "null"
@@ -844,7 +1004,7 @@
           },
           "keep": {
             "default": false,
-            "description": "Replace a lost program with this machine’s shell, in place. Exit with a code and kill remain final.",
+            "description": "Recover a lost terminal in place using its OSC 7577 resume command or a shell. Ordinary exits and kills are final.",
             "type": "boolean"
           },
           "labels": {
@@ -1332,7 +1492,7 @@
           },
           "keep": {
             "default": false,
-            "description": "Replace a lost program with this machine’s shell, in place. Exit with a code and kill remain final.",
+            "description": "Recover a lost terminal in place using its OSC 7577 resume command or a shell. Ordinary exits and kills are final.",
             "type": "boolean"
           },
           "labels": {
@@ -1560,7 +1720,7 @@
       "name": "Apache-2.0"
     },
     "title": "herdr-core",
-    "version": "0.1.22"
+    "version": "0.1.23"
   },
   "methods": [
     {
@@ -1572,6 +1732,13 @@
             "kind": "unsupported_generation"
           },
           "message": "unsupported_generation"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "hello",
@@ -1714,6 +1881,131 @@
       }
     },
     {
+      "description": "This core's Home enrollment, control connection state, and local blocks.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.status",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeStatusResult"
+        }
+      }
+    },
+    {
+      "description": "Forget this core's Home enrollment and disconnect Home machines. Local terminals keep running.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.leave",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeLeaveResult"
+        }
+      }
+    },
+    {
+      "description": "Block or unblock a Home member on this core.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.block",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Home member name or key.",
+          "name": "member",
+          "required": true,
+          "schema": {
+            "description": "Home member name or key.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Allow this member again under the Home's access rules.",
+          "name": "off",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Allow this member again under the Home's access rules.",
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeBlockResult"
+        }
+      }
+    },
+    {
       "description": "Start a program in a new terminal; or, when argv[0] names a template, start its command and send its body plus the rest of argv as the first message once the agent is ready. Returns once it runs (and the first message is sent or not).",
       "errors": [
         {
@@ -1771,6 +2063,13 @@
             "kind": "config"
           },
           "message": "config"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.run",
@@ -1853,12 +2152,12 @@
           }
         },
         {
-          "description": "Replace lost programs with a shell in place, never re-run the original command.",
+          "description": "Recover a lost terminal in place using its OSC 7577 resume command, if available, or a shell.",
           "name": "keep",
           "required": false,
           "schema": {
             "default": false,
-            "description": "Replace lost programs with a shell in place, never re-run the original command.",
+            "description": "Recover a lost terminal in place using its OSC 7577 resume command, if available, or a shell.",
             "type": "boolean"
           }
         },
@@ -2024,8 +2323,44 @@
       }
     },
     {
-      "description": "Live terminals (all with `all`), optionally filtered by labels.",
-      "errors": [],
+      "description": "Live terminals (all with `all`), optionally filtered by labels or scoped to one machine.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
       "name": "terminal.list",
       "paramStructure": "by-name",
       "params": [
@@ -2050,6 +2385,18 @@
             "default": {},
             "description": "Only terminals carrying all of these labels (repeatable).",
             "type": "object"
+          }
+        },
+        {
+          "description": "List terminals on another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "List terminals on another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       ],
@@ -2076,6 +2423,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.get",
@@ -2133,6 +2487,13 @@
             "kind": "unavailable"
           },
           "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.kill",
@@ -2197,6 +2558,13 @@
             "kind": "unavailable"
           },
           "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.rm",
@@ -2254,6 +2622,13 @@
             "kind": "unavailable"
           },
           "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.keep",
@@ -2315,6 +2690,13 @@
             "kind": "unavailable"
           },
           "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.label",
@@ -2365,6 +2747,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.read",
@@ -2446,6 +2835,13 @@
             "kind": "needs_framed"
           },
           "message": "needs_framed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.attach",
@@ -2544,6 +2940,16 @@
           }
         },
         {
+          "description": "Understands ordered SIZE_CONTROL before paint and for live updates.",
+          "name": "size_control",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Understands ordered SIZE_CONTROL before paint and for live updates.",
+            "type": "boolean"
+          }
+        },
+        {
           "description": "The terminal: `t7`, a name, or `machine/t7`.",
           "name": "terminal",
           "required": true,
@@ -2625,6 +3031,13 @@
             "kind": "cancelled"
           },
           "message": "cancelled"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.send",
@@ -2771,6 +3184,13 @@
             "kind": "unavailable"
           },
           "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.wait",
@@ -2789,7 +3209,7 @@
           }
         },
         {
-          "description": "Wait on children instead: all = until none is working, any = next news or a message to you.\n\n`all`: until none of the children is working (one that hasn't reported\nyet counts as working). `any`: the parent's unseen news (a turn ended, it\nblocked, it hit an error, it exited), else the next child to stop working; for the parent\nitself, also a message typed into it while it worked (reason `message`).\nA child with a sent launch task counts as working until its turn advances\npast delivery, or it reports done, blocked, error, or exits. Startup idle\ndoes not complete that task in either mode. Without a launch task, idle\nstill counts as stopped.",
+          "description": "Wait on children. Use all until none is working, or any for news or a message to you.\n\n`all`: until none of the children is working (one that hasn't reported\nyet counts as working). `any`: the parent's unseen news (a turn ended, it\nblocked, it hit an error, it exited), else the next child to stop working.\nFor the parent itself, a message typed into it while it worked also ends the wait\n(reason `message`). With no news, message, or working child, `any` returns immediately.\nA child with a sent launch task counts as working until its turn advances\npast delivery, or it reports done, blocked, error, or exits. Startup idle\ndoes not complete that task in either mode. Without a launch task, idle\nstill counts as stopped.",
           "name": "children",
           "required": false,
           "schema": {
@@ -2801,7 +3221,7 @@
                 "type": "null"
               }
             ],
-            "description": "Wait on children instead: all = until none is working, any = next news or a message to you.\n\n`all`: until none of the children is working (one that hasn't reported\nyet counts as working). `any`: the parent's unseen news (a turn ended, it\nblocked, it hit an error, it exited), else the next child to stop working; for the parent\nitself, also a message typed into it while it worked (reason `message`).\nA child with a sent launch task counts as working until its turn advances\npast delivery, or it reports done, blocked, error, or exits. Startup idle\ndoes not complete that task in either mode. Without a launch task, idle\nstill counts as stopped."
+            "description": "Wait on children. Use all until none is working, or any for news or a message to you.\n\n`all`: until none of the children is working (one that hasn't reported\nyet counts as working). `any`: the parent's unseen news (a turn ended, it\nblocked, it hit an error, it exited), else the next child to stop working.\nFor the parent itself, a message typed into it while it worked also ends the wait\n(reason `message`). With no news, message, or working child, `any` returns immediately.\nA child with a sent launch task counts as working until its turn advances\npast delivery, or it reports done, blocked, error, or exits. Startup idle\ndoes not complete that task in either mode. Without a launch task, idle\nstill counts as stopped."
           }
         },
         {
@@ -2886,6 +3306,13 @@
             "kind": "invalid_params"
           },
           "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.keys",
@@ -2967,6 +3394,13 @@
             "kind": "invalid_params"
           },
           "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.interrupt",
@@ -3046,6 +3480,13 @@
             "kind": "internal"
           },
           "message": "internal"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.put",
@@ -3395,6 +3836,13 @@
             "kind": "needs_update"
           },
           "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "machine.exec",
@@ -3545,6 +3993,13 @@
             "kind": "needs_update"
           },
           "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "file.read",
@@ -3656,6 +4111,13 @@
             "kind": "needs_update"
           },
           "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "file.write",
@@ -3769,6 +4231,13 @@
             "kind": "needs_update"
           },
           "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "file.edit",
@@ -3857,6 +4326,13 @@
             "kind": "needs_update"
           },
           "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "doc.get",
@@ -3935,6 +4411,13 @@
             "kind": "needs_update"
           },
           "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "doc.set",
@@ -4107,6 +4590,13 @@
             "kind": "incompatible"
           },
           "message": "incompatible"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "machine.add",
@@ -4180,7 +4670,15 @@
     },
     {
       "description": "The machines this core has added.",
-      "errors": [],
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
       "name": "machine.list",
       "paramStructure": "by-name",
       "params": [],
@@ -4200,6 +4698,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "machine.connect",
@@ -4245,6 +4750,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "machine.rename",
@@ -4285,6 +4797,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "machine.rm",

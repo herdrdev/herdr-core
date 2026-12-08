@@ -465,16 +465,19 @@ fn all_children_means_none_working_at_the_end_and_lists_the_finished_too() {
 }
 
 #[test]
-fn any_child_waits_even_when_all_are_idle() {
+fn any_child_returns_when_all_are_idle() {
     let s = session();
     let p = run(&s, &[], "sleep 100");
-    let kid = run(&s, &["--parent", &p], "r state=idle; w a; r state=working; r state=done; sleep 100");
-    wait_until("idle", || get(&s, &kid)["status"]["state"] == "idle");
-    let any = wait_children(&s, &p, "any");
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(!any.is_finished(), "nothing happened yet");
+    let idle = run(&s, &["--parent", &p, "--no-notify"], "r state=idle; sleep 100");
+    let done = run(&s, &["--parent", &p, "--no-notify"], "r state=working; w a; r state=done; sleep 100");
+    wait_until("idle", || get(&s, &idle)["status"]["state"] == "idle");
     touch(&s, "a");
-    assert_eq!(ended(&any.join().unwrap()), [kid]);
+    wait_until("done", || get(&s, &done)["status"]["state"] == "done");
+    let wait = || hc_in(&s, &p, &["wait", "--children", "any", "--timeout", "0.5"]);
+    assert_eq!(ended(&wait()), [done], "unseen news comes first");
+    let r = wait();
+    assert_eq!((r["ended"].as_bool(), r["reason"].as_str()), (Some(true), Some("children")), "{r}");
+    assert_eq!(r["children"], json!([]));
     let (_, err) = s.err(&["wait", "--children", "any", &p, "--output", "x"]);
     assert_eq!(err["error"]["kind"], "invalid_params", "not silently ignored");
 }

@@ -17,10 +17,10 @@ if [ ! -x "$bin" ]; then
     else
         git -C "$src" submodule update --init --depth 1 vendor/ghostty
     fi
-    (cd "$src" && CARGO_TARGET_DIR=/var/tmp/hc-upgrade/target cargo build -q --bin herdr-core)
+    (cd "$src" && CARGO_TARGET_DIR=/var/tmp/hc-upgrade/target cargo build --locked -q --bin herdr-core)
     mkdir -p "$(dirname "$bin")"
     cp /var/tmp/hc-upgrade/target/debug/herdr-core "$bin"
     git -C "$root" worktree remove --force "$src"
 fi
 cd "$root"
-HC_OLD_BIN="$bin" cargo test -q --test upgrade -- --nocapture
+HC_OLD_BIN="$bin" cargo test --locked -q --test upgrade -- --nocapture
