@@ -247,9 +247,10 @@ impl Relay {
 
 /// The replies programs read up to after a query: DA1, or DSR's `0n`.
 pub(crate) fn end_marker_len(bytes: &[u8]) -> Option<usize> {
-    if bytes.starts_with(b"\x1b[0n") {
-        return Some(4);
-    }
+    if bytes.starts_with(b"\x1b[0n") { Some(4) } else { da1_len(bytes) }
+}
+
+pub(crate) fn da1_len(bytes: &[u8]) -> Option<usize> {
     let rest = bytes.strip_prefix(b"\x1b[?")?;
     let n = rest.iter().take_while(|b| b.is_ascii_digit() || **b == b';').count();
     (rest.get(n) == Some(&b'c')).then_some(3 + n + 1)
