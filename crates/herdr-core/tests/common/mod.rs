@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod framed;
+pub mod holder;
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
