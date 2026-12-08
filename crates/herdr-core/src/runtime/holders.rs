@@ -52,7 +52,10 @@ impl Core {
                 Err(err)
                     if matches!(
                         err.kind(),
-                        io::ErrorKind::TimedOut | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionReset
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::UnexpectedEof
                     ) =>
                 {
                     std::thread::sleep(Duration::from_millis(50));
@@ -62,11 +65,16 @@ impl Core {
             };
             match connected {
                 Ok(stream) => adopted.extend(self.take_over(stream, false, &socket, None)?),
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    eprintln!("core: refused holder endpoint {}: {err}", socket.display());
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                    ) =>
+                {
+                    platform::remove_endpoint(&socket); // holder is gone or stale port reused
                 }
-                Err(_) => {
-                    platform::remove_endpoint(&socket); // its holder is gone (or stale port reused)
+                Err(err) => {
+                    eprintln!("core: kept holder endpoint {} after transient error: {err}", socket.display());
                 }
             }
         }

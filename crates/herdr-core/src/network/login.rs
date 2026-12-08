@@ -1,14 +1,13 @@
 use super::chain::{self, ChainEntry, Op, RelayEndpoint, clock, fingerprint, hex_decode_32, hex_encode};
 use super::client::{ClientError, HttpClient, LoginPollResponse, LoginStartRequest, LoginStartResponse};
 use super::net::{self, error};
-use super::store::{self, CachedTicket, LOCAL_NETWORK_VERSION, LocalNetwork, NetworkMode, PendingClaim, PendingLogin};
+use super::store::{self, CachedTicket, LocalNetwork, NetworkMode, PendingClaim, PendingLogin};
 use super::supervisor::notify_core;
 use super::{DEFAULT_PUBLIC_RELAYS, random_bytes, removed_error};
 use crate::paths::Paths;
 use iroh::SecretKey;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::time::Duration;
 
@@ -45,8 +44,7 @@ pub(crate) async fn login_hosted(
     let pending_login_path = store::pending_login_path(paths);
     // Hold network.lock only while reading/preparing initial state — never across the browser poll.
     let (key, expected_net_id, genesis_for_start, is_reattach) = {
-        let _lock = store::try_lock(paths)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "another network operation is in progress"))?;
+        let _lock = store::lock_now(paths)?;
         let existing = store::load_network(paths)?;
         let now = clock();
         let existing_live = existing
@@ -201,20 +199,17 @@ pub(crate) async fn login_hosted(
         Some(other) if other.replay().is_ok_and(|s| s.is_live_member(other.public_key(), clock())) => {
             return Err(error("another network was enrolled while waiting for login"));
         }
-        _ => LocalNetwork {
-            version: LOCAL_NETWORK_VERSION,
-            key: key.to_bytes(),
-            network_id: approved_net_id,
-            mode: NetworkMode::Hosted { cloud_url: cloud_url.to_string(), relays: relays.clone() },
-            entries,
-            seen_removed: BTreeSet::new(),
-            blocked: BTreeSet::new(),
-            hidden: BTreeSet::new(),
-            names: BTreeMap::new(),
-            ticket: Some(CachedTicket { token: ticket, exp }),
-            equivocation: None,
-            self_name: name,
-        },
+        _ => {
+            let mut local = LocalNetwork::new(
+                key.to_bytes(),
+                approved_net_id,
+                NetworkMode::Hosted { cloud_url: cloud_url.to_string(), relays: relays.clone() },
+                entries,
+            );
+            local.ticket = Some(CachedTicket { token: ticket, exp });
+            local.self_name = name;
+            local
+        }
     };
     let clean_host = crate::addr::clean_name(crate::platform::hostname().split('.').next().unwrap_or_default());
     let own_label = local.self_name.clone().unwrap_or(clean_host);
@@ -254,8 +249,7 @@ pub(crate) async fn create_self_hosted_network(
 
     let pending_claim_path = store::pending_claim_path(paths);
     let (key, genesis) = {
-        let _lock = store::try_lock(paths)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "another network operation is in progress"))?;
+        let _lock = store::lock_now(paths)?;
         let now = clock();
         if let Some(existing) = store::load_network(paths)?
             && existing.replay().is_ok_and(|state| state.is_live_member(existing.public_key(), now))
@@ -321,20 +315,13 @@ pub(crate) async fn create_self_hosted_network(
         return Err(error("this session is already enrolled in a network; run `hc network leave` first"));
     }
 
-    let mut local = LocalNetwork {
-        version: LOCAL_NETWORK_VERSION,
-        key: key.to_bytes(),
-        network_id: net_id,
-        mode: NetworkMode::SelfHosted { mirror_url: relay_url.to_string(), ca_sha256 },
-        entries: vec![genesis],
-        seen_removed: BTreeSet::new(),
-        blocked: BTreeSet::new(),
-        hidden: BTreeSet::new(),
-        names: BTreeMap::new(),
-        ticket: None,
-        equivocation: None,
-        self_name: name,
-    };
+    let mut local = LocalNetwork::new(
+        key.to_bytes(),
+        net_id,
+        NetworkMode::SelfHosted { mirror_url: relay_url.to_string(), ca_sha256 },
+        vec![genesis],
+    );
+    local.self_name = name;
     let clean_host = crate::addr::clean_name(crate::platform::hostname().split('.').next().unwrap_or_default());
     let own_label = local.self_name.clone().unwrap_or(clean_host);
     local.record_first_seen_name(own_pub, &own_label);

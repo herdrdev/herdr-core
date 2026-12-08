@@ -91,12 +91,16 @@ enum Cmd {
         action: MachineCmd,
     },
     /// Sign in to Herdr Cloud to start or attach your encrypted device network.
+    #[command(hide = true)]
     Login(LoginArgs),
     /// Invite another device to join your network (or list/cancel pending invites).
+    #[command(hide = true)]
     Invite(InviteArgs),
     /// Join an existing network with an invite code.
+    #[command(hide = true)]
     Join(JoinArgs),
     /// Inspect, leave, create, or configure your device network.
+    #[command(hide = true)]
     Network {
         #[command(subcommand)]
         action: NetworkCmd,

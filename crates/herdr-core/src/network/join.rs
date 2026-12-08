@@ -3,7 +3,7 @@ use super::chain::{
 };
 use super::client::{self, ClientError, HttpClient};
 use super::net::{self, NET_SYNC_ALPN, RelayConfigSpec};
-use super::store::{self, CachedTicket, LOCAL_NETWORK_VERSION, LocalNetwork, NetworkMode, PendingJoin};
+use super::store::{self, CachedTicket, LocalNetwork, NetworkMode, PendingJoin};
 use super::sync::{
     CHAIN_PAGE_LIMIT, MAX_JOIN_FRAME, MAX_SYNC_FRAME, PendingInvite, SYNC_TIMEOUT, SyncMsg, bad_data, ct_eq_32, denied,
     hash_token, read_frame, timeout_err, write_frame,
@@ -16,7 +16,7 @@ use iroh::endpoint::Connection;
 use iroh::{EndpointAddr, EndpointId, SecretKey, Signature};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -130,20 +130,10 @@ fn build_local_network(
         NetworkMode::Hosted { .. } => "hosted",
         NetworkMode::SelfHosted { .. } => "self_hosted",
     };
-    let mut local = LocalNetwork {
-        version: LOCAL_NETWORK_VERSION,
-        key: key.to_bytes(),
-        network_id,
-        mode,
-        entries,
-        seen_removed,
-        blocked: BTreeSet::new(),
-        hidden: BTreeSet::new(),
-        names: BTreeMap::new(),
-        ticket,
-        equivocation: None,
-        self_name: self_name.clone(),
-    };
+    let mut local = LocalNetwork::new(key.to_bytes(), network_id, mode, entries);
+    local.seen_removed = seen_removed;
+    local.ticket = ticket;
+    local.self_name = self_name.clone();
     if let Some(ref own) = self_name {
         local.record_first_seen_name(pubkey, own);
     }

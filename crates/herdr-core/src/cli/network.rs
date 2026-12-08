@@ -390,13 +390,7 @@ pub(super) fn network(
 
 pub(super) fn format_network_status(r: &Value) -> String {
     if r["joined"] != true {
-        let mut msg = String::from("Not joined to a network.");
-        if r["legacy_home_present"] == true {
-            msg.push_str(
-                "\nLegacy home-member.json found; Home was replaced by networks — run `hc login` or `hc join` to re-enroll.",
-            );
-        }
-        return msg;
+        return String::from("Not joined to a network.");
     }
     let net_id = r["network_id"].as_str().unwrap_or("?");
     let short_net = &net_id[..net_id.len().min(16)];

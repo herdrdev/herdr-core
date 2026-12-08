@@ -1025,10 +1025,6 @@
           "joined": {
             "type": "boolean"
           },
-          "legacy_home_present": {
-            "default": false,
-            "type": "boolean"
-          },
           "members": {
             "items": {
               "$ref": "#/components/schemas/NetworkMemberView"

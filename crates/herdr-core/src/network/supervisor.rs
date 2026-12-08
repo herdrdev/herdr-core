@@ -69,11 +69,6 @@ pub(crate) fn reload(core: &Arc<Core>) -> io::Result<()> {
     let local = match store::load_network(&core.paths)? {
         Some(local) => local,
         None => {
-            if store::has_legacy_home_state(&core.paths) {
-                eprintln!(
-                    "core: legacy home-member.json found; Home was replaced by networks — run `hc login` or `hc join` to re-enroll"
-                );
-            }
             crate::remote::forget_network_peers(core, &mut core.lock(), &BTreeSet::new());
             return Ok(());
         }
@@ -926,7 +921,8 @@ async fn ticket_refresh_loop(network: &Arc<Network>, core: &Arc<Core>) -> Result
                         let mut view = network.lock_view();
                         view.local.ticket = candidate.ticket;
                         view.local.mode = candidate.mode;
-                        // Reload cleanly so iroh recreates ActiveRelayActors with the refreshed auth token.
+                        // Reload so iroh spawns fresh ActiveRelayActors with the new auth_token
+                        // (iroh 1.5 caches connection_opts.auth_token when each relay actor starts).
                         return Ok(RunOutcome::Reload);
                     }
                     Err(err) => {

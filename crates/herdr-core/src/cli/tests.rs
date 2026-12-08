@@ -46,8 +46,8 @@ fn network_cli_formats_invites_qr_and_status_and_parses_subcommands() {
         "{cancel}"
     );
 
-    let not_joined = format_network_status(&json!({"joined": false, "legacy_home_present": true}));
-    assert!(not_joined.contains("Not joined") && not_joined.contains("home-member.json"), "{not_joined}");
+    let not_joined = format_network_status(&json!({"joined": false}));
+    assert!(not_joined.contains("Not joined"), "{not_joined}");
 
     let qr = render_qr("herdr-invite/1:abc").unwrap();
     let lines: Vec<_> = qr.text.lines().collect();

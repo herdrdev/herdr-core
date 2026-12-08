@@ -453,16 +453,6 @@ pub(crate) fn tailnet(ip: IpAddr) -> bool {
     }
 }
 
-/// Private addresses reachable on a local network or tailnet (RFC 1918 LAN,
-/// RFC 6598 tailnet/CGNAT, and IPv6 ULA including Tailscale).
-#[cfg(test)]
-pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => v4.is_private() || tailnet(IpAddr::V4(v4)),
-        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
-    }
-}
-
 pub(crate) fn routable(ip: IpAddr) -> bool {
     !ip.is_unspecified()
         && !ip.is_multicast()
@@ -713,12 +703,6 @@ mod tests {
                 SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 6000),
             ]
         );
-        for addr in ["10.0.0.5", "172.16.4.2", "192.168.1.10", "100.65.10.2", "fd7a:115c:a1e0::42", "fd12:3456::1"] {
-            assert!(is_private_ip(addr.parse().unwrap()), "{addr} should be private");
-        }
-        for addr in ["1.1.1.1", "203.0.113.10", "2001:db8::1", "127.0.0.1", "::1"] {
-            assert!(!is_private_ip(addr.parse().unwrap()), "{addr} must not be private");
-        }
         assert_eq!(route_prefix("100.87.26.114".parse().unwrap(), Some(32)), 10);
         assert_eq!(route_prefix("fd7a:115c:a1e0::1".parse().unwrap(), Some(128)), 48);
         assert_eq!(route_prefix("192.168.1.233".parse().unwrap(), Some(24)), 24);

@@ -1,7 +1,9 @@
 use super::chain::{
-    self, ChainEntry, EquivocationProof, MAX_CHAIN_BYTES, MAX_CHAIN_ENTRIES, NetworkState, Op, RelayEndpoint, Scope,
+    self, ChainEntry, EquivocationProof, MAX_CHAIN_BYTES, MAX_CHAIN_ENTRIES, NetworkState, Op, RelayEndpoint,
 };
 use super::client::{AppendOutcome, ClientError, HttpClient};
+pub use super::invites::PendingInviteSummary;
+pub(crate) use super::invites::{InviteRequest, PendingInvite};
 use super::net::{self, NET_SYNC_ALPN};
 use super::store;
 use super::{Network, SyncState, View};
@@ -9,12 +11,10 @@ use crate::api::CoreInfo;
 use crate::runtime::Core;
 use iroh::endpoint::{Connection, WeakConnectionHandle};
 use iroh::{EndpointAddr, EndpointId, Signature};
-use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -29,7 +29,6 @@ pub(super) const CHAIN_PAGE_LIMIT: usize = 256;
 
 const MAX_CAS_RETRIES: usize = 5;
 const MAX_HINTS: usize = 32;
-const MAX_PENDING_INVITES: usize = 64;
 const PUSH_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_BACKGROUND_PUSHES: usize = 32;
 const MAX_SYNC_CONNS_PER_PEER: usize = 4;
@@ -54,15 +53,6 @@ pub(super) fn hash_token(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-fn format_scope_short(scope: &Scope) -> String {
-    match scope {
-        Scope::Everyone => "everyone".into(),
-        Scope::Nobody => "nobody".into(),
-        Scope::Selected(keys) if keys.is_empty() => "nobody".into(),
-        Scope::Selected(keys) => keys.iter().map(|k| k.to_string()[..8].to_string()).collect::<Vec<_>>().join(","),
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum SyncMsg {
@@ -78,6 +68,8 @@ pub(super) enum SyncMsg {
         hints: Vec<SocketAddr>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         home_relay: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        entries: Vec<ChainEntry>,
     },
     PushEntries {
         network_id: [u8; 32],
@@ -102,66 +94,6 @@ pub(super) enum SyncMsg {
     Error {
         message: String,
     },
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct InviteRequest {
-    pub admin: bool,
-    pub inbound: Scope,
-    pub outbound: Scope,
-    pub expires_at: Option<u64>,
-    pub ttl_secs: Option<u64>,
-    pub hidden: bool,
-}
-
-#[derive(Clone)]
-pub(crate) struct PendingInvite {
-    pub id: String,
-    pub token_hash: [u8; 32],
-    /// Populated only on the value returned by `create_invite`; cleared before storing in `Network::invites`.
-    pub join_token: String,
-    pub admin: bool,
-    pub inbound: Scope,
-    pub outbound: Scope,
-    pub expires_at_policy: Option<u64>,
-    pub invite_expires_at: u64,
-    pub reserved_by: Option<EndpointId>,
-    pub hidden: bool,
-}
-
-impl fmt::Debug for PendingInvite {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PendingInvite")
-            .field("id", &self.id)
-            .field("admin", &self.admin)
-            .field("invite_expires_at", &self.invite_expires_at)
-            .field("reserved_by", &self.reserved_by)
-            .finish()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct PendingInviteSummary {
-    pub id: String,
-    pub admin: bool,
-    pub inbound: String,
-    pub outbound: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at_policy: Option<u64>,
-    pub invite_expires_at: u64,
-}
-
-impl PendingInvite {
-    fn summary(&self) -> PendingInviteSummary {
-        PendingInviteSummary {
-            id: self.id.clone(),
-            admin: self.admin,
-            inbound: format_scope_short(&self.inbound),
-            outbound: format_scope_short(&self.outbound),
-            expires_at_policy: self.expires_at_policy,
-            invite_expires_at: self.invite_expires_at,
-        }
-    }
 }
 
 pub(super) async fn write_frame<T: Serialize, W: AsyncWrite + Unpin>(tx: &mut W, msg: &T) -> io::Result<()> {
@@ -463,7 +395,7 @@ impl Network {
         }
     }
 
-    fn build_hello(&self, core: &Core, peer: EndpointId) -> SyncMsg {
+    fn build_hello(&self, core: &Core, peer: EndpointId, entries: Vec<ChainEntry>) -> SyncMsg {
         let me = self.endpoint.id();
         let (rev, head_hash, name, allow_lo, share_terminal) = {
             let view = self.lock_view();
@@ -485,7 +417,31 @@ impl Network {
             core_info: share_terminal.then(|| core.info.clone()),
             hints: if share_terminal { filter_hints(self.own_hints(allow_lo), allow_lo) } else { Vec::new() },
             home_relay,
+            entries,
         }
+    }
+
+    fn catchup_entries_for(&self, peer_rev: u64, peer_head_hash: [u8; 32]) -> Vec<ChainEntry> {
+        let view = self.lock_view();
+        let start_rev = if view.state.rev > peer_rev {
+            peer_rev.saturating_add(1)
+        } else if view.state.rev == peer_rev && view.state.head_hash != peer_head_hash {
+            peer_rev
+        } else {
+            return Vec::new();
+        };
+        let budget = MAX_SYNC_FRAME / 2;
+        let mut total = 0usize;
+        let mut out = Vec::new();
+        for entry in view.local.entries.iter().filter(|e| e.rev >= start_rev) {
+            let size = serde_json::to_vec(entry).map_or(usize::MAX, |b| b.len() + 2);
+            if total.saturating_add(size) > budget {
+                break;
+            }
+            total += size;
+            out.push(entry.clone());
+        }
+        out
     }
 
     pub(super) async fn append_op(&self, core: &Arc<Core>, op: Op) -> io::Result<ChainEntry> {
@@ -728,14 +684,20 @@ impl Network {
                 break;
             }
             let reply = match msg {
-                SyncMsg::Hello { network_id, rev, head_hash, name, core_info, hints, home_relay } => {
+                SyncMsg::Hello { network_id, rev, head_hash, name, core_info, hints, home_relay, entries } => {
+                    if network_id == self.network_id && !entries.is_empty() {
+                        let _ = self.apply_committed_entries_from(&core, Some(remote), entries).await;
+                    }
                     match self
                         .process_peer_hello(
                             &core, remote, network_id, rev, head_hash, name, core_info, hints, home_relay,
                         )
                         .await
                     {
-                        Ok(()) => self.build_hello(&core, remote),
+                        Ok(()) => {
+                            let catchup = self.catchup_entries_for(rev, head_hash);
+                            self.build_hello(&core, remote, catchup)
+                        }
                         Err(message) => SyncMsg::Error { message },
                     }
                 }
@@ -874,13 +836,24 @@ impl Network {
             }
         };
 
-        let hello = self.build_hello(core, peer_key);
-        if let Ok(SyncMsg::Hello { network_id, rev, head_hash, name, core_info, hints, home_relay }) =
+        let hello = self.build_hello(core, peer_key, Vec::new());
+        if let Ok(SyncMsg::Hello { network_id, rev, head_hash, name, core_info, hints, home_relay, entries }) =
             exchange_frame(&conn, &hello, SYNC_TIMEOUT, MAX_SYNC_FRAME).await
         {
-            let _ = self
+            if network_id == self.network_id && !entries.is_empty() {
+                let _ = self.apply_committed_entries_from(core, Some(peer_key), entries).await;
+            }
+            if self
                 .process_peer_hello(core, peer_key, network_id, rev, head_hash, name, core_info, hints, home_relay)
-                .await;
+                .await
+                .is_ok()
+            {
+                let catchup = self.catchup_entries_for(rev, head_hash);
+                if !catchup.is_empty() {
+                    let msg = SyncMsg::PushEntries { network_id: self.network_id, entries: catchup };
+                    let _ = send_push(&conn, &msg).await;
+                }
+            }
         }
     }
 
@@ -955,72 +928,6 @@ impl Network {
         }
         while tasks.join_next().await.is_some() {}
     }
-
-    pub(super) fn create_invite(&self, req: InviteRequest) -> io::Result<PendingInvite> {
-        let now = chain::clock();
-        {
-            let view = self.lock_view();
-            if view.local.equivocation.is_some() {
-                return Err(denied("network is quarantined due to equivocation"));
-            }
-            if !view.state.is_live_admin(self.endpoint.id(), now) {
-                return Err(denied("only live network admins can create invites"));
-            }
-        }
-        if req.admin && (req.expires_at.is_some() || req.outbound != Scope::Everyone) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "admins must have no expiry and outbound=everyone",
-            ));
-        }
-        if req.expires_at.is_some_and(|exp| exp <= now) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "member expiry must be in the future"));
-        }
-
-        let mut invites = self.live_invites(now);
-        if invites.len() >= MAX_PENDING_INVITES {
-            return Err(io::Error::other(format!("too many pending invites (limit {MAX_PENDING_INVITES})")));
-        }
-        let mut id = chain::hex_encode(&super::random_bytes::<4>());
-        while invites.contains_key(&id) {
-            id = chain::hex_encode(&super::random_bytes::<4>());
-        }
-        let join_token = chain::hex_encode(&super::random_bytes::<32>());
-        let invite_expires_at = now.saturating_add(req.ttl_secs.unwrap_or(INVITE_TTL_SECS).clamp(1, INVITE_TTL_SECS));
-        let stored = PendingInvite {
-            id: id.clone(),
-            token_hash: hash_token(&join_token),
-            join_token: String::new(),
-            admin: req.admin,
-            inbound: req.inbound,
-            outbound: req.outbound,
-            expires_at_policy: req.expires_at,
-            invite_expires_at,
-            reserved_by: None,
-            hidden: req.hidden,
-        };
-        invites.insert(id, stored.clone());
-        Ok(PendingInvite { join_token, ..stored })
-    }
-
-    pub(crate) fn list_invites(&self) -> Vec<PendingInviteSummary> {
-        let invites = self.live_invites(chain::clock());
-        let mut out: Vec<PendingInviteSummary> = invites.values().map(PendingInvite::summary).collect();
-        out.sort_by(|a, b| a.invite_expires_at.cmp(&b.invite_expires_at).then_with(|| a.id.cmp(&b.id)));
-        out
-    }
-
-    pub(super) fn cancel_invite(&self, id: Option<&str>) -> usize {
-        let mut invites = self.live_invites(chain::clock());
-        match id {
-            Some(target) => usize::from(invites.remove(target).is_some()),
-            None => {
-                let count = invites.len();
-                invites.clear();
-                count
-            }
-        }
-    }
 }
 
 async fn exchange_frame(conn: &Connection, msg: &SyncMsg, limit: Duration, max_resp: usize) -> io::Result<SyncMsg> {
@@ -1050,6 +957,7 @@ async fn dial_and_push(endpoint: iroh::Endpoint, addr: EndpointAddr, msg: &SyncM
 
 #[cfg(test)]
 mod tests {
+    use super::chain::Scope;
     use super::*;
     use iroh::SecretKey;
 

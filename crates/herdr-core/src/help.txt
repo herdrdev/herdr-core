@@ -24,15 +24,9 @@ Talk to programs
                               --children: your helpers). Use it instead of sleep.
   put <t> <file>              send a file beside it, print where it landed
 
-Machines & Network
-  machine add|ls|login|update|rename|rm|access|block
-                              SSH, command (--via 'fly ssh console -a x --pty=false -C'),
-                              and encrypted network devices
-  login [--cloud <url>]       sign in to Herdr Cloud to start your device network
-  invite [--no-admin]         mint, list (--list), or cancel (--cancel) a 10m invite
-  join [code]                 join a network with an invite code (or stdin/prompt)
-  network status|leave|new|relays
-                              inspect, leave locally, create a self-hosted network, or set relays
+Machines
+  machine add|ls|login|update|rename|rm   machines over SSH or a command
+                              (--via 'fly ssh console -a x --pty=false -C')
 
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code

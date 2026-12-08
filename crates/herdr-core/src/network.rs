@@ -3,6 +3,7 @@
 
 pub mod chain;
 pub(crate) mod client;
+mod invites;
 mod join;
 mod links;
 mod login;
@@ -202,8 +203,6 @@ pub struct NetworkStatusResult {
     pub ticket_exp: Option<u64>,
     #[serde(default)]
     pub equivocated: bool,
-    #[serde(default)]
-    pub legacy_home_present: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<NetworkMemberView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

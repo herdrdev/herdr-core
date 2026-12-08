@@ -4,7 +4,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 
 const IPV6_ALIAS_SUFFIX: &str = ".herdr-net.invalid";
-const LEGACY_IPV6_ALIAS_SUFFIX: &str = ".herdr-home.invalid";
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct System;
@@ -15,7 +14,7 @@ pub(super) fn format_ipv6_alias(ip: Ipv6Addr) -> String {
 
 pub(super) fn ipv6_alias(host: &str) -> Option<Ipv6Addr> {
     let rest = host.strip_prefix("ip6-")?;
-    let hex = rest.strip_suffix(IPV6_ALIAS_SUFFIX).or_else(|| rest.strip_suffix(LEGACY_IPV6_ALIAS_SUFFIX))?;
+    let hex = rest.strip_suffix(IPV6_ALIAS_SUFFIX)?;
     if hex.len() != 32 {
         return None;
     }

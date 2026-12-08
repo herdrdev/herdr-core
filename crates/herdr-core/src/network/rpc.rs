@@ -216,10 +216,7 @@ impl Network {
 
         match mode {
             store::NetworkMode::Hosted { cloud_url, .. } => {
-                let mut bootstrap_secret = chain::hex_encode(&random_bytes::<32>());
-                while bootstrap_secret.eq_ignore_ascii_case(&invite.join_token) {
-                    bootstrap_secret = chain::hex_encode(&random_bytes::<32>());
-                }
+                let bootstrap_secret = chain::hex_encode(&random_bytes::<32>());
                 let secret_hash = client::sha256_hex(bootstrap_secret.as_bytes());
                 let cloud_exp = match mirror.register_bootstrap(&self.secret_key, &net_hex, &secret_hash).await {
                     Ok(exp) => exp,
@@ -307,6 +304,10 @@ impl Network {
                 .local
                 .resolve_member(&view.state, member)
                 .map_err(|msg| RpcError::invalid_params(msg).with_hint("see `hc machine ls`"))?;
+            if target == self.endpoint.id() {
+                return Err(RpcError::invalid_params("cannot revoke this device from itself")
+                    .with_hint("use `hc network leave` to leave the network from this device"));
+            }
             (target, view.local.display_name_for(&view.state, target))
         };
         let entry = self.append_op(core, chain::Op::RevokeMember { target }).await.map_err(append_rpc_error)?;
@@ -363,6 +364,15 @@ impl Network {
             let next_admin = p.admin.unwrap_or(current.admin);
             if next_admin && (next_expiry.is_some() || next_outbound != chain::Scope::Everyone) {
                 return Err(RpcError::invalid_params("admins must have no expiry and outbound=everyone"));
+            }
+
+            if target == self.endpoint.id()
+                && p.admin == Some(false)
+                && current.admin
+                && (p.inbound.is_some() || p.outbound.is_some() || p.no_expiry || p.extend.is_some())
+            {
+                return Err(RpcError::invalid_params("cannot demote this device and change its access in one command")
+                    .with_hint("change its access from another admin, or demote it on its own"));
             }
 
             // Demote before restricting and promote after widening/clearing expiry so
@@ -622,7 +632,6 @@ fn status_with(
     machines: &[Machine],
     removed_net: Option<[u8; 32]>,
 ) -> Result<NetworkStatusResult, RpcError> {
-    let legacy_home_present = store::has_legacy_home_state(paths);
     let build_status = |local: &LocalNetwork,
                         state: Option<&chain::NetworkState>,
                         peer_cores: &BTreeMap<EndpointId, crate::api::CoreInfo>,
@@ -677,7 +686,6 @@ fn status_with(
             sync_error,
             ticket_exp: local.ticket.as_ref().map(|t| t.exp),
             equivocated: local.equivocation.is_some(),
-            legacy_home_present,
             members: state.map(|s| member_views(local, s, peer_cores, own)).unwrap_or_default(),
             blocked,
             shadowed,
@@ -692,7 +700,7 @@ fn status_with(
     }
 
     let Some(local) = store::load_network(paths).map_err(|e| RpcError::internal(e.to_string()))? else {
-        return Ok(NetworkStatusResult { legacy_home_present, ..Default::default() });
+        return Ok(NetworkStatusResult::default());
     };
     let own = local.public_key();
     let state = local.replay().ok();
@@ -713,8 +721,7 @@ fn leave_local(paths: &Paths) -> io::Result<NetworkLeaveResult> {
     if !paths.state.exists() {
         return Ok(NetworkLeaveResult { left: false, network_id: None, own_key: None, note: None });
     }
-    let _lock = store::try_lock(paths)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "another network operation is in progress"))?;
+    let _lock = store::lock_now(paths)?;
     let saved = store::load_network(paths).ok().flatten();
     let (network_id, own_key) = match &saved {
         Some(local) => (Some(hex_encode(&local.network_id)), Some(local.public_key().to_string())),

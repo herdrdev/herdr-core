@@ -94,10 +94,8 @@ there when you're done or stuck.
 
 ## Work on another machine
 
-Add machines over SSH (`hc machine add`), or connect your devices in an
-encrypted peer-to-peer network (`hc login`, `hc invite`, `hc join`,
-`hc network status|leave|new|relays`, `hc machine access|block`). Then use
-`--on`. Your own file tools only touch this machine; use hc for files there.
+Add it once, then use `--on`. Your own file tools only touch this machine;
+use hc for files there.
 
 ```sh
 hc machine add vps                       # an ssh host; --via <cmd>, --hidden for sandboxes

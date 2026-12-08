@@ -13,7 +13,7 @@ pub struct Peer {
     #[serde(default)]
     pub outbox: Vec<Value>,
     /// Only network membership can keep this reverse route around.
-    #[serde(default, alias = "home", skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) network: bool,
 }
 

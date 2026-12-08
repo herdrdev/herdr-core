@@ -7,20 +7,22 @@ use crate::api::{MachineAccessParams, MachineAddParams, MachineBlockParams, Mach
 pub(super) enum MachineCmd {
     /// Add a machine you reach with ssh: hc machine add vps.
     Add(MachineAddParams),
-    /// List SSH and network machines.
+    /// List machines.
     Ls,
     /// Log in again (a password or code) after the machine says it needs one.
     /// On Windows: reconnect once its SSH keys work.
     Login(MachineParams),
     /// Copy this hc there and restart hc there (its terminals keep running).
     Update(MachineParams),
-    /// Give an SSH machine a new name here.
+    /// Give a machine a new name here.
     Rename(MachineRenameParams),
-    /// Forget an SSH machine or revoke a network device (admins only).
+    /// Forget a machine.
     Rm(MachineParams),
     /// Update a network device's inbound/outbound scope, admin role, or expiry (admins only).
+    #[command(hide = true)]
     Access(MachineAccessParams),
     /// Block or unblock a network device locally on this core.
+    #[command(hide = true)]
     Block(MachineBlockParams),
 }
 

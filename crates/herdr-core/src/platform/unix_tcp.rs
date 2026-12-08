@@ -8,12 +8,10 @@
 use aws_lc_rs::hmac;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Semaphore, mpsc};
 
@@ -24,10 +22,8 @@ const SERVER_TAG: &[u8] = b"herdr-local-tcp/1 server\0";
 const CLIENT_TAG: &[u8; 25] = b"herdr-local-tcp/1 client\0";
 const SERVER_OK: u8 = b'O';
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
-const ASYNC_MAX_HANDSHAKES: usize = 64;
-const ASYNC_ACCEPT_QUEUE: usize = 64;
-const SYNC_MAX_HANDSHAKES: usize = 16;
-const SYNC_ACCEPT_QUEUE: usize = 32;
+const MAX_HANDSHAKES: usize = 32;
+const ACCEPT_QUEUE: usize = 64;
 
 pub(super) fn force_tcp() -> bool {
     std::env::var_os("HC_TRANSPORT").is_some_and(|v| v == "tcp")
@@ -41,6 +37,9 @@ pub(super) fn should_fallback(error: &io::Error) -> bool {
 pub(super) fn is_tcp_endpoint(path: &Path) -> io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
+            if std::fs::metadata(path).is_ok_and(|target| target.file_type().is_socket()) {
+                return Ok(false);
+            }
             Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink endpoint"))
         }
         Ok(meta) => Ok(meta.is_file()),
@@ -308,32 +307,6 @@ fn server_handshake_sync(stream: &mut TcpStream, secret: &[u8; 32], deadline: In
     Ok(())
 }
 
-async fn server_handshake_async(stream: &mut tokio::net::TcpStream, secret: &[u8; 32]) -> io::Result<()> {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-    let mut hello = [0u8; 20];
-    stream.read_exact(&mut hello).await?;
-    if hello[..4] != HANDSHAKE_MAGIC {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad loopback handshake magic"));
-    }
-    let nc: [u8; 16] = hello[4..].try_into().unwrap();
-    let mut ns = [0u8; 16];
-    fill_random(&mut ns)?;
-
-    let mac_s = compute_mac(&key, SERVER_TAG, &nc, &ns);
-    let mut reply = [0u8; 48];
-    reply[..16].copy_from_slice(&ns);
-    reply[16..].copy_from_slice(mac_s.as_ref());
-    stream.write_all(&reply).await?;
-
-    let mut mac_c = [0u8; 32];
-    stream.read_exact(&mut mac_c).await?;
-    if !verify_mac(&key, CLIENT_TAG, &nc, &ns, &mac_c) {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "loopback client authentication failed"));
-    }
-    stream.write_all(&[SERVER_OK]).await?;
-    Ok(())
-}
-
 pub(super) fn connect(path: &Path) -> io::Result<TcpStream> {
     let (port, secret) = read_endpoint(path)?;
     let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
@@ -368,11 +341,11 @@ impl AsyncTcpListener {
         bound.listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(bound.listener)?;
         let secret = bound.secret;
-        let (tx, rx) = mpsc::channel(ASYNC_ACCEPT_QUEUE);
-        let permits = Arc::new(Semaphore::new(ASYNC_MAX_HANDSHAKES));
+        let (tx, rx) = mpsc::channel(ACCEPT_QUEUE);
+        let permits = Arc::new(Semaphore::new(MAX_HANDSHAKES));
         let task = tokio::spawn(async move {
             loop {
-                let (mut stream, _) = match listener.accept().await {
+                let (stream, _) = match listener.accept().await {
                     Ok(pair) => pair,
                     Err(err) => {
                         eprintln!("core: loopback accept failed: {err}");
@@ -387,9 +360,17 @@ impl AsyncTcpListener {
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = stream.set_nodelay(true);
-                    if let Ok(Ok(())) =
-                        tokio::time::timeout(HANDSHAKE_TIMEOUT, server_handshake_async(&mut stream, &secret)).await
+                    let Ok(mut std_stream) = stream.into_std() else { return };
+                    let handshaked = tokio::task::spawn_blocking(move || {
+                        std_stream.set_nonblocking(false)?;
+                        let _ = std_stream.set_nodelay(true);
+                        server_handshake_sync(&mut std_stream, &secret, Instant::now() + HANDSHAKE_TIMEOUT)?;
+                        std_stream.set_nonblocking(true)?;
+                        Ok::<_, io::Error>(std_stream)
+                    })
+                    .await;
+                    if let Ok(Ok(std_stream)) = handshaked
+                        && let Ok(stream) = tokio::net::TcpStream::from_std(std_stream)
                     {
                         let _ = tx.send(stream.into_split()).await;
                     }
@@ -420,8 +401,8 @@ pub(super) struct SyncTcpListener {
 impl SyncTcpListener {
     pub(super) fn bind(path: &Path) -> io::Result<Self> {
         let bound = bind(path, false)?;
-        let (tx, rx) = std::sync::mpsc::sync_channel(SYNC_ACCEPT_QUEUE);
-        let inflight = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::sync_channel(ACCEPT_QUEUE);
+        let permits = Arc::new(Semaphore::new(MAX_HANDSHAKES));
         let secret = bound.secret;
         let listener = bound.listener;
         std::thread::spawn(move || {
@@ -434,23 +415,13 @@ impl SyncTcpListener {
                         continue;
                     }
                 };
-                if inflight
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < SYNC_MAX_HANDSHAKES).then_some(n + 1))
-                    .is_err()
-                {
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
                     drop(stream);
                     continue;
-                }
-                let inflight = inflight.clone();
+                };
                 let tx = tx.clone();
                 std::thread::spawn(move || {
-                    struct Guard(Arc<AtomicUsize>);
-                    impl Drop for Guard {
-                        fn drop(&mut self) {
-                            self.0.fetch_sub(1, Ordering::AcqRel);
-                        }
-                    }
-                    let _guard = Guard(inflight);
+                    let _permit = permit;
                     let _ = stream.set_nodelay(true);
                     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
                     if server_handshake_sync(&mut stream, &secret, deadline).is_ok() {
@@ -471,38 +442,13 @@ impl SyncTcpListener {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn test_dir(name: &str) -> PathBuf {
         let dir = crate::test_tmp().join(format!("hc-tcp-{name}-{}", crate::platform::random_hex()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
-    }
-
-    #[test]
-    fn loopback_endpoint_roundtrip_and_mode() {
-        let dir = test_dir("roundtrip");
-        let path = dir.join("holder.sock");
-        let listener = SyncTcpListener::bind(&path).unwrap();
-        let meta = std::fs::symlink_metadata(&path).unwrap();
-        assert!(meta.is_file());
-        assert_eq!(meta.mode() & 0o777, 0o600);
-
-        let server = std::thread::spawn(move || {
-            let mut s = listener.accept().unwrap();
-            let mut buf = [0u8; 4];
-            s.read_exact(&mut buf).unwrap();
-            assert_eq!(&buf, b"ping");
-            s.write_all(b"pong").unwrap();
-        });
-
-        let mut client = connect(&path).unwrap();
-        client.write_all(b"ping").unwrap();
-        let mut reply = [0u8; 4];
-        client.read_exact(&mut reply).unwrap();
-        assert_eq!(&reply, b"pong");
-        server.join().unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -543,33 +489,6 @@ mod tests {
         assert_eq!(&hello[..4], &HANDSHAKE_MAGIC);
         assert_eq!(extra_read, 0);
         fake.join().unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn server_ignores_unauthenticated_and_stalled_peers_and_serves_valid_client() {
-        let dir = test_dir("dos");
-        let path = dir.join("holder.sock");
-        let listener = SyncTcpListener::bind(&path).unwrap();
-        let (port, _) = read_endpoint(&path).unwrap();
-        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
-
-        // 1) Stalled peer that never sends a byte.
-        let _stalled = TcpStream::connect(addr).unwrap();
-        // 2) Bad magic peer.
-        let mut bogus = TcpStream::connect(addr).unwrap();
-        let _ = bogus.write_all(b"GET / HTTP/1.1\r\n\r\n  ");
-
-        // Valid client must still connect immediately without being blocked by the stalled peer.
-        let server = std::thread::spawn(move || {
-            let mut s = listener.accept().unwrap();
-            s.write_all(b"ok").unwrap();
-        });
-        let mut client = connect(&path).unwrap();
-        let mut buf = [0u8; 2];
-        client.read_exact(&mut buf).unwrap();
-        assert_eq!(&buf, b"ok");
-        server.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -89,6 +89,23 @@ pub struct LocalNetwork {
 }
 
 impl LocalNetwork {
+    pub fn new(key: [u8; 32], network_id: [u8; 32], mode: NetworkMode, entries: Vec<ChainEntry>) -> Self {
+        Self {
+            version: LOCAL_NETWORK_VERSION,
+            key,
+            network_id,
+            mode,
+            entries,
+            seen_removed: BTreeSet::new(),
+            blocked: BTreeSet::new(),
+            hidden: BTreeSet::new(),
+            names: BTreeMap::new(),
+            ticket: None,
+            equivocation: None,
+            self_name: None,
+        }
+    }
+
     pub fn secret_key(&self) -> SecretKey {
         SecretKey::from_bytes(&self.key)
     }
@@ -112,19 +129,6 @@ impl LocalNetwork {
         }
         self.names.insert(key, candidate.to_string());
         true
-    }
-
-    #[cfg(test)]
-    pub fn display_name(&self, key: EndpointId) -> String {
-        let hex = key.to_string();
-        let Some(name) = self.names.get(&key) else {
-            return hex[..8].to_string();
-        };
-        let collides = self
-            .names
-            .iter()
-            .any(|(&other, other_name)| other != key && other_name == name && !self.seen_removed.contains(&other));
-        if collides { format!("{name}~{}", &hex[..4]) } else { name.clone() }
     }
 
     pub fn display_name_for(&self, state: &NetworkState, key: EndpointId) -> String {
@@ -261,14 +265,15 @@ pub fn udp_path(paths: &Paths) -> PathBuf {
     paths.state.join("network-udp.json")
 }
 
-pub fn has_legacy_home_state(paths: &Paths) -> bool {
-    paths.state.join("home-member.json").exists()
-}
-
 pub fn try_lock(paths: &Paths) -> io::Result<Option<std::fs::File>> {
     crate::platform::private_dir(&paths.state)?;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(lock_path(paths))?;
     Ok(crate::platform::try_lock(&lock).then_some(lock))
+}
+
+pub fn lock_now(paths: &Paths) -> io::Result<std::fs::File> {
+    try_lock(paths)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "another network operation is in progress"))
 }
 
 pub async fn acquire_lock(paths: &Paths) -> io::Result<std::fs::File> {
@@ -410,7 +415,7 @@ mod tests {
     impl TempPaths {
         fn new(label: &str) -> Self {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let root = std::env::temp_dir().join(format!("hc-net-store-{label}-{}-{n}", std::process::id()));
+            let root = crate::test_tmp().join(format!("hc-net-store-{label}-{}-{n}", std::process::id()));
             let state = root.join("state");
             std::fs::create_dir_all(&state).unwrap();
             let paths = Paths {
@@ -575,18 +580,17 @@ mod tests {
         assert!(local.record_first_seen_name(peer_a.public(), "dev"));
         assert!(!local.record_first_seen_name(peer_a.public(), "renamed"));
         assert_eq!(local.names.get(&peer_a.public()).map(String::as_str), Some("dev"));
-        assert_eq!(local.display_name(peer_a.public()), "dev");
+        assert_eq!(local.display_name_for(&s2, peer_a.public()), "dev");
 
         // Unnamed peer falls back to 8-hex key prefix.
-        assert_eq!(local.display_name(peer_b.public()), peer_b.public().to_string()[..8]);
+        assert_eq!(local.display_name_for(&s2, peer_b.public()), peer_b.public().to_string()[..8]);
 
         // Collision disambiguates both live members with `name~<4hex>`.
         assert!(local.record_first_seen_name(peer_b.public(), "dev"));
-        let a_disp = local.display_name(peer_a.public());
-        let b_disp = local.display_name(peer_b.public());
+        let a_disp = local.display_name_for(&s2, peer_a.public());
+        let b_disp = local.display_name_for(&s2, peer_b.public());
         assert_eq!(a_disp, format!("dev~{}", &peer_a.public().to_string()[..4]));
         assert_eq!(b_disp, format!("dev~{}", &peer_b.public().to_string()[..4]));
-        assert_eq!(local.display_name_for(&s2, peer_a.public()), a_disp);
 
         // Ambiguous name returns error listing matching short keys.
         let err = local.resolve_member(&s2, "dev").unwrap_err();
@@ -613,18 +617,8 @@ mod tests {
         let s3 = s2.apply_entry(&revoke_b).unwrap();
         record_removed_keys(&mut local.seen_removed, &s2, &s3, founder.public());
         assert!(local.seen_removed.contains(&peer_b.public()));
-        assert_eq!(local.display_name(peer_a.public()), "dev");
+        assert_eq!(local.display_name_for(&s3, peer_a.public()), "dev");
         assert_eq!(local.resolve_member(&s3, "dev").unwrap(), peer_a.public());
-    }
-
-    #[test]
-    fn legacy_home_state_detected_without_modifying_file() {
-        let tmp = TempPaths::new("legacy");
-        assert!(!has_legacy_home_state(&tmp.paths));
-        let legacy = tmp.paths.state.join("home-member.json");
-        std::fs::write(&legacy, b"{\"legacy\":true}").unwrap();
-        assert!(has_legacy_home_state(&tmp.paths));
-        assert_eq!(std::fs::read(&legacy).unwrap(), b"{\"legacy\":true}");
     }
 
     #[test]

@@ -34,7 +34,7 @@ impl Stream {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn set_write_timeout(&self, dur: Option<std::time::Duration>) -> io::Result<()> {
         match self {
             Self::Unix(s) => s.set_write_timeout(dur),
