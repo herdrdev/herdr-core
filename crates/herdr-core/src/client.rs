@@ -4,7 +4,7 @@ use crate::paths::Paths;
 use crate::platform::{self, Stream};
 use crate::rpc::RpcError;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -142,8 +142,21 @@ pub(crate) fn spawn_core(paths: &Paths, explicit: bool) -> Result<Stream, RpcErr
 }
 
 pub fn require_existing(paths: &Paths) -> Result<Stream, RpcError> {
-    platform::connect(&paths.socket)
-        .map_err(|e| platform::connect_error(&e, true).unwrap_or_else(|| unavailable(e.to_string())))
+    platform::connect(&paths.socket).map_err(existing_connect_error)
+}
+
+pub(crate) fn connect_if_listening(paths: &Paths) -> Result<Option<Stream>, RpcError> {
+    match platform::connect(&paths.socket) {
+        Ok(stream) => Ok(Some(stream)),
+        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+            listening_elsewhere(paths).map_or(Ok(None), Err)
+        }
+        Err(err) => Err(existing_connect_error(err)),
+    }
+}
+
+fn existing_connect_error(err: io::Error) -> RpcError {
+    platform::connect_error(&err, true).unwrap_or_else(|| unavailable(err.to_string()))
 }
 
 /// This session's core runs, but on a socket this env doesn't point at.
@@ -222,23 +235,26 @@ fn spawn_with_environment(paths: &Paths, args: &[&str], log: &str, explicit: boo
     let core = args.first() == Some(&"serve");
     let exe = if core { platform::core_executable(&exe) } else { exe };
     let mut cmd = Command::new(exe);
-    // Serve validates the handoff again under core.lock. If it becomes invalid
-    // during startup, serve keeps the environment it launched with.
+    // Serve validates the handoff again under core.lock. Applying it before spawn keeps
+    // the replacement process's initial environment free of caller/agent variables.
     let clean = core
-        && !crate::restart::has_environment(paths)
-        && platform::core_environment(&mut cmd, &paths.state, !explicit);
-    // A core or holder started from inside a terminal is not that terminal's:
-    // ending the terminal must not end them.
-    cmd.args(args)
-        .env_remove(crate::sweep::VAR)
+        && (crate::restart::apply_handoff(paths, &mut cmd)
+            || platform::core_environment(&mut cmd, &paths.state, !explicit));
+    cmd.args(args);
+    spawn_service(cmd, &log, clean)
+}
+
+pub(crate) fn spawn_service(mut cmd: Command, log: &std::path::Path, clean: bool) -> std::io::Result<()> {
+    // Services started from a terminal must outlive that terminal.
+    cmd.env_remove(crate::sweep::VAR)
         .env_remove(crate::resume::TOKEN)
         .env_remove(platform::LOGIN_CAPTURE)
         .env(crate::sweep::RUNTIME, "1");
     #[cfg(target_os = "linux")]
-    if let Some(started) = platform::systemd::spawn(&cmd, &log, clean) {
+    if let Some(started) = platform::systemd::spawn(&cmd, log, clean) {
         return started;
     }
-    if platform::spawn_core_job(&mut cmd, &log, clean) {
+    if platform::spawn_core_job(&mut cmd, log, clean) {
         return Ok(());
     }
     let log = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
@@ -251,10 +267,21 @@ fn spawn_with_environment(paths: &Paths, args: &[&str], log: &str, explicit: boo
 const START_WAIT: Duration = Duration::from_secs(15);
 
 pub fn wait_for_socket(path: &std::path::Path, what: &str) -> Result<Stream, String> {
+    wait_for_startup(path, what, || None)
+}
+
+pub(crate) fn wait_for_startup(
+    path: &std::path::Path,
+    what: &str,
+    failure: impl Fn() -> Option<String>,
+) -> Result<Stream, String> {
     let start = Instant::now();
     loop {
         if let Ok(stream) = platform::connect(path) {
             return Ok(stream);
+        }
+        if let Some(reason) = failure() {
+            return Err(reason);
         }
         if start.elapsed() > START_WAIT {
             return Err(format!("{what} did not start within {} s", START_WAIT.as_secs()));

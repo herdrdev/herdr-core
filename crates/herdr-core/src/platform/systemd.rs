@@ -59,13 +59,25 @@ pub(super) fn runtime_dir() -> PathBuf {
 /// The user's runtime dir when this process uses it and a user manager runs
 /// there. Err(true): the default runtime dir but no manager (warn); Err(false):
 /// a custom runtime dir (isolated sessions, tests), which stays on its own.
-fn manager() -> Result<PathBuf, bool> {
+pub(super) fn manager() -> Result<PathBuf, bool> {
     let run = runtime_dir();
     let ours = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()).map_or_else(|| run.clone(), PathBuf::from);
     match (ours == run, run.join("systemd/private").exists()) {
         (true, true) => Ok(run),
         (default, _) => Err(default),
     }
+}
+
+pub(super) fn version() -> u32 {
+    static VERSION: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| {
+        Command::new("systemd-run")
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8_lossy(&out.stdout).split_whitespace().nth(1)?.parse::<u32>().ok())
+            .unwrap_or(u32::MAX)
+    })
 }
 
 const NO_MANAGER: &str = "hc: no systemd user manager here: the core ends with whatever started it";
@@ -110,15 +122,7 @@ pub fn spawn(cmd: &Command, log: &Path, clean: bool) -> Option<io::Result<()>> {
     let args: Vec<&OsStr> = cmd.get_args().collect();
     let name = format!("hc-{}-{}", args.first().and_then(|a| a.to_str()).unwrap_or("run"), &super::random_hex()[..8]);
     let here = std::env::current_dir().ok().filter(|d| d.is_dir()).unwrap_or_else(|| PathBuf::from("/"));
-    static VERSION: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let version = *VERSION.get_or_init(|| {
-        Command::new("systemd-run")
-            .arg("--version")
-            .output()
-            .ok()
-            .and_then(|out| String::from_utf8_lossy(&out.stdout).split_whitespace().nth(1)?.parse::<u32>().ok())
-            .unwrap_or(u32::MAX)
-    });
+    let version = version();
     let dir = match write_environment(&run, &name, &env) {
         Ok(dir) => dir,
         Err(e) => return Some(Err(e)),
@@ -334,6 +338,20 @@ pub fn start_logout_linger() {
     if manager().is_ok() {
         linger();
     }
+}
+
+pub(super) async fn ensure_and_observe_linger() -> (Option<bool>, Option<String>) {
+    if manager().is_err() {
+        return (None, None);
+    }
+    if let Some(user) = login_user()
+        && linger_enabled(Path::new("/var/lib/systemd/linger"), &user) == Some(false)
+    {
+        let mut cmd = tokio::process::Command::new("loginctl");
+        cmd.args(["--no-ask-password", "enable-linger", "--", &user]);
+        let _ = stop_delay_command(cmd).await;
+    }
+    observe_logout_linger().await
 }
 
 async fn observe_logout_linger() -> (Option<bool>, Option<String>) {
