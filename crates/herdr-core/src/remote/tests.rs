@@ -4,6 +4,36 @@ use crate::paths::Paths;
 use std::sync::atomic::AtomicBool;
 
 #[tokio::test]
+async fn orphan_notifications_require_the_parent_cores_current_connection() {
+    let root = crate::test_tmp().join(format!("hc-orphan-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let parent = Arc::new(Conn::default());
+    let neighbor = Arc::new(Conn::default());
+    for (conn, id, name) in [(&parent, "parent-id", "parent"), (&neighbor, "neighbor-id", "neighbor")] {
+        assert!(peer_joined(&core, conn, &json!({"core": {"id": id, "name": name}})));
+    }
+    let notice = json!({"parent": "parent-id/t3"});
+    assert_eq!(orphaned(&core, Some(&neighbor), &notice).await.unwrap_err().kind, "denied");
+    assert!(orphaned(&core, Some(&parent), &notice).await.is_ok());
+    let replacement = Arc::new(Conn::default());
+    assert!(peer_joined(&core, &replacement, &json!({"core": {"id": "parent-id", "name": "parent"}})));
+    assert_eq!(orphaned(&core, Some(&parent), &notice).await.unwrap_err().kind, "denied");
+    assert!(orphaned(&core, Some(&replacement), &notice).await.is_ok());
+    for conn in [&neighbor, &replacement] {
+        peer_left(&core, conn);
+    }
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn removing_or_replacing_a_machine_drops_its_status_poll() {
     for replacement in [false, true] {
         let root = std::path::PathBuf::from(format!("/var/tmp/hc-poll-{}", crate::platform::random_hex()));
@@ -29,10 +59,11 @@ async fn removing_or_replacing_a_machine_drops_its_status_poll() {
             .spawn()
             .unwrap();
         let dialed = crate::machines::Dialed {
-            stdin: child.stdin.take().unwrap(),
-            stdout: tokio::io::BufReader::new(child.stdout.take().unwrap()),
-            stderr: child.stderr.take().unwrap(),
-            child,
+            stdin: Box::new(child.stdin.take().unwrap()),
+            stdout: tokio::io::BufReader::new(Box::new(child.stdout.take().unwrap())),
+            stderr: Some(child.stderr.take().unwrap()),
+            child: Some(child),
+            home: None,
             hello: json!({}),
         };
         let owner = core.clone();
@@ -140,6 +171,7 @@ async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
         let conn = Arc::new(Conn::default());
         conn.with(|out| out.open(7));
         let (old_frames, mut old_rx) = mpsc::unbounded_channel();
+        conn.outbox().set_relayed(7, true);
         core.lock().relayed.insert(
             (conn_key(&conn), 7),
             Relayed {
@@ -181,6 +213,53 @@ async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
 }
 
 #[tokio::test]
+async fn detaching_a_relay_drops_output_waiting_for_credit() {
+    let root = crate::test_tmp().join(format!("hc-relay-detach-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let conn = Arc::new(Conn::default());
+    conn.with(|out| {
+        out.open(7);
+        out.set_relayed(7, true);
+        assert!(out.data(7, &vec![b'x'; wire::WINDOW + 1]));
+        while out.next_frame().is_some() {}
+        assert_eq!(out.queued(7), 1);
+    });
+    let (frames, mut rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    lock(&line.streams).insert(17, Stream { sink: (conn.clone(), 7), remote_cols: None, size_control: false });
+    core.lock().relayed.insert(
+        (conn_key(&conn), 7),
+        Relayed {
+            line: line.clone(),
+            there: 17,
+            conn: conn.clone(),
+            machine: "away".into(),
+            terminal: "t1".into(),
+            params: json!({}),
+            active_at: std::time::Instant::now(),
+            size_pending: false,
+            automatic_input: false,
+        },
+    );
+
+    assert!(relay_in(&core, &conn, 7, wire::CLOSE, b""));
+    assert_eq!(rx.try_recv().unwrap(), wire::encode(17, wire::CLOSE, b""));
+    assert_eq!(conn.outbox().next_frame().unwrap(), wire::encode(7, wire::CLOSE, b""));
+    assert!(conn.outbox().next_frame().is_none());
+    assert!(!lock(&line.streams).contains_key(&17));
+    assert!(!core.lock().relayed.contains_key(&(conn_key(&conn), 7)));
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn reattach_applies_missed_sizes_without_replaying_delivered_activity() {
     let root = crate::test_tmp().join(format!("hc-reattach-{}", crate::platform::random_hex()));
     let paths = Paths {
@@ -204,6 +283,10 @@ async fn reattach_applies_missed_sizes_without_replaying_delivered_activity() {
     for (ch, active_at, target, via) in
         [(7, now - Duration::from_secs(1), "t1", &old), (8, now, "t1", &old), (9, now, "t2", &line)]
     {
+        conn.with(|out| {
+            out.open(ch);
+            out.set_relayed(ch, true);
+        });
         core.lock().relayed.insert(
             (conn_key(&conn), ch),
             Relayed {
@@ -251,10 +334,11 @@ async fn reattach_applies_missed_sizes_without_replaying_delivered_activity() {
 
 #[tokio::test]
 async fn reconnect_rejects_downgrade_before_mapping_fallback_data() {
-    for stalled in [false, true] {
+    for (feature, stalled) in ["resize_notifications", "size_control"].into_iter().flat_map(|f| [(f, false), (f, true)])
+    {
         // The immediate relay is capable, but its deeper path has downgraded.
         let (frames, mut rx) = mpsc::unbounded_channel();
-        let line = Line::new(frames, &json!({"features": ["resize_notifications"]}));
+        let line = Line::new(frames, &json!({"features": [feature]}));
         let conn = Arc::new(Conn::default());
         conn.with(|out| {
             out.open(7);
@@ -270,17 +354,17 @@ async fn reconnect_rejects_downgrade_before_mapping_fallback_data() {
                 .call_into(
                     "relay",
                     "terminal.attach",
-                    json!({"observe": true, "resumed": true, "resize_notifications": true}),
-                    Some(((sink, 7), true)),
+                    json!({"observe": true, "resumed": true, (feature): true}),
+                    Some(((sink, 7), Some(feature))),
                     Duration::from_secs(1),
                 )
                 .await
         });
         let request = rx.recv().await.unwrap();
         let request: Value = serde_json::from_slice(&request[wire::HEADER..]).unwrap();
-        line.take_reply(json!({"id": request["id"], "result": {"channel": 9, "resize_notifications": false}}));
+        line.take_reply(json!({"id": request["id"], "result": {"channel": 9, (feature): false}}));
         // Model buffered DATA consumed before the awakened caller can run.
-        if let Some((sink, here)) = lock(&line.streams).get(&9) {
+        if let Some(Stream { sink: (sink, here), .. }) = lock(&line.streams).get(&9) {
             sink.with(|out| {
                 out.data(*here, b"unsupported fallback paint");
             });
@@ -463,8 +547,414 @@ fn remote_misses_and_renames_keep_subscribers_on_the_current_machine() {
 
 #[test]
 fn the_line_lost_notice_shows_even_if_the_line_dropped_mid_sequence() {
-    let mut screen = ghostty_vt::Terminal::new(80, 24, 0);
-    screen.write(b"\x1b_Gm=1;AAAA");
-    screen.write(lost_notice("rohan").as_bytes());
-    assert!(screen.plain_text().contains("[line to rohan lost"));
+    let mut peer = ghostty_vt::Terminal::new(48, 3, 1 << 20);
+    peer.write(b"top-row\r\nsecond-row\r\nbottom-row");
+    let mut viewer = ghostty_vt::Terminal::new(48, 3, 1 << 20);
+    viewer.write(&peer.paint(0));
+    let before = viewer.plain_text();
+    viewer.write(b"\x1b_Gm=1;AAAA");
+    viewer.write(lost_notice("rohan", 48).as_bytes());
+    assert!(viewer.plain_text().contains("[line to rohan lost; reconnecting...]"));
+    viewer.write(&peer.paint(0));
+    let after = viewer.plain_text();
+    assert_eq!(after, before, "the notice must not add lines to scrollback");
+}
+
+#[test]
+fn the_line_lost_notice_fits_narrow_grids_without_changing_autowrap() {
+    for (cols, text) in [(11, "[line lost]"), (4, "lost"), (1, "!"), (0, "!")] {
+        for wrap in [true, false] {
+            let mut viewer = ghostty_vt::Terminal::new(cols.max(1), 2, 1 << 20);
+            viewer.write(if wrap { b"\x1b[?7h" } else { b"\x1b[?7l" });
+            assert_eq!(viewer.dec_mode(7), wrap);
+            viewer.write(b"x\r\ny");
+            viewer.write(lost_notice("rohan", u64::from(cols)).as_bytes());
+            assert_eq!(viewer.dec_mode(7), wrap);
+            assert_eq!(viewer.plain_text().trim_end(), format!("x\n{text}"), "width {cols}, autowrap {wrap}");
+            assert_eq!(viewer.paint(1), viewer.paint(0), "no scrollback at width {cols}, autowrap {wrap}");
+        }
+    }
+}
+
+#[test]
+fn frames_on_a_connection_that_never_relayed_do_not_wait_for_the_state_lock() {
+    let root = crate::test_tmp().join(format!("hc-relay-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let conn = Arc::new(Conn::default());
+    // Stands in for output being parsed.
+    let parsing = core.lock();
+    let (done, credited) = std::sync::mpsc::channel();
+    let c = core.clone();
+    let credit =
+        std::thread::spawn(move || done.send(relay_in(&c, &conn, 7, wire::CREDIT, &1u32.to_le_bytes())).unwrap());
+    let relayed = credited.recv_timeout(std::time::Duration::from_secs(2));
+    drop(parsing);
+    credit.join().unwrap();
+    assert_eq!(relayed, Ok(false));
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn frames_on_a_local_channel_do_not_wait_for_the_state_lock_when_another_channel_is_relayed() {
+    let root = crate::test_tmp().join(format!("hc-relay-shared-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let conn = Arc::new(Conn::default());
+    conn.with(|out| {
+        out.open(1);
+        out.set_relayed(1, true);
+        out.open(2);
+    });
+    // Stands in for output being parsed.
+    let parsing = core.lock();
+    let (done, credited) = std::sync::mpsc::channel();
+    let c = core.clone();
+    let credit =
+        std::thread::spawn(move || done.send(relay_in(&c, &conn, 2, wire::CREDIT, &1u32.to_le_bytes())).unwrap());
+    let relayed = credited.recv_timeout(std::time::Duration::from_secs(2));
+    drop(parsing);
+    credit.join().unwrap();
+    assert_eq!(relayed, Ok(false));
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection() {
+    let root = crate::test_tmp().join(format!("hc-sec-p1-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let home_id = iroh::SecretKey::generate().public();
+    let key1 = iroh::SecretKey::generate().public();
+    let key2 = iroh::SecretKey::generate().public();
+    let sandbox: Machine = serde_json::from_value(json!({
+        "name": "sandbox", "target": format!("home:{key1}"), "id": "sb-core", "host": "home", "version": "test"
+    }))
+    .unwrap();
+    let impostor: Machine = serde_json::from_value(json!({
+        "name": "sandbox2", "target": format!("home:{key2}"), "id": "sb-core", "host": "home", "version": "test"
+    }))
+    .unwrap();
+    core.lock().machines.push(sandbox.clone());
+
+    let parent_id = core
+        .lock()
+        .reg
+        .create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0)
+        .unwrap();
+    let grant1 = grant_key(Some(home_id), &sandbox).unwrap();
+    let grant2 = grant_key(Some(home_id), &impostor).unwrap();
+    assert_ne!(grant1, grant2, "Home grant keys must bind to member key, not bare core id");
+    assert_ne!(grant1, sandbox.id);
+    // Insert grant1 (plus a legacy bare core-id grant that must not authorize a Home line).
+    {
+        let mut st = core.lock();
+        let t = st.reg.terminals.get_mut(&parent_id).unwrap();
+        t.afar.insert(grant1.clone());
+        t.afar.insert(sandbox.id.clone());
+        t.pid = Some(999999);
+        st.screens.insert(parent_id, ghostty_vt::Terminal::new(80, 24, core.history_bytes()));
+    }
+
+    let (frames, mut rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    let call_reply = |rx: &mut mpsc::UnboundedReceiver<Vec<u8>>| -> Value {
+        let frame = rx.try_recv().expect("reply frame");
+        serde_json::from_slice(&frame[wire::HEADER..]).unwrap()
+    };
+
+    // 1. Restricted peer: read, get, wait, and send --force are denied.
+    for (id, method, params) in [
+        (1, "terminal.read", json!({"terminal": "t1"})),
+        (2, "terminal.get", json!({"terminal": "t1"})),
+        (3, "terminal.wait", json!({"terminal": "t1", "timeout": 1})),
+        (4, "terminal.send", json!({"terminal": "t1", "text": "x", "force": true})),
+    ] {
+        from_machine(
+            core.clone(),
+            sandbox.clone(),
+            line.clone(),
+            json!({"id": id, "method": method, "params": params}),
+            grant1.clone(),
+            true,
+            None,
+        )
+        .await;
+        let reply = call_reply(&mut rx);
+        assert_eq!(reply["error"]["data"]["kind"], "denied", "{method}: {reply}");
+    }
+
+    from_machine(
+        core.clone(),
+        impostor.clone(),
+        line.clone(),
+        json!({"id": 5, "method": "terminal.get", "params": {"terminal": "t1"}}),
+        grant2,
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied");
+
+    // 3. Home callbacks cannot wait on children. SSH callbacks may still force a send.
+    from_machine(
+        core.clone(),
+        sandbox.clone(),
+        line.clone(),
+        json!({"id": 6, "method": "terminal.wait", "params": {"terminal": "t1", "children": "all", "timeout": 1}}),
+        grant1.clone(),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied");
+    let mut ssh = sandbox.clone();
+    ssh.target = "ssh-box".into();
+    from_machine(
+        core.clone(),
+        ssh.clone(),
+        line.clone(),
+        json!({"id": 7, "method": "terminal.send", "params": {"terminal": "t1", "text": "y", "force": true}}),
+        ssh.id,
+        false,
+        None,
+    )
+    .await;
+    let forced = call_reply(&mut rx);
+    assert!(forced.get("result").is_some(), "SSH parent send --force: {forced}");
+
+    // 4. Outbound-off refuses --force and any non-parent terminal id on terminal.send, but allows --wait.
+    from_machine(
+        core.clone(),
+        sandbox.clone(),
+        line.clone(),
+        json!({"id": 8, "method": "terminal.send", "params": {"terminal": "t1", "text": "hi", "force": true}}),
+        grant1.clone(),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied");
+
+    from_machine(
+        core.clone(),
+        sandbox.clone(),
+        line.clone(),
+        json!({"id": 9, "method": "terminal.send", "params": {"terminal": "t1", "caller": "t1", "text": "hi", "wait": true, "timeout": 0.05}}),
+        grant1.clone(),
+        true,
+        None,
+    )
+    .await;
+    let wait_reply = call_reply(&mut rx);
+    assert!(wait_reply.get("result").is_some(), "outbound-off send --wait to parent must be allowed: {wait_reply}");
+
+    let other_id = {
+        let mut st = core.lock();
+        st.reg.create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0).unwrap()
+    };
+    let other_addr = crate::terminals::address(other_id);
+    from_machine(
+        core.clone(),
+        sandbox.clone(),
+        line.clone(),
+        json!({"id": 10, "method": "terminal.send", "params": {"terminal": other_addr, "text": "hi"}}),
+        grant1.clone(),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied");
+
+    // 5. Remote notes stay capped per parent at MAX_AFAR_NOTES_PER_PARENT (32)
+    // and each note body is capped at MAX_AFAR_NOTE_BYTES on a UTF-8 boundary.
+    let huge_utf8 = format!("a{}", "é".repeat(3000)); // 6001 bytes; 4095 is last valid char boundary <= 4096
+    from_machine(
+        core.clone(),
+        sandbox.clone(),
+        line.clone(),
+        json!({"method": "notes", "params": {"parent": "t1", "text": huge_utf8}}),
+        grant1.clone(),
+        true,
+        None,
+    )
+    .await;
+    for i in 0..40 {
+        from_machine(
+            core.clone(),
+            sandbox.clone(),
+            line.clone(),
+            json!({"method": "notes", "params": {"parent": "t1", "text": format!("msg-{i}")}}),
+            grant1.clone(),
+            true,
+            None,
+        )
+        .await;
+    }
+    {
+        let st = core.lock();
+        let notes = &st.afar_notes[&parent_id];
+        assert_eq!(notes.len(), MAX_AFAR_NOTES_PER_PARENT);
+        assert_eq!(notes[0].text.len(), 4095);
+        assert!(notes[0].text.starts_with("aé"));
+        assert_eq!(notes[1].text, "msg-0");
+    }
+
+    // 5b. Restricted terminal.send skips last_send wait bookkeeping; unrestricted records it.
+    from_machine(
+        core.clone(),
+        sandbox.clone(),
+        line.clone(),
+        json!({"id": 11, "method": "terminal.send", "params": {"terminal": "t1", "caller": "t9", "text": "report"}}),
+        grant1.clone(),
+        true,
+        None,
+    )
+    .await;
+    let reply = call_reply(&mut rx);
+    assert!(reply.get("result").is_some(), "restricted send to parent should succeed: {reply}");
+    assert!(core.lock().last_send.is_empty(), "restricted callbacks must not leave last_send records");
+
+    from_machine(
+        core.clone(),
+        sandbox.clone(),
+        line.clone(),
+        json!({"id": 12, "method": "terminal.send", "params": {"terminal": "t1", "caller": "t9", "text": "hello"}}),
+        grant1.clone(),
+        false,
+        None,
+    )
+    .await;
+    let reply = call_reply(&mut rx);
+    assert!(reply.get("result").is_some(), "unrestricted send to parent should succeed: {reply}");
+    assert!(core.lock().last_send.contains_key(&("sandbox/t9".to_string(), parent_id)));
+
+    mirror_replace(
+        &core,
+        &sandbox,
+        vec![
+            json!("not-an-object"),
+            json!({"address": "here/t1", "state": "live"}),
+            json!({"address": "other/t2", "state": "live"}),
+            json!({"address": "t3", "state": "live"}),
+        ],
+    );
+    {
+        let st = core.lock();
+        let m = &st.mirrors[&sandbox.id];
+        assert_eq!(m.len(), 1);
+        assert!(m.contains_key("sandbox/t3"));
+    }
+    mirror_event(
+        &core,
+        &sandbox,
+        json!({"type": "created", "terminal": "here/t1", "data": {"address": "here/t1", "state": "live"}}),
+    );
+    // Non-object created/restarted data must be ignored rather than panicking.
+    mirror_event(&core, &sandbox, json!({"type": "created", "terminal": "t9", "data": [1, 2, 3]}));
+    mirror_event(&core, &sandbox, json!({"type": "restarted", "terminal": "t9", "data": "bad"}));
+    assert!(!core.lock().mirrors[&sandbox.id].contains_key("t1"));
+    assert!(!core.lock().mirrors[&sandbox.id].contains_key("here/t1"));
+    assert!(!core.lock().mirrors[&sandbox.id].contains_key("sandbox/t9"));
+    // Retained-byte budget caps total mirrored data per machine.
+    let big_title = "x".repeat(600_000);
+    for i in 10..20 {
+        mirror_event(
+            &core,
+            &sandbox,
+            json!({"type": "created", "terminal": format!("t{i}"), "data": {"address": format!("t{i}"), "title": big_title}}),
+        );
+    }
+    assert!(core.lock().mirror_bytes[&sandbox.id] <= MAX_MIRROR_TOTAL_BYTES);
+    assert!(core.lock().mirrors[&sandbox.id].len() < 10, "retained mirror byte budget must reject excess records");
+    let huge = vec![b'x'; MAX_MIRROR_LINE_BYTES + 1];
+    assert!(!mirror_events(&core, &sandbox, &line, &huge), "oversized newline-free mirror buffer must close line");
+
+    let ssh_conn = Arc::new(Conn::default());
+    let mut home_conn_inner = Conn::default();
+    home_conn_inner.home = true;
+    let home_conn = Arc::new(home_conn_inner);
+    let peer_hello = json!({"core": {"id": "ssh-peer-1", "name": "box"}, "calls_you": "here"});
+    assert!(peer_joined(&core, &ssh_conn, &peer_hello));
+    assert!(!peer_joined(&core, &home_conn, &peer_hello), "Home peer must not hijack an SSH peer route");
+    // Disconnect the SSH peer with an empty outbox, but keep a live child whose parent is `box/t1`.
+    let child_id = {
+        let mut st = core.lock();
+        st.reg
+            .create(
+                crate::terminals::NewTerminal {
+                    argv: vec!["sh".into()],
+                    parent: Some("box/t1".into()),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap()
+    };
+    peer_left(&core, &ssh_conn);
+    assert!(!peer_joined(&core, &home_conn, &peer_hello), "offline SSH peer with live children stays reserved");
+    assert!(!core.lock().peers["ssh-peer-1"].home);
+    // Once the child finishes (and has no un-noted news), Home migration is allowed.
+    {
+        let mut st = core.lock();
+        st.reg.finish(child_id, Some(0), None, "exited", 2);
+    }
+    assert!(peer_joined(&core, &home_conn, &peer_hello), "SSH peer with no line, outbox, or live children can migrate");
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn tell_peer_frames_each_child_note_separately() {
+    let root = crate::test_tmp().join(format!("hc-tell-peer-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let (ptx, mut prx) = mpsc::unbounded_channel();
+    let pline = Line::new(ptx, &json!({}));
+    {
+        let mut st = core.lock();
+        st.peers.insert(
+            "peer-1".into(),
+            Peer { name: "desk".into(), calls_me: "box".into(), outbox: Vec::new(), home: true },
+        );
+        st.peer_lines.insert("peer-1".into(), (1, pline));
+        route::tell_peer(&core, &mut st, "desk/t1", &["<hc>note-1</hc>".into(), "<hc>note-2</hc>".into()]);
+    }
+    let f1 = prx.try_recv().expect("first child note frame");
+    let f2 = prx.try_recv().expect("second child note frame");
+    let m1: Value = serde_json::from_slice(&f1[wire::HEADER..]).unwrap();
+    let m2: Value = serde_json::from_slice(&f2[wire::HEADER..]).unwrap();
+    assert_eq!(m1["params"]["text"], "<hc>note-1</hc>");
+    assert_eq!(m2["params"]["text"], "<hc>note-2</hc>");
+    assert!(prx.try_recv().is_err());
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
 }

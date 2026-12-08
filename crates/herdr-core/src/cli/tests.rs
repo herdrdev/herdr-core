@@ -6,6 +6,106 @@ fn parsed(args: &[&str]) -> Cmd {
 }
 
 #[test]
+fn home_output_shows_member_names_access_online_and_linger_warning() {
+    let list = json!({"members": [
+        {"name": "boat", "core": {"id": "boat"}, "online": true},
+        {"name": "phone", "core": null, "online": false},
+        {"name": "sandbox", "core": {"id": "sandbox"}, "online": false,
+         "policy": {"inbound": {"selected": ["hex"]}, "expires_at": 100, "outbound_off": true},
+         "inbound_names": ["boat"]}
+    ]});
+    let shown = home_output(&list, true, None);
+    assert!(
+        shown.contains("boat")
+            && shown.contains("(core)")
+            && shown.contains("online")
+            && shown.contains("in: everyone, out: on"),
+        "{shown}"
+    );
+    assert!(shown.contains("phone") && shown.contains("(client)") && shown.contains("offline"), "{shown}");
+    assert!(
+        shown.contains("sandbox") && shown.contains("(sandbox)") && shown.contains("in: boat, out: off"),
+        "{shown}"
+    );
+    let access_nobody = json!({"member": {"name": "sandbox"}, "policy": {"inbound": "nobody", "outbound_off": true}});
+    assert_eq!(
+        home_output(&access_nobody, true, None),
+        "sandbox can receive connections from nobody. Outbound access is off (parent-terminal reports only)."
+    );
+    let access_names = home_output(
+        &json!({
+            "member": {"name": "box"},
+            "policy": {"inbound": {"selected": ["0000000000000000000000000000000000000000000000000000000000000000"]}, "outbound_off": true},
+            "inbound_names": ["desk", "phone"],
+        }),
+        true,
+        None,
+    );
+    assert_eq!(
+        access_names,
+        "box can receive connections from desk, phone. Outbound access is off (parent-terminal reports only)."
+    );
+    let init = home_output(
+        &json!({
+            "listening": "1.2.3.4:8443",
+            "keeps_running_after_logout": false,
+            "logout_linger_user": "alice",
+        }),
+        true,
+        None,
+    );
+    assert!(init.contains("warning:") && init.contains("sudo loginctl enable-linger -- alice"), "{init}");
+    let host = "my-home";
+    let invite_val = json!({"token": "herdr-home/0:abc", "expires_in_secs": 600, "ssh_host": host});
+    let piped = home_output(&invite_val, true, None);
+    assert!(
+        piped.contains("Run 'hc join'")
+            && piped.contains("  herdr-home/0:abc")
+            && !piped.contains("hc join herdr-home/0:abc")
+            && piped.contains(&format!("hc join {host}")),
+        "{piped}"
+    );
+    assert!(!piped.contains('▀') && !piped.contains('▄') && !piped.contains('█'), "piped invite must not draw QR");
+    let tty = home_output(&invite_val, true, Some((100, 50)));
+    assert!(
+        tty.contains("Run 'hc join'") && tty.contains("  herdr-home/0:abc") && tty.contains(&format!("hc join {host}"))
+    );
+    assert!(tty.contains('▀') || tty.contains('▄') || tty.contains('█'), "tty invite must include QR");
+    let small = home_output(&invite_val, true, Some((20, 10)));
+    assert!(small.contains("  herdr-home/0:abc"), "small tty must still print the invite code: {small}");
+    assert!(small.contains("make the window bigger to scan"), "{small}");
+    assert!(!small.contains('▀') && !small.contains('▄') && !small.contains('█'), "small tty must omit broken QR");
+    let temp_invite = home_output(&invite_val, false, Some((100, 50)));
+    assert!(temp_invite.contains("  herdr-home/0:abc") && !temp_invite.contains("Or over SSH"));
+    assert!(temp_invite.contains('▀') || temp_invite.contains('▄') || temp_invite.contains('█'));
+
+    assert_eq!(home_output(&json!({"invites": []}), true, None), "No pending invitations.");
+    let inv_list = home_output(
+        &json!({"invites": [{"id": "deadbeef", "expires_in_secs": 500, "temp": true, "ttl": 1800, "inbound": "nobody"}]}),
+        true,
+        None,
+    );
+    assert!(
+        inv_list.contains("deadbeef") && inv_list.contains("sandbox (1800s)") && inv_list.contains("in: nobody"),
+        "{inv_list}"
+    );
+    assert_eq!(home_output(&json!({"cancelled": 2}), true, None), "Cancelled 2 pending invitations.");
+
+    let qr = render_qr("herdr-home/0:abc").unwrap();
+    let lines: Vec<_> = qr.text.lines().collect();
+    assert_eq!(qr.rows, lines.len());
+    // 2-module quiet zone: top half-block line is all light spaces inside black-on-white ANSI.
+    let top = lines[0].strip_prefix("\x1b[30;107m").unwrap().strip_suffix("\x1b[0m").unwrap();
+    assert_eq!(top.chars().count(), qr.cols);
+    assert!(top.chars().all(|c| c == ' '));
+    assert!(lines[1].contains('█') || lines[1].contains('▀') || lines[1].contains('▄'));
+    assert!(lines.iter().all(|l| {
+        let inner = l.strip_prefix("\x1b[30;107m").unwrap().strip_suffix("\x1b[0m").unwrap();
+        inner.chars().count() == qr.cols
+    }));
+}
+
+#[test]
 fn the_picker_orders_by_last_change_by_what_needs_you_and_by_name() {
     let t = |address: &str, name: &str, state: Option<&str>, ms: u64| {
         let status = state.map(|s| serde_json::json!({"state": s}));

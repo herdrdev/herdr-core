@@ -5,6 +5,8 @@ use crate::holder_proto as proto;
 use crate::rpc::RpcError;
 use crate::runtime::{Core, State};
 use crate::terminals::Terminal;
+use crate::wire::Conn;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// Pause between the paste and Enter, so the program sees them apart.
@@ -18,6 +20,20 @@ const STARTUP_MS: u64 = 10_000;
 /// The longest a send waits for a starting agent to settle.
 const SETTLE_MAX: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy)]
+enum ReplyKind {
+    StOnly,
+    OscStart,
+    OscCode,
+    OscBody,
+}
+
+struct ReplyStart {
+    kind: ReplyKind,
+    draft: usize,
+    draft_ended: bool,
+}
+
 /// A person's typing, as it affects agent input to one terminal.
 #[derive(Default)]
 pub struct Gate {
@@ -30,6 +46,10 @@ pub struct Gate {
     pasting: bool,
     sequence: Vec<u8>,
     draft_ended: bool,
+    // A reply can undo provisional typing only within one viewer stream.
+    // The reply and its source expire when the core restarts.
+    reply: Option<ReplyStart>,
+    viewer: Option<(Weak<Conn>, u32)>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -168,8 +188,37 @@ impl Gate {
         self.draft_ended = false;
     }
 
-    fn track(&mut self, bytes: &[u8]) {
+    fn track(&mut self, bytes: &[u8], viewer: Option<(&Arc<Conn>, u32)>) {
+        let same_viewer = match (&self.viewer, viewer) {
+            (None, None) => true,
+            (Some((last, old)), Some((conn, channel))) => *old == channel && last.as_ptr() == Arc::as_ptr(conn),
+            _ => false,
+        };
+        if !same_viewer {
+            self.reply = None;
+            self.viewer = viewer.map(|(conn, channel)| (Arc::downgrade(conn), channel));
+        }
+
         for (index, &b) in bytes.iter().enumerate() {
+            if let Some(reply) = &mut self.reply {
+                let after_esc = self.sequence == b"\x1b";
+                match (reply.kind, after_esc, b) {
+                    (ReplyKind::OscStart | ReplyKind::OscCode, _, b'0'..=b'9') => reply.kind = ReplyKind::OscCode,
+                    (ReplyKind::OscCode, _, b';') => reply.kind = ReplyKind::OscBody,
+                    (ReplyKind::OscStart | ReplyKind::OscCode, _, _) => self.reply = None,
+                    (_, true, b'\\') | (ReplyKind::OscBody, false, 0x07) => {
+                        self.draft = reply.draft;
+                        self.draft_ended = reply.draft_ended;
+                        self.sequence.clear();
+                        self.reply = None;
+                        continue;
+                    }
+                    (_, true, _) => self.reply = None,
+                    (_, false, 0x1b) => {}
+                    (_, false, b) if b.is_ascii_control() => self.reply = None,
+                    _ => {}
+                }
+            }
             if self.pasting {
                 if b == 0x1b || !self.sequence.is_empty() {
                     self.sequence.push(b);
@@ -203,6 +252,17 @@ impl Gate {
                 let seq = &self.sequence;
                 let complete = match seq.as_slice() {
                     [0x1b] | [0x1b, b'[' | b'O'] => false,
+                    [0x1b, opener @ (b'P' | b'X' | b']' | b'^' | b'_')] if index != 0 || same_viewer => {
+                        // A legacy Alt key sends the same two bytes. Count
+                        // subsequent keys normally until a terminator
+                        // completes the sequence.
+                        self.reply = Some(ReplyStart {
+                            kind: if *opener == b']' { ReplyKind::OscStart } else { ReplyKind::StOnly },
+                            draft: self.draft,
+                            draft_ended: self.draft_ended,
+                        });
+                        true
+                    }
                     [0x1b, b'[', b'M', ..] => seq.len() >= 6, // X10 mouse coordinates
                     [0x1b, b'[', ..] => (0x40..=0x7e).contains(&b),
                     _ => true,
@@ -238,9 +298,13 @@ impl Gate {
     /// Viewer bytes: straight through, or held while an agent types.
     /// Only human input resets the quiet period.
     pub fn viewer(&mut self, bytes: &[u8], human: bool) -> Vec<u8> {
+        self.viewer_from(bytes, human, None)
+    }
+
+    pub(crate) fn viewer_from(&mut self, bytes: &[u8], human: bool, viewer: Option<(&Arc<Conn>, u32)>) -> Vec<u8> {
         if human {
             self.last_human = Some(Instant::now());
-            self.track(bytes);
+            self.track(bytes, viewer);
         }
         if self.busy {
             self.held_human |= human && !bytes.is_empty();
@@ -309,6 +373,23 @@ pub enum Interrupted {
     Unknown,
 }
 
+/// Ensures `gate.busy` is always cleared and held viewer bytes are flushed even if
+/// `type_in` is cancelled mid-`Step::Pause`.
+struct BusyGuard<'a> {
+    core: &'a Core,
+    id: u32,
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.core.lock();
+        let held = st.gates.entry(self.id).or_default().set_busy(false);
+        if let Some(link) = st.link(self.id) {
+            link.input(self.id, &held);
+        }
+    }
+}
+
 impl Core {
     /// Types `steps` (built by `prepare` from the live state) into terminal `id`.
     /// `quiet`: how long a person must have stopped typing first.
@@ -324,7 +405,8 @@ impl Core {
         let queue = self.lock().queues.entry(id).or_default().clone();
         let sends = self.lock().sends.entry(id).or_default().clone();
         let _send_turn = if submits { Some(sends.lock().await) } else { None };
-        let (out, steps, _turn) = 'waiting: loop {
+        let mut prepare = Some(prepare);
+        let (out, steps, _turn, _busy) = 'waiting: loop {
             if submits {
                 loop {
                     crate::server::check_cancelled()?;
@@ -340,7 +422,7 @@ impl Core {
                 if submits {
                     crate::server::check_cancelled()?;
                 }
-                let left = {
+                let ready = {
                     let mut st = self.lock();
                     let t = st.reg.terminals.get(&id).filter(|t| t.is_live()).ok_or_else(|| {
                         RpcError::new(
@@ -352,25 +434,32 @@ impl Core {
                     t.check_program()?;
                     let left = st.gates.get(&id).map_or(Duration::ZERO, |g| g.wait(quiet, submits, draft));
                     if left.is_zero() {
-                        let prepared = prepare(&st, t)?;
+                        let (out, steps) = prepare.take().expect("prepare runs once")(&st, t)?;
                         let gate = st.gates.entry(id).or_default();
                         gate.busy = true;
-                        let ends_draft = prepared.1.iter().any(|step| matches!(step, Step::EndDraft(_)));
+                        let ends_draft = steps.iter().any(|step| matches!(step, Step::EndDraft(_)));
                         if submits || ends_draft {
                             gate.draft = 0;
+                            gate.reply = None;
                         }
                         if ends_draft {
                             gate.draft_ended = true;
                         }
-                        break 'waiting (prepared.0, prepared.1, turn);
+                        Ok((out, steps, BusyGuard { core: self, id }))
+                    } else {
+                        Err(left)
                     }
-                    left
                 };
-                if submits {
-                    drop(turn);
-                    continue 'waiting;
+                match ready {
+                    Ok((out, steps, busy)) => break 'waiting (out, steps, turn, busy),
+                    Err(left) => {
+                        if submits {
+                            drop(turn);
+                            continue 'waiting;
+                        }
+                        tokio::time::sleep(left.min(Duration::from_millis(25))).await;
+                    }
                 }
-                tokio::time::sleep(left.min(Duration::from_millis(25))).await;
             }
         };
         for step in steps {
@@ -394,12 +483,7 @@ impl Core {
                 Step::Pause(d) => tokio::time::sleep(d).await,
             }
         }
-        let mut st = self.lock();
-        let gate = st.gates.entry(id).or_default();
-        let held = gate.set_busy(false);
-        if let Some(link) = st.link(id) {
-            link.input(id, &held);
-        }
+        drop(_busy);
         Ok(out)
     }
 
@@ -520,7 +604,7 @@ impl Core {
             for name in names {
                 let bytes = crate::keys::encode(screen, name)?;
                 let mut key = Gate::default();
-                key.track(&bytes);
+                key.track(&bytes, None);
                 steps.push(if key.draft_ended { Step::EndDraft(bytes) } else { Step::Write(bytes) });
                 steps.push(Step::Pause(KEY_GAP));
             }
@@ -589,127 +673,4 @@ impl Core {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn automatic_replies_preserve_the_human_quiet_gate() {
-        let mut gate = Gate::default();
-        assert_eq!(gate.viewer(b"reply", false), b"reply");
-        assert!(gate.last_human.is_none());
-        gate.viewer(b"x", true);
-        let human = gate.last_human;
-        gate.set_busy(true);
-        assert!(gate.viewer(b"automatic", false).is_empty());
-        assert!(!gate.has_held(), "automatic replies are not a person interrupting a scroll");
-        assert_eq!(gate.last_human, human);
-        gate.viewer(b"typed", true);
-        assert!(gate.has_held());
-        assert_eq!(gate.set_busy(false), b"automatictyped");
-        assert!(!gate.has_held());
-    }
-
-    #[test]
-    fn a_draft_lasts_until_sent_or_cleared_in_legacy_and_kitty_modes() {
-        let draft = |chunks: &[&[u8]]| {
-            let mut g = Gate::default();
-            for chunk in chunks {
-                g.viewer(chunk, true);
-            }
-            g.draft
-        };
-        assert_eq!(draft(&[b"hey", "é".as_bytes()]), 4);
-        for clear in [b"\r".as_slice(), b"\x03", b"\x15", b"\x1b[13u", b"\x1b[99;5u", b"\x1b[117;5:1u"] {
-            assert_eq!(draft(&[b"hey", clear]), 0, "{clear:?}");
-        }
-        assert_eq!(draft(&[b"hi\x7f\x08\x7f"]), 0);
-        assert_eq!(draft(&[b"\x1b[97u\x1b[98;;98u\x1b[127u"]), 1);
-        assert_eq!(draft(&[b"\x1b[97;1:1u\x1b[97;1:2u\x1b[97;1:3u"]), 2);
-        assert_eq!(draft(&[b"\x1b[97;129u\x1b[97;129:2u\x7f"]), 1);
-        assert_eq!(draft(&[b"hey\x1b[99;133u"]), 0);
-        assert_eq!(draft(&[b"hey\x1b", b"\r"]), 0);
-        assert_eq!(draft(&[b"hey\x1b\r"]), 3, "legacy shift+enter does not submit");
-        assert_eq!(draft(&[b"\x1b", b"\x1b[200~a\r\x1b[201~"]), 2);
-        assert_eq!(draft(&[b"hey\x1b[13;1:3u\x1b[99;5:3u"]), 3);
-        assert_eq!(draft(&[b"\x1b[A\x1bOB\x1bb\x1b[120;3u\x1b[13;2u\x1b[I\x1b[<0;1;1M"]), 0);
-        assert_eq!(draft(&[b"\x1b[M !!"]), 0, "legacy mouse report");
-        assert_eq!(draft(&[b"\x1b[200~a\rb\x1b[201~"]), 3, "pasted Enter does not submit");
-        assert_eq!(draft(&[b"\x1b[200~a\x1b\x1b[201~\r"]), 0, "pasted Esc before end");
-        assert_eq!(draft(&[b"\x1b[20", b"0~ab\x1b[20", b"1~\x1b[13", b"u"]), 0, "fragmented sequences");
-        let mut g = Gate::default();
-        g.viewer(b"automatic", false);
-        assert_eq!(g.draft, 0);
-        g.viewer(b"x", true);
-        g.viewer(b"\r", false);
-        assert_eq!(g.draft, 1);
-        assert!(!g.wait(Duration::ZERO, true, Duration::from_secs(60)).is_zero());
-        g.viewer(b"\x1b[99;5u", true);
-        assert!(!g.wait(Duration::from_secs(3), true, Duration::from_secs(60)).is_zero());
-        g.last_human = Some(Instant::now() - PASTE_GAP);
-        assert!(g.wait(Duration::from_secs(3), true, Duration::from_secs(60)).is_zero());
-        assert!(
-            !g.wait(Duration::from_secs(3), false, Duration::from_secs(60)).is_zero(),
-            "keys keep their quiet wait"
-        );
-        g.viewer(b"\x1b[A", true);
-        assert!(
-            !g.wait(Duration::from_secs(3), true, Duration::from_secs(60)).is_zero(),
-            "other keys keep the quiet wait"
-        );
-        g.viewer(b"x", true);
-        g.last_human = Some(Instant::now() - Duration::from_secs(61));
-        assert!(
-            g.wait(Duration::from_secs(3), true, Duration::from_secs(60)).is_zero(),
-            "a draft expires after the last key"
-        );
-    }
-
-    #[test]
-    fn handover_restores_partial_input_and_elapsed_quiet() {
-        let mut g = Gate::default();
-        g.viewer(b"\x1b[200~draft\x1b[20", true);
-        g.last_human = Some(Instant::now() - Duration::from_secs(20));
-        let saved = serde_json::to_vec(&g.snapshot().unwrap()).unwrap();
-        let mut restored = Gate::restore(serde_json::from_slice(&saved).unwrap());
-        let left = restored.wait(Duration::ZERO, true, Duration::from_secs(60));
-        assert!(left > Duration::from_secs(39) && left <= Duration::from_secs(40));
-        restored.viewer(b"1~\r", true);
-        assert_eq!(restored.draft, 0);
-        assert!(!restored.pasting);
-        assert!(restored.draft_ended);
-    }
-
-    #[test]
-    fn win32_key_events_track_text_repeats_and_clear_controls() {
-        let mut g = Gate::default();
-        for chunk in [b"\x1b[65;30;97;1;0;1_\x1b[0;0;".as_slice(), b"233;1;0;3_\x1b[65;30;97;0;0;1_"] {
-            g.viewer(chunk, true);
-        }
-        assert_eq!(g.draft, 4);
-        g.viewer(b"\x1b[0;0;55357;1;0;1_\x1b[0;0;56832;1;0;1_", true);
-        assert_eq!(g.draft, 5, "a UTF-16 surrogate pair types one character");
-        g.viewer(b"\x1b[8;14;8;1;0;3_", true);
-        assert_eq!(g.draft, 2);
-        for clear in [b"\x1b[13;28;13;1;0;1_".as_slice(), b"\x1b[67;46;3;1;8;1_", b"\x1b[85;22;21;1;4;1_"] {
-            g.viewer(b"x", true);
-            g.viewer(clear, true);
-            assert_eq!(g.draft, 0);
-            assert!(g.draft_ended);
-        }
-        g.viewer(b"\x1b[13;28;13;0;0;1_", true);
-        assert!(g.draft_ended, "key-up preserves the submit");
-        g.viewer(b"\x1b[81;16;64;1;9;1_x\x7f", true);
-        assert_eq!(g.draft, 1, "AltGr types its character");
-        g.viewer(b"\x1b[;;100;1_", true);
-        assert_eq!(g.draft, 2, "omitted fields take their defaults");
-        g.viewer(b"\x1b[;;13;1_", true);
-        assert!(g.draft_ended);
-    }
-
-    #[test]
-    fn pastes_are_bracketed_only_when_asked_and_cannot_end_early() {
-        assert_eq!(paste(true, "hi"), b"\x1b[200~hi\x1b[201~");
-        assert_eq!(paste(false, "hi"), b"hi");
-        assert_eq!(paste(true, "a\x1b[201~b"), b"\x1b[200~ab\x1b[201~");
-    }
-}
+mod tests;

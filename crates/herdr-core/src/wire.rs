@@ -21,6 +21,8 @@ pub const FOCUS: u8 = 4;
 pub const FACTS: u8 = 5;
 /// Viewer → core: terminal-generated replies, not human activity.
 pub const AUTOMATIC_INPUT: u8 = 6;
+/// Core → viewer: u16 LE cols, u16 LE rows, flags (bit 0: this viewer leads).
+pub const SIZE_CONTROL: u8 = 7;
 
 /// Credit a stream starts with before the viewer acknowledges anything.
 pub const WINDOW: usize = 256 * 1024;
@@ -116,6 +118,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
 /// A framed connection as the rest of the core sees it: queue frames, wake the writer.
 #[derive(Default)]
 pub struct Conn {
+    pub(crate) home: bool,
     outbox: std::sync::Mutex<Outbox>,
     pub wake: tokio::sync::Notify,
     /// It fell too far behind (`MAX_CONTROL`): the connection must end.
@@ -128,9 +131,15 @@ pub struct Conn {
     pub puts_pending: std::sync::Mutex<std::collections::HashMap<String, (usize, bool)>>,
     /// The core ends it: it misbehaved.
     pub end: tokio::sync::Notify,
+    /// A viewer on it may have a resize repaint waiting, so its writer must look in the state.
+    pub repaints: std::sync::atomic::AtomicBool,
 }
 
 impl Conn {
+    pub(crate) fn for_home() -> Self {
+        Self { home: true, ..Self::default() }
+    }
+
     pub fn outbox(&self) -> std::sync::MutexGuard<'_, Outbox> {
         self.outbox.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -153,11 +162,13 @@ impl Conn {
 
 struct Stream {
     pending: VecDeque<u8>,
-    resizes: VecDeque<(usize, Vec<u8>)>,
+    markers: VecDeque<(usize, u8, Vec<u8>)>,
     paused: bool,
     credit: usize,
     /// The program ended: CLOSE (with this reason) once `pending` is out.
     ending: Option<Vec<u8>>,
+    /// This channel is relayed to another core.
+    relayed: bool,
 }
 
 /// What one connection still has to send. Control frames always go first;
@@ -189,8 +200,25 @@ impl Outbox {
     pub fn open(&mut self, channel: u32) {
         self.streams.insert(
             channel,
-            Stream { pending: VecDeque::new(), resizes: VecDeque::new(), paused: false, credit: WINDOW, ending: None },
+            Stream {
+                pending: VecDeque::new(),
+                markers: VecDeque::new(),
+                paused: false,
+                credit: WINDOW,
+                ending: None,
+                relayed: false,
+            },
         );
+    }
+
+    pub fn set_relayed(&mut self, channel: u32, relayed: bool) {
+        if let Some(s) = self.streams.get_mut(&channel) {
+            s.relayed = relayed;
+        }
+    }
+
+    pub fn is_relayed(&self, channel: u32) -> bool {
+        self.streams.get(&channel).is_some_and(|s| s.relayed)
     }
 
     /// Attach output must wait until the reply installs the receiver's channel mapping.
@@ -211,18 +239,19 @@ impl Outbox {
 
     /// Supersede pending output with a new grid and an authoritative repaint.
     /// A partly delivered escape sequence is cancelled by the repaint's CAN.
-    pub fn resize(&mut self, channel: u32, size: &[u8]) {
+    pub fn repaint(&mut self, channel: u32, kind: u8, size: &[u8]) {
         if let Some(s) = self.streams.get_mut(&channel) {
             s.pending.clear();
-            s.resizes.clear();
-            s.resizes.push_back((0, size.to_vec()));
+            s.markers.clear();
+            s.markers.push_back((0, kind, size.to_vec()));
         }
     }
 
-    /// Relay boundaries keep bytes already charged to the upstream credit window.
-    pub fn ordered_resize(&mut self, channel: u32, size: &[u8]) {
+    /// Keep the marker at its DATA boundary, including on relayed streams
+    /// whose bytes are already charged against upstream credit.
+    pub fn size_marker(&mut self, channel: u32, kind: u8, size: &[u8]) {
         if let Some(s) = self.streams.get_mut(&channel) {
-            s.resizes.push_back((s.pending.len(), size.to_vec()));
+            s.markers.push_back((s.pending.len(), kind, size.to_vec()));
         }
     }
 
@@ -236,7 +265,10 @@ impl Outbox {
     /// its last screen is what the viewer most wants to see).
     pub fn finish(&mut self, channel: u32, reason: &[u8]) {
         match self.streams.get_mut(&channel) {
-            Some(s) => s.ending = Some(reason.to_vec()),
+            Some(s) => {
+                s.relayed = false;
+                s.ending = Some(reason.to_vec());
+            }
             None => self.control(encode(channel, CLOSE, reason)),
         }
     }
@@ -247,10 +279,10 @@ impl Outbox {
         let Some(s) = self.streams.get_mut(&channel) else { return true };
         if s.pending.len() + bytes.len() > MAX_PENDING {
             s.pending.clear();
-            let latest = s.resizes.pop_back();
-            s.resizes.clear();
-            if let Some((_, size)) = latest {
-                s.resizes.push_back((0, size));
+            let latest = s.markers.pop_back();
+            s.markers.clear();
+            if let Some((_, kind, size)) = latest {
+                s.markers.push_back((0, kind, size));
             }
             return false;
         }
@@ -287,28 +319,35 @@ impl Outbox {
             self.control_bytes -= frame.len();
             return Some(frame);
         }
-        if let Some((&channel, _)) =
-            self.streams.iter().find(|(_, s)| !s.paused && s.ending.is_some() && s.pending.is_empty())
-        {
+        if let Some((&channel, _)) = self.streams.iter().find(|(_, s)| {
+            !s.paused
+                && s.ending.is_some()
+                && s.pending.is_empty()
+                && s.markers.front().is_none_or(|(_, kind, _)| *kind != SIZE_CONTROL)
+        }) {
             let reason = self.streams.remove(&channel).and_then(|s| s.ending).unwrap_or_default();
             return Some(encode(channel, CLOSE, &reason));
         }
         let ready: Vec<u32> = self
             .streams
             .iter()
-            .filter(|(_, s)| !s.paused && s.credit > 0 && !s.pending.is_empty())
+            .filter(|(_, s)| {
+                !s.paused
+                    && ((s.credit > 0 && !s.pending.is_empty())
+                        || s.markers.front().is_some_and(|(at, kind, _)| *at == 0 && *kind == SIZE_CONTROL))
+            })
             .map(|(ch, _)| *ch)
             .collect();
         let channel = *ready.iter().find(|ch| **ch > self.turn).or(ready.first())?;
         self.turn = channel;
         let s = self.streams.get_mut(&channel).expect("ready stream");
-        if s.resizes.front().is_some_and(|(at, _)| *at == 0) {
-            let (_, size) = s.resizes.pop_front().unwrap();
-            return Some(encode(channel, RESIZE, &size));
+        if s.markers.front().is_some_and(|(at, _, _)| *at == 0) {
+            let (_, kind, size) = s.markers.pop_front().unwrap();
+            return Some(encode(channel, kind, &size));
         }
-        let boundary = s.resizes.front().map_or(usize::MAX, |(at, _)| *at);
+        let boundary = s.markers.front().map_or(usize::MAX, |(at, _, _)| *at);
         let n = s.pending.len().min(s.credit).min(CHUNK).min(boundary);
-        for (at, _) in &mut s.resizes {
+        for (at, _, _) in &mut s.markers {
             *at -= n;
         }
         s.credit -= n;
@@ -327,9 +366,9 @@ mod tests {
         out.open(1);
         out.data(1, &vec![b'a'; WINDOW + 10]);
         while out.next_frame().is_some() {}
-        out.resize(1, &[80, 0, 24, 0]);
+        out.repaint(1, RESIZE, &[80, 0, 24, 0]);
         out.data(1, b"paint A");
-        out.resize(1, &[90, 0, 30, 0]);
+        out.repaint(1, RESIZE, &[90, 0, 30, 0]);
         out.data(1, &vec![b'b'; CHUNK * 2]);
         assert!(out.next_frame().is_none(), "no size transition ahead of stalled DATA");
         out.credit(1, CHUNK);
@@ -337,7 +376,7 @@ mod tests {
         assert_eq!(size[4], RESIZE);
         assert_eq!(&size[HEADER..], &[90, 0, 30, 0]);
         assert_eq!(out.next_frame().unwrap()[4], DATA);
-        out.resize(1, &[100, 0, 40, 0]);
+        out.repaint(1, RESIZE, &[100, 0, 40, 0]);
         assert!(!out.data(1, &vec![0; MAX_PENDING + 1]));
         out.data(1, b"\x18latest");
         assert!(out.next_frame().is_none());
@@ -350,12 +389,33 @@ mod tests {
     }
 
     #[test]
+    fn size_control_keeps_transitions_between_data_and_sends_on_silence() {
+        let mut out = Outbox::default();
+        out.open(1);
+        out.data(1, b"old");
+        out.size_marker(1, SIZE_CONTROL, &[80, 0, 24, 0, 1]);
+        out.data(1, b"new");
+        out.size_marker(1, SIZE_CONTROL, &[80, 0, 24, 0, 0]);
+        out.finish(1, b"");
+        for (kind, payload) in [
+            (DATA, &b"old"[..]),
+            (SIZE_CONTROL, &[80, 0, 24, 0, 1][..]),
+            (DATA, &b"new"[..]),
+            (SIZE_CONTROL, &[80, 0, 24, 0, 0][..]),
+            (CLOSE, &[][..]),
+        ] {
+            let frame = out.next_frame().unwrap();
+            assert_eq!((frame[4], &frame[HEADER..]), (kind, payload));
+        }
+    }
+
+    #[test]
     fn a_relay_keeps_charged_bytes_before_their_resize_boundary() {
         let mut out = Outbox::default();
         out.open(1);
         out.data(1, &vec![b'a'; WINDOW + 10]);
         while out.next_frame().is_some() {}
-        out.ordered_resize(1, &[90, 0, 30, 0]);
+        out.size_marker(1, RESIZE, &[90, 0, 30, 0]);
         out.data(1, b"paint");
         assert_eq!(out.queued(1), 15, "upstream bytes must not lose their eventual CREDIT");
         assert!(out.next_frame().is_none());
@@ -370,7 +430,7 @@ mod tests {
     fn attach_stream_waits_for_its_reply_before_announcing_the_grid() {
         let mut out = Outbox::default();
         out.open_paused(1);
-        out.resize(1, &[80, 0, 24, 0]);
+        out.repaint(1, RESIZE, &[80, 0, 24, 0]);
         out.data(1, b"paint");
         assert!(out.next_frame().is_none());
         out.control(encode(0, DATA, b"attach reply"));

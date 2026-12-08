@@ -20,6 +20,78 @@ pub struct CoreInfo {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct Empty {}
 
+#[derive(Serialize, Deserialize, JsonSchema, clap::Args)]
+pub struct HomeBlockParams {
+    /// Home member name or key.
+    pub member: String,
+    /// Allow this member again under the Home's access rules.
+    #[serde(default)]
+    #[arg(long)]
+    pub off: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct HomeBlockResult {
+    pub key: String,
+    pub blocked: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct HomeBlockedMember {
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct HomeShadowedMember {
+    /// Home member name hidden by the local SSH entry.
+    pub member: String,
+    /// Local SSH machine name colliding on the same core id.
+    pub machine: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct HomeStatusResult {
+    /// Whether this core has a saved Home enrollment.
+    pub joined: bool,
+    /// Home endpoint id (when joined).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_id: Option<String>,
+    /// Primary Home server address (`host:port`, when joined).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// This core's member name in the Home (when known).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// This core's member endpoint id (when joined).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Control link state: `connected`, `offline`, or `removed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control: Option<String>,
+    /// An observed compatibility problem with the control link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_error: Option<String>,
+    /// Members locally blocked on this core.
+    pub blocked: Vec<HomeBlockedMember>,
+    /// Home members hidden by a local SSH machine with the same core id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadowed: Vec<HomeShadowedMember>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct HomeLeaveResult {
+    /// True if a saved Home enrollment was forgotten; false if already not in a Home.
+    pub left: bool,
+    /// Whether the Home accepted the signed self-removal before forgetting the key locally.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_notified: Option<bool>,
+    /// The departed member's name on the Home, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 // Request types below are both the API's params (serde, schema) and the CLI's
 // arguments (clap): one definition, one doc comment for `--help` and schema.
 // `#[arg(skip)]` fields are filled in by hc itself.
@@ -283,7 +355,7 @@ pub struct RunParams {
     #[arg(long)]
     #[serde(default)]
     pub rm: bool,
-    /// Replace lost programs with a shell in place, never re-run the original command.
+    /// Recover a lost terminal in place using its OSC 7577 resume command, if available, or a shell.
     #[arg(long)]
     #[serde(default)]
     pub keep: bool,
@@ -322,6 +394,10 @@ pub struct ListParams {
     #[arg(long)]
     #[serde(default)]
     pub all: bool,
+    /// List terminals on another machine (see `hc machine ls`).
+    #[arg(long, value_name = "MACHINE")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
     /// Only terminals carrying all of these labels (repeatable).
     #[arg(long = "label", value_name = "K=V")]
     #[serde(default, with = "label_map")]
@@ -331,7 +407,8 @@ pub struct ListParams {
 
 #[derive(Serialize, JsonSchema)]
 pub struct ListResult {
-    /// This machine's terminals, then each connected machine's (`machine/t7`).
+    /// The requested machine's terminals (`machine/t7`), or this machine's
+    /// terminals followed by each connected machine's.
     #[schemars(with = "Vec<Public>")]
     pub terminals: Vec<serde_json::Value>,
     /// Finished terminals left out (see `all`).
@@ -386,8 +463,11 @@ pub struct ReadResult {
     pub complete: bool,
     /// "screen", "history", or "stitched" (a full-screen app, read by scrolling it).
     pub how: String,
-    /// Why only the screen: "working", "blocked" or "error" (a full-screen app
-    /// is not scrolled in these states).
+    /// Why it is incomplete. Only the screen: "working", "blocked" or "error"
+    /// (a full-screen app is not scrolled in these states). Stitched: "gap" (it
+    /// scrolled past blank rows taller than the screen, like a picture; text on
+    /// both sides is there, rows in between may be missing) or "unaligned" (it
+    /// lost its place; what it read before that is there).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
@@ -405,6 +485,10 @@ pub struct AttachParams {
     #[arg(skip)]
     #[serde(default)]
     pub resize_notifications: bool,
+    /// Understands ordered SIZE_CONTROL before paint and for live updates.
+    #[arg(skip)]
+    #[serde(default)]
+    pub size_control: bool,
     /// Scrollback lines to show first (main screen only).
     #[arg(long, default_value_t = 0)]
     #[serde(default)]
@@ -439,6 +523,8 @@ pub struct AttachResult {
     pub resize_notifications: bool,
     /// The entire attach path accepts AUTOMATIC_INPUT (kind 6). Absent means use DATA.
     pub automatic_input: bool,
+    /// The entire attach path supports ordered SIZE_CONTROL (kind 7).
+    pub size_control: bool,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Default)]
@@ -526,12 +612,13 @@ pub struct SendResult {
 pub struct WaitParams {
     /// The terminal; with `children`, whose children (default: the caller).
     pub terminal: Option<String>,
-    /// Wait on children instead: all = until none is working, any = next news or a message to you.
+    /// Wait on children. Use all until none is working, or any for news or a message to you.
     ///
     /// `all`: until none of the children is working (one that hasn't reported
     /// yet counts as working). `any`: the parent's unseen news (a turn ended, it
-    /// blocked, it hit an error, it exited), else the next child to stop working; for the parent
-    /// itself, also a message typed into it while it worked (reason `message`).
+    /// blocked, it hit an error, it exited), else the next child to stop working.
+    /// For the parent itself, a message typed into it while it worked also ends the wait
+    /// (reason `message`). With no news, message, or working child, `any` returns immediately.
     /// A child with a sent launch task counts as working until its turn advances
     /// past delivery, or it reports done, blocked, error, or exits. Startup idle
     /// does not complete that task in either mode. Without a launch task, idle

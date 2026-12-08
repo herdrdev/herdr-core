@@ -22,9 +22,12 @@ pub const FEATURES: &[&str] = &[
     "shell",
     "resize_notifications",
     "automatic_input",
+    "size_control",
     "restart_environment",
     "put_chunks",
+    crate::home::FEATURE,
 ];
+
 pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
 pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM"];
@@ -38,11 +41,11 @@ use put::*;
 pub use put::{begin_read, forget_puts};
 mod waiting;
 use run::*;
-pub(crate) use run::{child_env, not_stopping, tail, terminal_env};
+pub(crate) use run::{child_env, not_stopping, tail, terminal_env, terminal_identity};
 pub use types::*;
 use waiting::*;
 
-/// The whole API as an OpenRPC document, generated from the method table.
+/// The API as an OpenRPC document.
 pub fn openrpc() -> serde_json::Value {
     let (methods, defs) = discover();
     crate::rpc::openrpc(methods, defs, &version(), GENERATION)
@@ -55,6 +58,9 @@ pub struct Call<'a> {
     pub conn: Option<&'a Arc<crate::wire::Conn>>,
     /// Where a plain connection receives its subscription.
     pub plain: Option<&'a std::sync::Mutex<Option<PlainSub>>>,
+    /// Whether this caller is allowed to call `terminal.wait` (and therefore
+    /// should retain `last_send` wait bookkeeping).
+    pub can_wait: bool,
 }
 
 impl std::ops::Deref for Call<'_> {
@@ -69,7 +75,7 @@ type Ctx<'a> = &'a Call<'a>;
 methods! { Ctx<'_>;
     "hello" => hello, HelloParams => HelloResult,
         "Handshake: protocol generation, core identity, methods and features. `framed: true` switches the connection to framed mode.",
-        errors ["unsupported_generation"];
+        errors ["unsupported_generation", "denied"];
     "server.status" => server_status, Empty => StatusResult,
         "This core's identity, version, pid, uptime, holder and terminal counts.",
         errors [];
@@ -79,50 +85,59 @@ methods! { Ctx<'_>;
     "server.restart" => server_restart, RestartParams => StopResult,
         "Planned restart (e.g. after an update): screens are saved, programs keep running, the next core adopts them.",
         errors ["invalid_params"];
+    "home.status" => home_status, Empty => HomeStatusResult,
+        "This core's Home enrollment, control connection state, and local blocks.",
+        errors ["denied", "internal"];
+    "home.leave" => home_leave, Empty => HomeLeaveResult,
+        "Forget this core's Home enrollment and disconnect Home machines. Local terminals keep running.",
+        errors ["denied", "unavailable", "internal"];
+    "home.block" => home_block, HomeBlockParams => HomeBlockResult,
+        "Block or unblock a Home member on this core.",
+        errors ["denied", "invalid_params", "unavailable", "internal"];
     "terminal.run" => terminal_run, RunParams => RunResult,
         "Start a program in a new terminal; or, when argv[0] names a template, start its command and send its body plus the rest of argv as the first message once the agent is ready. Returns once it runs (and the first message is sent or not).",
-        errors ["invalid_params", "name_taken", "spawn_failed", "unavailable", "invalid_template", "not_found", "machine_unknown", "config"];
+        errors ["invalid_params", "name_taken", "spawn_failed", "unavailable", "invalid_template", "not_found", "machine_unknown", "config", "denied"];
     "templates.list" => templates_list, Empty => TemplatesResult,
         "Templates by name and description, so you can pick a role without knowing its command.",
         errors [];
     "terminal.list" => terminal_list, ListParams => ListResult,
-        "Live terminals (all with `all`), optionally filtered by labels.",
-        errors [];
+        "Live terminals (all with `all`), optionally filtered by labels or scoped to one machine.",
+        errors ["invalid_params", "machine_unknown", "unavailable", "needs_update", "denied"];
     "terminal.get" => terminal_get, TerminalParams => Public,
         "One terminal's facts, live or finished.",
-        errors ["not_found", "machine_unknown"];
+        errors ["not_found", "machine_unknown", "denied"];
     "terminal.kill" => terminal_kill, TerminalParams => Public,
         "End the program: hangup, then terminate, then kill. Returns the observed result.",
-        errors ["not_found", "machine_unknown", "unavailable"];
+        errors ["not_found", "machine_unknown", "unavailable", "denied"];
     "terminal.rm" => terminal_rm, TerminalParams => RemoveResult,
         "Remove a finished terminal.",
-        errors ["not_found", "machine_unknown", "live", "unavailable"];
+        errors ["not_found", "machine_unknown", "live", "unavailable", "denied"];
     "terminal.keep" => terminal_keep, KeepParams => Public,
-        "Set whether a live terminal restarts as a shell after loss, including death by signal without an exit code. Exit with a code and explicit kill close it. Recovery runs on every OS after a grace delay, except while the core stops/restarts or Windows reports session shutdown. Streams end on loss; reattach after restarted.", errors ["not_found", "invalid_params", "unavailable"];
+        "Set whether a live terminal restarts as a shell after loss, including death by signal without an exit code. Exit with a code and explicit kill close it. Recovery runs on every OS after a grace delay, except while the core stops/restarts or Windows reports session shutdown. Streams end on loss; reattach after restarted.", errors ["not_found", "invalid_params", "unavailable", "denied"];
     "terminal.label" => terminal_label, LabelParams => Public,
         "Set or remove labels (free-form `key=value`, never interpreted).",
-        errors ["not_found", "machine_unknown", "invalid_params", "unavailable"];
+        errors ["not_found", "machine_unknown", "invalid_params", "unavailable", "denied"];
     "terminal.read" => terminal_read, ReadParams => ReadResult,
         "The screen plus `lines` of history as text, live or finished.",
-        errors ["not_found", "machine_unknown"];
+        errors ["not_found", "machine_unknown", "denied"];
     "terminal.attach" => terminal_attach, AttachParams => AttachResult,
         "Open a raw stream to a live terminal on this framed connection (see `hello` with `framed`). Loss ends the stream even when kept; reattach after the restarted event.",
-        errors ["not_found", "machine_unknown", "finished", "unavailable", "needs_framed"];
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "needs_framed", "denied"];
     "terminal.send" => terminal_send, SendParams => SendResult,
         "Paste text and press Enter after a person sends or clears their draft (at most 60 s since their last key), otherwise after ~3 s of quiet. Keys pressed during delivery are held, then delivered. Refuses a blocked program unless `force`.",
-        errors ["not_found", "machine_unknown", "finished", "unavailable", "blocked", "status_mismatch", "invalid_params", "config", "cancelled"];
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "blocked", "status_mismatch", "invalid_params", "config", "cancelled", "denied"];
     "terminal.wait" => terminal_wait, WaitParams => crate::wait::WaitResult,
         "Wait until the program is not working (any word but working, or it exited/was lost); already not working returns at once. A program that never reported status is working until it exits. After a send from the same caller, waits for the turn that send started. A message to the caller also ends it: ended false, reason message, from = sender. A timeout is a check-in: ended false, current status.",
-        errors ["not_found", "machine_unknown", "invalid_params", "needs_target", "config", "unavailable"];
+        errors ["not_found", "machine_unknown", "invalid_params", "needs_target", "config", "unavailable", "denied"];
     "terminal.keys" => terminal_keys, KeysParams => KeysResult,
         "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft.",
-        errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params"];
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params", "denied"];
     "terminal.interrupt" => terminal_interrupt, InterruptParams => InterruptResult,
         "Press the stop key (esc if it reports status, else ctrl+c), then report what was observed. Never escalates.",
-        errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params"];
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params", "denied"];
     "terminal.put" => terminal_put, PutParams => PutResult,
         "Write bytes to a file beside a live terminal, on its machine, for its program to read (a pasted image). Lands in a folder of its own, removed with the terminal; the name is kept (a suffix when taken). On a direct route with chunk support, the timeout applies to each piece. A core sending the whole file to a relay applies its machine timeout to that call. Types nothing: paste the path yourself.",
-        errors ["not_found", "machine_unknown", "finished", "invalid_params", "unavailable", "internal"];
+        errors ["not_found", "machine_unknown", "finished", "invalid_params", "unavailable", "internal", "denied"];
     "terminal.put_begin" => terminal_put_begin, PutBeginParams => PutBeginResult,
         "Between cores: begin a put that comes in pieces, so a big file never holds up a line. The file appears only once finished.",
         errors ["not_found", "finished", "invalid_params", "unavailable", "internal", "needs_framed"];
@@ -137,40 +152,40 @@ methods! { Ctx<'_>;
         errors ["invalid_params", "unavailable", "needs_framed"];
     "machine.exec" => machine_exec, ExecParams => ExecResult,
         "Run one program here or on a machine (`on`) without a terminal; return its exit code and exactly what it wrote (base64). `argv` runs as given, `line` in that machine's shell. Everything it started ends with it: at its exit, at `timeout` (default 60 s), or when the caller goes away. A nonzero exit or a timeout is a result, not an error.",
-        errors ["invalid_params", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
+        errors ["invalid_params", "spawn_failed", "machine_unknown", "unavailable", "needs_update", "denied"];
     "file.read" => file_read, FileReadParams => FileReadResult,
         "Read a text file here or on a machine (`on`): lines from `offset`, at most `limit` and 8 MB, and how many it has.",
-        errors ["invalid_params", "not_found", "not_text", "io", "machine_unknown", "unavailable", "needs_update"];
+        errors ["invalid_params", "not_found", "not_text", "io", "machine_unknown", "unavailable", "needs_update", "denied"];
     "file.write" => file_write, FileWriteParams => FileResult,
         "Write a file here or on a machine (`on`), making missing folders. Swapped in whole: a reader sees old or new, never half. An existing file keeps its mode; a symlink is followed.",
-        errors ["invalid_params", "io", "machine_unknown", "unavailable", "needs_update"];
+        errors ["invalid_params", "io", "machine_unknown", "unavailable", "needs_update", "denied"];
     "file.edit" => file_edit, FileEditParams => FileResult,
         "Edit a text file here or on a machine (`on`): each `old` must be found exactly once in the file as it was, edits must not overlap; all are made or none. Written like file.write.",
-        errors ["invalid_params", "edit_failed", "not_found", "not_text", "io", "machine_unknown", "unavailable", "needs_update"];
+        errors ["invalid_params", "edit_failed", "not_found", "not_text", "io", "machine_unknown", "unavailable", "needs_update", "denied"];
     "doc.get" => doc_get, DocGetParams => DocGetResult,
         "Read an opaque JSON document and its version (zero when never written). Optional on selects another machine.",
-        errors ["invalid_params", "machine_unknown", "unavailable", "needs_update"];
+        errors ["invalid_params", "machine_unknown", "unavailable", "needs_update", "denied"];
     "doc.set" => doc_set, DocSetParams => DocSetResult,
         "Write an opaque JSON document (at most 1 MiB) if its version still matches. Null deletes the value but retains its version. Persists atomically and emits a doc event.",
-        errors ["invalid_params", "conflict", "internal", "machine_unknown", "unavailable", "needs_update"];
+        errors ["invalid_params", "conflict", "internal", "machine_unknown", "unavailable", "needs_update", "denied"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
         "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
         errors ["not_found", "machine_unknown"];
     "machine.add" => machine_add, MachineAddParams => crate::machines::Machine,
         "Add another machine: dial it over ssh, check that hc answers there, and keep it under a name.",
-        errors ["invalid_params", "name_taken", "already_added", "unreachable", "hc_missing", "incompatible"];
+        errors ["invalid_params", "name_taken", "already_added", "unreachable", "hc_missing", "incompatible", "denied"];
     "machine.list" => machine_list, Empty => MachineListResult,
         "The machines this core has added.",
-        errors [];
+        errors ["denied"];
     "machine.connect" => machine_connect, MachineParams => crate::remote::MachineView,
         "Dial a machine now instead of at its next retry (after a login), and report its line.",
-        errors ["machine_unknown"];
+        errors ["machine_unknown", "denied"];
     "machine.rename" => machine_rename, MachineRenameParams => crate::machines::Machine,
         "Give a machine a new name here. Only this core's name for it changes.",
-        errors ["invalid_params", "name_taken", "machine_unknown"];
+        errors ["invalid_params", "name_taken", "machine_unknown", "denied"];
     "machine.rm" => machine_rm, MachineParams => RemoveResult,
         "Forget a machine. Its terminals keep running there.",
-        errors ["machine_unknown"];
+        errors ["machine_unknown", "denied"];
     "rpc.discover" => rpc_discover, Empty => serde_json::Value,
         "The whole API as an OpenRPC document: every method with its params, result and errors in JSON Schema.",
         errors [];
@@ -206,7 +221,7 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
         core: core.info.clone(),
         framed: p.framed,
         methods: METHOD_NAMES.iter().map(|m| m.to_string()).collect(),
-        features: FEATURES.iter().map(|f| f.to_string()).collect(),
+        features: FEATURES.iter().map(|m| m.to_string()).collect(),
         login_session: core.login_session,
         keeps_running_after_logout,
         logout_linger_user,
@@ -289,7 +304,7 @@ async fn terminal_list(core: Ctx<'_>, p: ListParams) -> Result<ListResult, RpcEr
         let hidden = if p.all { 0 } else { matching.iter().filter(|t| !t.is_live()).count() };
         let terminals: Vec<serde_json::Value> =
             matching.into_iter().filter(|t| p.all || t.is_live()).cloned().map(|t| json!(Public(t))).collect();
-        let machines = if afar { Vec::new() } else { st.machines.clone() };
+        let machines = if afar || p.on.is_some() { Vec::new() } else { st.machines.clone() };
         (terminals, hidden, machines)
     };
     // Each machine at once, each given a moment: a slow one never holds up the list.
@@ -399,7 +414,9 @@ async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcEr
     if full_screen && p.lines > 0 {
         let lines = p.lines.min(FINISHED_LINES);
         let result = match core.stitch(id, lines).await {
-            Some((text, complete)) => ReadResult { text, complete, how: "stitched".into(), why: None },
+            Some((text, complete, why)) => {
+                ReadResult { text, complete, how: "stitched".into(), why: why.map(Into::into) }
+            }
             None => {
                 let st = core.lock();
                 let text = st.screens.get(&id).map(|s| crate::stitch::text(&s.screen_rows())).unwrap_or_default();
@@ -468,6 +485,7 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
     let req = crate::viewers::AttachRequest {
         observe: p.observe,
         resize_notifications: p.resize_notifications,
+        size_control: p.size_control,
         history: p.history,
         size: (p.cols, p.rows),
         display: p.display,
@@ -477,7 +495,8 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
     Ok(AttachResult {
         channel,
         terminal: Public(record(core, id)?),
-        resize_notifications: p.observe && p.resize_notifications,
+        resize_notifications: p.observe && p.resize_notifications && !p.size_control,
+        size_control: p.size_control,
         automatic_input: true,
     })
 }
@@ -486,7 +505,8 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
     let timeout = wait_timeout(core, p.timeout)?; // checked before anything is typed
     let id = resolve(core, &p.terminal)?;
     let text = core.tagged(p.caller.as_deref(), id, &p.text, false);
-    let sent = core.send(id, &text, p.force, p.only_if.map(|w| word(&w)).as_deref()).await?;
+    let only_if = p.only_if.map(|w| word(&w));
+    let sent = core.send(id, &text, p.force, only_if.as_deref()).await?;
     if let Some(child) = p.caller.as_deref().and_then(crate::terminals::parse_id) {
         let mut st = core.lock();
         if let Some(c) = st
@@ -505,26 +525,32 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
             .as_deref()
             .and_then(crate::terminals::parse_id)
             .and_then(|c| st.reg.terminals.get(&c))
-            .map(|t| t.address.clone());
-        let from = from.or_else(|| p.caller.clone().filter(|c| c.contains('/'))); // a child on another machine
+            .map(|t| t.address.clone())
+            .or_else(|| p.caller.clone().filter(|c| c.contains('/')));
         st.messages.insert(id, from);
         drop(st);
         core.changed.notify_waiters();
     }
     core.saw(p.caller.as_deref(), id);
-    if let Some(caller) = &p.caller {
+    if core.can_wait
+        && let Some(caller) = &p.caller
+    {
         core.lock().last_send.insert((caller.clone(), id), sent.turn);
     }
     let wait = if p.wait && sent.started == Some(false) {
-        Some(core.wait_result(id, false, "not_started", None))
+        Ok(Some(core.wait_result(id, false, "not_started", None)))
     } else if p.wait {
         let spec = WaitSpec { output: None, timeout, after_turn: Some(sent.turn) };
-        Some(watched(core, p.caller.clone(), id, spec).await)
+        tokio::select! {
+            biased;
+            () = crate::server::request_cancelled() => Err(crate::server::cancelled()),
+            result = watched(core, p.caller.clone(), id, spec) => Ok(Some(result)),
+        }
     } else {
-        None
+        Ok(None)
     };
     core.flush_observed().await?;
-    Ok(SendResult { status: sent.status, turn: sent.turn, started: sent.started, wait })
+    Ok(SendResult { status: sent.status, turn: sent.turn, started: sent.started, wait: wait? })
 }
 
 async fn machine_exec(core: Ctx<'_>, p: ExecParams) -> Result<ExecResult, RpcError> {
@@ -532,7 +558,7 @@ async fn machine_exec(core: Ctx<'_>, p: ExecParams) -> Result<ExecResult, RpcErr
 }
 
 fn from_afar(core: Ctx<'_>) -> bool {
-    core.conn.is_some_and(|conn| crate::remote::is_peer(core, conn))
+    core.conn.is_some_and(|conn| conn.home || crate::remote::is_peer(core, conn))
 }
 
 async fn file_read(core: Ctx<'_>, p: FileReadParams) -> Result<FileReadResult, RpcError> {
@@ -608,8 +634,10 @@ async fn events_subscribe(core: Ctx<'_>, p: SubscribeParams) -> Result<Subscribe
         core.subscribe(&mut st, filter, sink);
         (st.events.seq, terminals)
     };
-    if let Some(channel) = channel {
-        crate::server::heartbeat(core.core.clone(), core.conn.expect("framed").clone(), channel);
+    if let (Some(channel), Some(conn)) = (channel, core.conn)
+        && !conn.home
+    {
+        crate::server::heartbeat(core.core.clone(), conn.clone(), channel);
     }
     Ok(SubscribeResult { seq, terminals, channel })
 }
@@ -650,6 +678,10 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     name(&core.lock())?;
     let hello = crate::machines::hello(&core.paths, to, p.session.as_deref()).await?;
     let text = |k: &str| hello["core"][k].as_str().unwrap_or_default().to_string();
+    let id = text("id");
+    if core.home().is_some_and(|home| home.has_core(&id)) {
+        return Err(RpcError::new("already_added", "that core already belongs to this Home", "hc machine ls"));
+    }
     let mut st = core.lock();
     let machine = crate::machines::Machine {
         name: name(&st)?,
@@ -657,7 +689,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
         via,
         temporary: p.temporary,
         session: p.session,
-        id: text("id"),
+        id,
         host: text("name"),
         version: hello["version"].as_str().unwrap_or_default().into(),
         keeps_running_after_logout: hello["keeps_running_after_logout"].as_bool(),
@@ -687,12 +719,48 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     crate::machines::save(&core.paths.state, &st.machines);
     drop(st);
     crate::remote::keep_up(core.core, machine.id.clone());
+    if let Some(home) = core.home() {
+        home.sync_machines(core.core);
+    }
     Ok(machine)
 }
 
+async fn home_status(core: Ctx<'_>, _: Empty) -> Result<HomeStatusResult, RpcError> {
+    if from_afar(core) {
+        return Err(RpcError::new("denied", "inspect Home status from this core's console", ""));
+    }
+    crate::home::status(core.core)
+}
+
+async fn home_leave(core: Ctx<'_>, _: Empty) -> Result<HomeLeaveResult, RpcError> {
+    if from_afar(core) {
+        return Err(RpcError::new("denied", "leave a Home from this core's console", ""));
+    }
+    crate::home::leave(core.core).await
+}
+
+async fn home_block(core: Ctx<'_>, p: HomeBlockParams) -> Result<HomeBlockResult, RpcError> {
+    if from_afar(core) {
+        return Err(RpcError::new("denied", "change blocks from this core's console", ""));
+    }
+    let home =
+        core.home().ok_or_else(|| RpcError::new("unavailable", "this core is not connected to a Home", "hc join"))?;
+    home.block(core.core, &p.member, p.off)
+}
+
 async fn machine_list(core: Ctx<'_>, _: Empty) -> Result<MachineListResult, RpcError> {
-    let st = core.lock();
-    Ok(MachineListResult { machines: st.machines.iter().map(|m| crate::remote::view(&st, m)).collect() })
+    let mut machines: Vec<_> = {
+        let st = core.lock();
+        st.machines.iter().map(|m| crate::remote::view(&st, m)).collect()
+    };
+    if let Some(home) = core.home() {
+        for view in &mut machines {
+            if !view.home {
+                view.shadows_home = home.shadowed_name(&view.machine.id);
+            }
+        }
+    }
+    Ok(MachineListResult { machines })
 }
 
 async fn machine_connect(core: Ctx<'_>, p: MachineParams) -> Result<crate::remote::MachineView, RpcError> {
@@ -719,6 +787,9 @@ async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::
         .iter()
         .position(|m| m.name == p.machine)
         .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
+    if st.machines[i].is_home() {
+        return Err(RpcError::new("denied", "this machine's name comes from the Home", "hc home ls"));
+    }
     if p.new_name != p.machine {
         free_name(core, &st, &p.new_name)?;
     }
@@ -738,6 +809,9 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
         .iter()
         .position(|m| m.name == p.machine)
         .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
+    if st.machines[i].is_home() {
+        return Err(RpcError::new("denied", "this machine is a member of the Home", "hc home rm"));
+    }
     let gone = st.machines.remove(i);
     crate::remote::forget(core, &mut st, &gone.id);
     crate::machines::save(&core.paths.state, &st.machines);
@@ -745,6 +819,9 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
     drop(st);
     if last_on_target {
         crate::machines::logout(&core.paths, gone.reach());
+    }
+    if let Some(home) = core.home() {
+        home.sync_machines(core.core);
     }
     Ok(RemoveResult { removed: gone.name })
 }
