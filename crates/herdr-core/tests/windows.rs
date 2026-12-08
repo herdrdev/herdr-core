@@ -890,3 +890,6 @@ fn a_lost_kept_terminal_shows_what_its_program_left_above_the_new_shell() {
     let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle:?} missing: {text:?}"));
     assert!(at("left-on-screen") < at("this is a new shell") && at("this is a new shell") < at("after-2"), "{text:?}");
 }
+
+#[path = "windows/speed.rs"]
+mod speed;
