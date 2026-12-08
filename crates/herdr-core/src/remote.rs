@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
@@ -32,11 +32,13 @@ struct Stream {
 type StreamSink = (Sink, Option<&'static str>);
 type Waiting = (oneshot::Sender<Value>, Option<StreamSink>);
 
+mod backoff;
 mod peers;
 mod put;
 mod route;
 mod run;
 mod viewers;
+use backoff::Backoff;
 pub use peers::Peer;
 pub(crate) use peers::forget_home_peers;
 use peers::save_peers;
@@ -256,10 +258,6 @@ pub fn view(st: &State, m: &Machine) -> MachineView {
     MachineView { machine: m.clone(), home: m.is_home(), state: state.into(), since_ms, why, shadows_home: None }
 }
 
-fn reconnect_max() -> Duration {
-    Duration::from_millis(std::env::var("HC_RECONNECT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(30_000))
-}
-
 /// Keeps the line to every added machine up.
 pub fn start_all(core: &Arc<Core>) {
     let ids: Vec<String> = core.lock().machines.iter().map(|m| m.id.clone()).collect();
@@ -300,7 +298,7 @@ pub fn forget(core: &Core, st: &mut State, id: &str) {
 }
 
 async fn supervise(core: Arc<Core>, id: String) {
-    let mut backoff = Duration::from_millis(250);
+    let mut backoff = Backoff::new();
     let mut login_backoff = Duration::ZERO;
     loop {
         let Some(m) = core.lock().machines.iter().find(|m| m.id == id).cloned() else { return };
@@ -335,7 +333,6 @@ async fn supervise(core: Arc<Core>, id: String) {
                 down(&mut core.lock(), format!("a different core answers there ({})", d.hello["core"]["id"]));
             }
             Ok(d) => {
-                backoff = Duration::from_millis(250);
                 login_backoff = Duration::ZERO;
                 // It may have been updated since it was added.
                 if let Some(v) = d.hello["version"].as_str().filter(|v| *v != m.version) {
@@ -347,9 +344,16 @@ async fn supervise(core: Arc<Core>, id: String) {
                         crate::machines::save(&core.paths.state, &st.machines);
                     }
                 }
-                hold(&core, &m, d).await;
-                // Dial again at once: most drops are a restart there. Calls meanwhile
-                // wait for that dial instead of failing; only a failed one is "down".
+                let up = Instant::now();
+                let ended = hold(&core, &m, d).await;
+                // Dial again at once: most drops are a restart there. A line that
+                // went quiet, though, may be a path that flaps, and that one waits
+                // longer each time. Calls meanwhile wait for the dial instead of
+                // failing; only a failed one is "down".
+                let healthy = silence_window(&core) * 2;
+                if let Some(wait) = backoff.ended(ended == Ended::Quiet, up.elapsed(), healthy) {
+                    tokio::time::sleep(wait).await;
+                }
                 core.lock().lines.insert(id.clone(), LineState::Connecting);
                 core.changed.notify_waiters();
                 continue;
@@ -371,17 +375,13 @@ async fn supervise(core: Arc<Core>, id: String) {
         }
         let home = m.is_home().then(|| core.home()).flatten();
         tokio::select! {
-            _ = tokio::time::sleep(backoff) => {
-                backoff = (backoff * 2).min(reconnect_max());
-            }
+            _ = tokio::time::sleep(backoff.failed()) => {}
             _ = async {
                 match &home {
                     Some(home) => home.wait_for_peer_link(&m.target).await,
                     None => std::future::pending::<()>().await,
                 }
-            } => {
-                backoff = Duration::from_millis(250);
-            }
+            } => backoff = Backoff::new(),
         }
     }
 }
@@ -398,8 +398,22 @@ async fn refresh_status(core: &Arc<Core>, m: &Machine, line: &Arc<Line>, interva
     }
 }
 
+/// How long a machine may send nothing before its line is given up. A line that
+/// outlived twice this was up for real, not flapping.
+fn silence_window(core: &Core) -> Duration {
+    crate::config::load(&core.paths.config).unwrap_or_default().machine_timeout() + crate::server::heartbeat_every()
+}
+
+/// Why a line ended: the machine went quiet, or it closed the line (a restart
+/// there, a retired line, or it was forgotten here).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ended {
+    Quiet,
+    Closed,
+}
+
 /// Serves one open line until it closes.
-async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
+async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) -> Ended {
     let (frames, mut out) = mpsc::unbounded_channel::<Vec<u8>>();
     let line = Line::new(frames, &d.hello);
     {
@@ -432,8 +446,7 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
         .take()
         .map(|mut stderr| tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await }));
     // It sends heartbeats: a machine silent this long is stuck, not quiet.
-    let silence = crate::config::load(&core.paths.config).unwrap_or_default().machine_timeout()
-        + crate::server::heartbeat_every();
+    let silence = silence_window(core);
     // Silence is no bytes at all: a big frame on a slow link keeps flowing.
     let heard = wire::Heard::default();
     let mut stdout = heard.watch(&mut d.stdout);
@@ -441,22 +454,22 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     let call_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CALLBACK_TASKS));
     let closed = crate::home::peer_closed(d.home.as_ref());
     tokio::pin!(closed);
-    loop {
+    let ended = loop {
         let (channel, kind, payload) = tokio::select! {
-            () = &mut refresh => break,
+            () = &mut refresh => break Ended::Closed,
             frame = wire::read_frame(&mut stdout) => match frame {
                 Ok(Some(frame)) => frame,
-                _ => break,
+                _ => break Ended::Closed,
             },
-            () = line.retired.notified() => break,
-            () = &mut closed => break,
+            () = line.retired.notified() => break Ended::Closed,
+            () = &mut closed => break Ended::Closed,
             () = heard.silent_for(silence), if !home => {
                 let _ = writeln!(io::stderr(), "core: {} sent nothing for {} s: line given up", m.name, silence.as_secs());
-                break;
+                break Ended::Quiet;
             }
         };
         if d.home.as_ref().is_some_and(|peer| !peer.trusted()) {
-            break;
+            break Ended::Closed;
         }
         match (channel, kind) {
             (0, wire::DATA) => {
@@ -514,7 +527,7 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
             (0, _) => {}
             (there, wire::DATA) if lock(&line.mirror).1 == Some(there) => {
                 if !mirror_events(core, m, &line, &payload) {
-                    break;
+                    break Ended::Closed;
                 }
                 let _ = line.frames.send(wire::encode(there, wire::CREDIT, &(payload.len() as u32).to_le_bytes()));
             }
@@ -546,7 +559,7 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
             }
             _ => {}
         }
-    }
+    };
     writer.abort();
     if let Some(drain) = drain {
         drain.abort();
@@ -590,6 +603,7 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     if let Some(peer) = &d.home {
         peer.finish();
     }
+    ended
 }
 
 /// CAN first: the line may have dropped mid-sequence, which would swallow this.
