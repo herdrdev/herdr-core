@@ -378,7 +378,7 @@ impl Core {
         // Insert at the complete answer, before any trailing unfinished APC.
         // Queue both through the gate so expiry cannot overtake them.
         for (end, query) in answered {
-            now.extend(st.gates.entry(id).or_default().viewer_from(&bytes[from..end], !automatic, viewer));
+            now.extend(st.gates.entry(id).or_default().image_answer(&bytes[from..end], !automatic, viewer));
             let waited = st.relays.get_mut(&id).map(|r| r.answered(&[(end, query)])).unwrap_or_default();
             now.extend(st.gates.entry(id).or_default().viewer(&waited, false));
             from = end;
@@ -543,11 +543,15 @@ impl Core {
 
     fn answer_display_change(&self, st: &mut State, id: u32, report_geometry: bool) {
         let answering = answering(st.viewers.get(&id));
-        let State { screens, relays, .. } = st;
+        let State { screens, relays, gates, .. } = st;
         let Some(screen) = screens.get_mut(&id) else { return };
+        let relay = relays.entry(id).or_default();
+        let gate = gates.entry(id).or_default();
+        // When the last viewer leaves, release the replies that were already waiting together.
+        let mut now = if answering { Vec::new() } else { gate.viewer(&relay.end_wait(), false) };
         // Display changes can notify an idle program, even without a resize or output.
         // In order behind a viewer's image answer; only output begins a wait.
-        let (mut replies, _) = relays.entry(id).or_default().take_replies(screen, answering, false);
+        let (mut replies, _) = relay.take_replies(screen, answering, false);
         if report_geometry && screen.dec_mode(2048) {
             let (cols, rows) = screen.size();
             let (width, height) = screen.cell_size();
@@ -555,20 +559,20 @@ impl Core {
             let height = height.saturating_mul(rows.into());
             replies.extend(format!("\x1b[48;{rows};{cols};{height};{width}t").as_bytes());
         }
-        let replies = ordered_replies(st.gates.entry(id).or_default(), &replies);
+        now.extend(ordered_replies(gate, &replies));
         if let Some(link) = st.link(id) {
-            link.input(id, &replies);
+            link.input(id, &now);
         }
     }
 }
 
-/// DA1 must follow already queued viewer answers, even after their relay wait ended.
-/// Prompt queries and other screen replies remain immediate.
+/// Keep DA1 and image-related status replies behind queued viewer answers.
 fn ordered_replies(gate: &mut crate::input::Gate, replies: &[u8]) -> Vec<u8> {
+    let marker_len = if gate.has_queued_image_answer() { crate::relay::end_marker_len } else { crate::relay::da1_len };
     let mut now = Vec::with_capacity(replies.len());
     let mut i = 0;
     while i < replies.len() {
-        if let Some(n) = crate::relay::da1_len(&replies[i..]) {
+        if let Some(n) = marker_len(&replies[i..]) {
             now.extend(gate.viewer(&replies[i..i + n], false));
             i += n;
         } else {

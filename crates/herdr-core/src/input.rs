@@ -42,6 +42,7 @@ pub struct Gate {
     busy: bool,
     held: Vec<u8>,
     held_human: bool,
+    held_image_answer: bool,
     draft: usize,
     pasting: bool,
     sequence: Vec<u8>,
@@ -291,6 +292,7 @@ impl Gate {
             Vec::new()
         } else {
             self.held_human = false;
+            self.held_image_answer = false;
             std::mem::take(&mut self.held)
         }
     }
@@ -299,6 +301,15 @@ impl Gate {
     /// Only human input resets the quiet period.
     pub fn viewer(&mut self, bytes: &[u8], human: bool) -> Vec<u8> {
         self.viewer_from(bytes, human, None)
+    }
+
+    pub(crate) fn has_queued_image_answer(&self) -> bool {
+        self.held_image_answer
+    }
+
+    pub(crate) fn image_answer(&mut self, bytes: &[u8], human: bool, viewer: Option<(&Arc<Conn>, u32)>) -> Vec<u8> {
+        self.held_image_answer |= self.busy && !bytes.is_empty();
+        self.viewer_from(bytes, human, viewer)
     }
 
     pub(crate) fn viewer_from(&mut self, bytes: &[u8], human: bool, viewer: Option<(&Arc<Conn>, u32)>) -> Vec<u8> {
