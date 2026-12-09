@@ -66,7 +66,7 @@ pub struct AfarNote {
     pub seq: u64,
     pub text: String,
     pub grant: String,
-    pub(crate) peer: Option<crate::home::Peer>,
+    pub(crate) peer: Option<crate::network::Peer>,
 }
 
 /// `t7 reviewer`: address, then name or template.
@@ -223,7 +223,7 @@ impl Core {
             .values()
             .filter(|t| t.parent.as_deref() == Some(address.as_str()) && t.notify)
             .filter(|t| t.news > t.seen.max(t.noted) && (stuck(t) || !t.is_live()))
-            .filter(|t| !st.waiting.contains_key(&(address.clone(), t.id())))
+            .filter(|t| !st.waited_removals.contains(&t.id()) && !st.waiting.contains_key(&(address.clone(), t.id())))
             .map(Terminal::id)
             .collect()
     }
@@ -240,7 +240,7 @@ impl Core {
                 }
                 Job::NotesAfar(parent) => {
                     let mut st = self.lock();
-                    let Some((called, home)) = crate::remote::called_there(&st, &parent) else { continue };
+                    let Some((called, network)) = crate::remote::called_there(&st, &parent) else { continue };
                     let kids = self.unseen(&st, &parent);
                     if kids.is_empty() {
                         continue;
@@ -252,7 +252,7 @@ impl Core {
                                 &st,
                                 *id,
                                 &format!("{called}/{}", crate::terminals::address(*id)),
-                                home.then_some(crate::remote::MAX_AFAR_NOTE_BYTES),
+                                network.then_some(crate::remote::MAX_AFAR_NOTE_BYTES),
                             )
                         })
                         .collect();
@@ -331,7 +331,8 @@ impl Core {
                 let mut stale_seqs = Vec::new();
                 if let Some(notes) = st.afar_notes.get(&parent) {
                     for note in notes {
-                        if !t.afar.contains(&note.grant) || note.peer.as_ref().is_some_and(crate::home::Peer::is_ended)
+                        if !t.afar.contains(&note.grant)
+                            || note.peer.as_ref().is_some_and(crate::network::Peer::is_ended)
                         {
                             stale_seqs.push(note.seq);
                             continue;
@@ -362,7 +363,7 @@ impl Core {
                     if let Some(queue) = st.afar_notes.get_mut(&parent) {
                         match afar {
                             Some(afar) => queue.retain(|n| {
-                                afar.contains(&n.grant) && !n.peer.as_ref().is_some_and(crate::home::Peer::is_ended)
+                                afar.contains(&n.grant) && !n.peer.as_ref().is_some_and(crate::network::Peer::is_ended)
                             }),
                             None => queue.clear(),
                         }

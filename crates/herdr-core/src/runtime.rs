@@ -24,8 +24,8 @@ use persistence::RegistryWriter;
 
 pub struct Core {
     pub info: CoreInfo,
-    pub(crate) home: Mutex<Option<Arc<crate::home::Home>>>,
-    pub(crate) home_enrollment: crate::home::Enrollment,
+    pub(crate) network: Mutex<Option<Arc<crate::network::Network>>>,
+    pub(crate) network_enrollment: crate::network::Enrollment,
     pub login_session: Option<platform::LoginSession>,
     pub started: Instant,
     pub stop: Notify,
@@ -69,6 +69,8 @@ pub struct State {
     pub last_send: HashMap<(String, u32), u64>,
     /// Waits in progress by (caller, terminal): a parent waiting needs no note.
     pub waiting: HashMap<(String, u32), usize>,
+    /// Waited runs holding their `--rm` terminal through output collection.
+    pub waited_removals: HashSet<u32>,
     /// A message was typed into this agent while it worked (so it sits in its
     /// queue) and no wait of its has returned since: who sent it.
     pub messages: HashMap<u32, Option<String>>,
@@ -100,8 +102,8 @@ pub struct State {
     pub afar_notes: HashMap<u32, Vec<crate::notes::AfarNote>>,
     /// Monotonic sequence number for queued `afar_notes`.
     pub next_note_seq: u64,
-    /// Active Home key id, mirrored here so state-locked paths never acquire `core.home`.
-    pub home_id: Option<iroh::EndpointId>,
+    /// Active network id, mirrored here so state-locked paths never acquire `core.network`.
+    pub network_id: Option<[u8; 32]>,
     /// Provisional callback grants: (parent, machine) -> (runs pending, keep after failure).
     pub afar_runs: HashMap<(u32, String), (usize, bool)>,
     /// What a machine must hear once its line is back (a parent here finished).
@@ -163,7 +165,7 @@ thread_local! {
 }
 
 /// Returns `true` if the current thread currently holds `Core`'s state lock.
-/// Used by debug assertions to enforce the global `home.view` -> `core.state` lock order.
+/// Used by debug assertions to enforce the global `network.view` -> `core.state` lock order.
 pub(crate) fn holding_state_lock() -> bool {
     #[cfg(debug_assertions)]
     {
@@ -234,13 +236,13 @@ impl Core {
         });
         std::fs::create_dir_all(paths.state.join("screens"))?;
         let mut machines: Vec<crate::machines::Machine> = read_state(&paths.state.join("machines.json"))?;
-        machines.retain(|machine| !machine.is_home());
+        machines.retain(|machine| !machine.is_network());
         let peers = read_state(&paths.state.join("peers.json"))?;
         let (jobs, jobs_rx) = tokio::sync::mpsc::unbounded_channel();
         let core = Arc::new(Core {
             info,
-            home: Default::default(),
-            home_enrollment: Default::default(),
+            network: Default::default(),
+            network_enrollment: Default::default(),
             login_session: platform::login_session(),
             started: Instant::now(),
             stop: Notify::new(),
@@ -275,7 +277,7 @@ impl Core {
         self.settings().history_bytes()
     }
 
-    /// Global lock order: `home.view` MUST always be acquired before `core.state`.
+    /// Global lock order: `network.view` MUST always be acquired before `core.state`.
     pub fn lock(&self) -> StateGuard<'_> {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         #[cfg(debug_assertions)]
@@ -348,9 +350,9 @@ impl Core {
         }
     }
 
-    /// Snapshot the active Home handle without retaining the mutex across calls.
-    pub(crate) fn home(&self) -> Option<Arc<crate::home::Home>> {
-        self.home.lock().unwrap().clone()
+    /// Snapshot the active Network handle without retaining the mutex across calls.
+    pub(crate) fn network(&self) -> Option<Arc<crate::network::Network>> {
+        self.network.lock().unwrap().clone()
     }
 
     /// A program ended: record it, keep its final screen on disk, let the holder forget it.
@@ -410,9 +412,12 @@ impl Core {
         {
             let _ = writeln!(io::stderr(), "core: cannot save screen of {}: {e}", crate::terminals::address(id));
         }
-        // `--rm`: gone now, unless its parent is waiting for the exit code.
+        // `--rm`: gone now, unless a run or its parent is waiting for the result.
         let rm = st.reg.terminals.get(&id).is_some_and(|t| {
-            !t.is_live() && t.rm && !t.parent.as_ref().is_some_and(|p| st.waiting.contains_key(&(p.clone(), id)))
+            !t.is_live()
+                && t.rm
+                && !st.waited_removals.contains(&id)
+                && !t.parent.as_ref().is_some_and(|p| st.waiting.contains_key(&(p.clone(), id)))
         });
         if rm {
             self.remove(st, id);
@@ -424,7 +429,9 @@ impl Core {
     /// at startup and on every list, so a quiet core keeps nothing too long.
     pub fn prune(&self, st: &mut State) {
         for gone in st.reg.expired(now_ms()) {
-            self.remove(st, gone);
+            if !st.waited_removals.contains(&gone) {
+                self.remove(st, gone);
+            }
         }
     }
 

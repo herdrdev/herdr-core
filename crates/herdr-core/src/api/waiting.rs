@@ -87,7 +87,9 @@ pub(super) async fn watch(core: &Arc<Core>, caller: Option<String>, id: u32, spe
 pub(super) fn has_seen(core: &Core, caller: Option<&str>, id: u32) {
     core.saw(caller, id);
     let mut st = core.lock();
-    if st.reg.terminals.get(&id).is_some_and(|t| !t.is_live() && t.rm && t.parent.as_deref() == caller) {
+    if !st.waited_removals.contains(&id)
+        && st.reg.terminals.get(&id).is_some_and(|t| !t.is_live() && t.rm && t.parent.as_deref() == caller)
+    {
         core.remove(&mut st, id);
     }
 }
@@ -139,12 +141,12 @@ pub(super) async fn wait_children_everywhere(
 ) -> Result<WaitResult, RpcError> {
     let (parent, address) = children_of(core, p)?;
     let afar: Vec<crate::machines::Machine> = {
-        let home_id = core.home().map(|h| h.id());
+        let network_id = core.network().map(|n| n.id());
         let st = core.lock();
         let ids = parent.and_then(|id| st.reg.terminals.get(&id)).map(|t| t.afar.clone()).unwrap_or_default();
         st.machines
             .iter()
-            .filter(|m| crate::remote::grant_key(home_id, m).is_some_and(|k| ids.contains(&k)))
+            .filter(|m| crate::remote::grant_key(network_id, m).is_some_and(|k| ids.contains(&k)))
             .cloned()
             .collect()
     };
@@ -176,7 +178,7 @@ pub(super) async fn wait_children_everywhere(
         });
     }
     // Keep a parent message listener alive for the full aggregate wait even after the
-    // local side finishes (e.g., `all` mode with zero busy local children).
+    // local side finishes with no busy children.
     let msg_fut = async {
         if !listen {
             return std::future::pending::<Option<String>>().await;
@@ -213,7 +215,7 @@ pub(super) async fn wait_children_everywhere(
             side = sides.join_next() => {
                 let Some(side) = side else { break };
                 let Ok(Ok(r)) = side else { continue };
-                // News or a message anywhere ends `any` (dropping the others cancels them there).
+                // News or a message anywhere ends `any`. An empty result means only this side is idle.
                 if r.reason == "message" || (mode == "any" && r.ended && !r.children.is_empty()) {
                     return Ok(WaitResult { terminal: address, ..r });
                 }
@@ -238,8 +240,8 @@ pub(super) async fn wait_children_everywhere(
 /// the reply lists every child, finished ones too. `any`: a child with news
 /// (for the parent itself: news it hasn't seen, even from before the wait), or
 /// a message typed into the waiting parent (it sits in its queue until this
-/// call ends); idle children are waited on too.
-/// `others`: children on other machines count too, so none here is no answer.
+/// call ends). With no news or message, `any` ends with an empty list when none is working.
+/// `others`: the aggregate wait listens for parent messages and combines each machine's result.
 pub(super) async fn wait_children(
     core: &Arc<Core>,
     p: &WaitParams,
@@ -306,8 +308,7 @@ pub(super) async fn wait_children(
             true => {
                 let fresh: Vec<&Terminal> =
                     kids.iter().filter(|t| news(t) && (!busy(t) || t.first_task_turn.is_none())).collect();
-                let nothing_can_happen = !others && !kids.iter().any(Terminal::is_live) && message.is_none();
-                (!fresh.is_empty() || message.is_some() || nothing_can_happen).then_some(fresh)
+                (!fresh.is_empty() || message.is_some() || !kids.iter().any(busy)).then_some(fresh)
             }
             false => (!kids.iter().any(busy)).then(|| kids.iter().collect()),
         };

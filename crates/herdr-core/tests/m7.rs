@@ -284,7 +284,8 @@ command: sh -c 'stty -echo; printf "\033]7501;state=idle\033\\"; read -r task; w
         if mode == "any" {
             s.json(&["server", "restart"]);
             let r = wait_children(&s, &parent, "any", "0.1");
-            assert_eq!(r["reason"], "timeout", "completion news must only be emitted once: {r}");
+            assert_eq!(r["reason"], "children", "nothing is working: {r}");
+            assert_eq!(r["children"], serde_json::json!([]), "completion news must only be emitted once: {r}");
         }
     }
 }

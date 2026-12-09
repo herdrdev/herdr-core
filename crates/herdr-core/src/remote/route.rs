@@ -10,12 +10,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// Whether a non-Home SSH peer currently owns core identity `id`:
+/// Whether a non-network SSH peer currently owns core identity `id`:
 /// active reverse line, queued outbox messages, or any terminal here that may
 /// still report or notify back to that SSH peer.
 pub(crate) fn ssh_peer_claims(st: &State, id: &str) -> bool {
     let Some(peer) = st.peers.get(id) else { return false };
-    if peer.home {
+    if peer.network {
         return false;
     }
     if st.peer_lines.contains_key(id) || !peer.outbox.is_empty() {
@@ -35,9 +35,9 @@ pub(crate) fn ssh_peer_claims(st: &State, id: &str) -> bool {
 pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) -> bool {
     let (Some(id), Some(name)) = (hello["core"]["id"].as_str(), hello["core"]["name"].as_str()) else { return true };
     let mut st = core.lock();
-    if conn.home
+    if conn.network
         && (id == core.info.id
-            || st.machines.iter().any(|machine| machine.id == id && !machine.is_home())
+            || st.machines.iter().any(|machine| machine.id == id && !machine.is_network())
             || ssh_peer_claims(&st, id))
     {
         return false;
@@ -56,7 +56,7 @@ pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) -> bool {
         || st.machines.iter().any(|m| m.name == name)
         || st.peers.iter().any(|(other, p)| other != id && p.name == name);
     let peer = st.peers.entry(id.into()).or_default();
-    peer.home = conn.home;
+    peer.network = conn.network;
     peer.name = if taken { id.into() } else { name };
     peer.calls_me = hello["calls_you"].as_str().unwrap_or(&core.info.name).into();
     for message in std::mem::take(&mut peer.outbox) {
@@ -115,7 +115,7 @@ pub fn tell_peer(core: &Core, st: &mut State, parent: &str, notes: &[String]) {
     };
     let line = st.peer_lines.get(&id).map(|(_, l)| l.clone());
     let batch;
-    let notes = if st.peers[&id].home {
+    let notes = if st.peers[&id].network {
         notes
     } else {
         batch = [notes.join("\n")];
@@ -141,12 +141,12 @@ pub fn tell_peer(core: &Core, st: &mut State, parent: &str, notes: &[String]) {
 /// asked to die with it (once the line is back, if it is down).
 pub fn orphaned_afar(core: &Core, st: &mut State, parent: u32) {
     let afar = st.reg.terminals.get(&parent).map(|t| t.afar.clone()).unwrap_or_default();
-    let home_id = st.home_id;
+    let network_id = st.network_id;
     let message = json!({"jsonrpc": "2.0", "method": "$/orphaned", "params": {"parent": format!("{}/{}", core.info.id, crate::terminals::address(parent))}});
     let targets: Vec<String> = st
         .machines
         .iter()
-        .filter(|m| crate::remote::grant_key(home_id, m).is_some_and(|k| afar.contains(&k)))
+        .filter(|m| crate::remote::grant_key(network_id, m).is_some_and(|k| afar.contains(&k)))
         .map(|m| m.id.clone())
         .collect();
     for id in targets {
@@ -201,7 +201,7 @@ pub fn peer_address(core: &Core, address: &str) -> Option<String> {
 /// How terminals here are called on the peer `parent` lives on (`vps`).
 pub fn called_there(st: &State, parent: &str) -> Option<(String, bool)> {
     let prefix = parent.split_once('/')?.0;
-    st.peers.iter().find(|(id, p)| *id == prefix || p.name == prefix).map(|(_, p)| (p.calls_me.clone(), p.home))
+    st.peers.iter().find(|(id, p)| *id == prefix || p.name == prefix).map(|(_, p)| (p.calls_me.clone(), p.network))
 }
 
 pub fn conn_key(conn: &Arc<Conn>) -> usize {
@@ -253,7 +253,14 @@ pub fn route(core: &Core, method: &str, params: &Value) -> Result<Option<(To, Va
     let mut params = params.clone();
     let to = if matches!(
         method,
-        "terminal.run" | "machine.exec" | "file.read" | "file.write" | "file.edit" | "doc.get" | "doc.set"
+        "terminal.run"
+            | "terminal.list"
+            | "machine.exec"
+            | "file.read"
+            | "file.write"
+            | "file.edit"
+            | "doc.get"
+            | "doc.set"
     ) {
         let Some(on) = params["on"].as_str().map(String::from) else { return Ok(None) };
         params.as_object_mut().map(|p| p.remove("on"));
@@ -321,7 +328,7 @@ pub(super) async fn line(core: &Core, m: &Machine) -> Result<Arc<Line>, RpcError
         Some(LineState::NeedsUpdate { .. }) => Err(RpcError::new(
             "needs_update",
             format!("{}'s hc speaks another protocol generation", m.name),
-            crate::machines::update_hint(&m.name, m.is_home()),
+            crate::machines::update_hint(&m.name, m.is_network()),
         )),
         Some(LineState::Unreachable { why, .. }) => Err(RpcError::new(
             "unavailable",

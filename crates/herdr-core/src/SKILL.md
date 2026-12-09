@@ -9,7 +9,9 @@ of them and take over. Exact flags: `hc <command> --help`.
 
 - **Terminal.** Every program runs in its own terminal with an address like
   `t7`, a name you choose, or `vps/t7` on another machine. It keeps running
-  when you stop watching. `$HC_TERMINAL_ID` is your own address.
+  when you stop watching. `$HC_TERMINAL_ID` is your own address. In `hc ls`,
+  the `where` field shows the app space/tab name (e.g. `app / tab`) when a
+  terminal has no explicit `name`.
 - **Sub-agent.** An agent you start is your child. Give it one clear job and
   a clear scope. Children end when you end.
 - **Talking.** You type into a terminal with `hc send`. A child answers you
@@ -22,10 +24,8 @@ of them and take over. Exact flags: `hc <command> --help`.
 - **Waiting.** `hc wait` returns when something happens: a child's news, a
   message to you, a program exiting, or a line you're waiting for. Never use
   sleep or polling loops.
-- **Machines.** Another computer you reach over SSH (`hc machine add`), or a
-  device in your Home. The same commands work there with `--on <machine>`.
-- **Home.** One always-on machine that your devices join once. After that
-  they reach each other directly, in both directions, without SSH.
+- **Machines.** Another computer you reach over SSH (`hc machine add`).
+  The same commands work there with `--on <machine>`.
 
 ## Delegate work and collect it
 
@@ -54,7 +54,7 @@ dialog may be open), fix that, then send the task. Don't blindly resend.
 ## Wait well
 
 - `hc wait --children all`: until none of your children is working.
-- `hc wait --children any`: the next piece of news.
+- `hc wait --children any`: unseen news or the next update. Returns immediately if nobody is working and there's no news or message.
 - `hc wait <t>`: until that terminal stops working or exits.
 - `hc wait <t> --output ready`: until it prints `ready`. It only sees output
   printed after the wait starts; if it may already be there, `hc read` first.
@@ -98,41 +98,12 @@ Add it once, then use `--on`. Your own file tools only touch this machine;
 use hc for files there.
 
 ```sh
-hc machine add vps                       # an ssh host; --via <cmd> for anything else
+hc machine add vps                       # an ssh host; --via <cmd>, --hidden for sandboxes
 hc run --on vps --cwd /srv/app cargo test
+hc ls --on vps                          # terminal addresses like vps/t7 (check `where` for app tabs)
 hc exec --on vps git status             # short command, exact output
 hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
 ```
-
-## Set up a Home
-
-On the always-on machine, start the Home, then join each device with a
-one-use invite. You can do all of it from your laptop:
-
-```sh
-hc machine add vps                       # once, installs hc there if needed
-hc run --on vps hc home init             # private: LAN/tailnet only. --ip/--host: public
-hc run --on vps hc home invite           # prints a one-use code
-hc join <code>                           # run on each device that should join
-```
-
-Members reach each other directly. An SSH entry for the same machine wins
-over the Home path until you remove it (`hc machine rm vps`).
-
-**Sandbox for an agent.** Add a throwaway machine for a limited time. By
-default it can't open terminals on your other machines; it can only report
-back to the terminal that started work there. This limits hc only, not the
-network: real isolation also needs firewall or tailnet rules.
-
-```sh
-hc home add sandbox-host --temp --ttl 1h   # ssh runs from the machine you type this on
-hc run --bg --on sandbox-host claude "<task>. Report with hc send $HC_TERMINAL_ID."
-hc home rm sandbox-host
-```
-
-By default every device in a Home can run commands on every other one,
-including the Home. Use `--temp` or `hc home access` for anything you don't
-fully trust.
 
 ## Clean up and stay safe
 
