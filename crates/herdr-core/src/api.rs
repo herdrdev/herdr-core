@@ -25,7 +25,7 @@ pub const FEATURES: &[&str] = &[
     "size_control",
     "restart_environment",
     "put_chunks",
-    crate::home::FEATURE,
+    crate::network::FEATURE,
 ];
 
 pub const FINISHED_LINES: usize = 1000;
@@ -85,14 +85,23 @@ methods! { Ctx<'_>;
     "server.restart" => server_restart, RestartParams => StopResult,
         "Planned restart (e.g. after an update): screens are saved, programs keep running, the next core adopts them.",
         errors ["invalid_params"];
-    "home.status" => home_status, Empty => HomeStatusResult,
-        "This core's Home enrollment, control connection state, and local blocks.",
+    "network.status" => network_status, Empty => NetworkStatusResult,
+        "This core's network membership, relays, sync state, members, and local blocks.",
         errors ["denied", "internal"];
-    "home.leave" => home_leave, Empty => HomeLeaveResult,
-        "Forget this core's Home enrollment and disconnect Home machines. Local terminals keep running.",
+    "network.leave" => network_leave, Empty => NetworkLeaveResult,
+        "Forget this core's local network credentials and disconnect network peers. Local terminals keep running.",
         errors ["denied", "unavailable", "internal"];
-    "home.block" => home_block, HomeBlockParams => HomeBlockResult,
-        "Block or unblock a Home member on this core.",
+    "network.invite.create" => network_invite_create, NetworkInviteCreateParams => NetworkInviteResult,
+        "Create a 10-minute single-use invitation for another device to join this network.",
+        errors ["denied", "invalid_params", "conflict", "unavailable", "internal"];
+    "network.invite.list" => network_invite_list, Empty => NetworkInviteListResult,
+        "List active pending invitations held by this admin core.",
+        errors ["denied", "unavailable"];
+    "network.invite.cancel" => network_invite_cancel, NetworkInviteCancelParams => NetworkInviteCancelResult,
+        "Cancel one pending invitation by id prefix, or all pending invitations.",
+        errors ["denied", "unavailable"];
+    "network.relays" => network_relays, NetworkRelaysParams => NetworkRelaysResult,
+        "Update the self-hosted relay endpoint for this network.",
         errors ["denied", "invalid_params", "unavailable", "internal"];
     "terminal.run" => terminal_run, RunParams => RunResult,
         "Start a program in a new terminal; or, when argv[0] names a template, start its command and send its body plus the rest of argv as the first message once the agent is ready. Returns once it runs (and the first message is sent or not).",
@@ -184,8 +193,14 @@ methods! { Ctx<'_>;
         "Give a machine a new name here. Only this core's name for it changes.",
         errors ["invalid_params", "name_taken", "machine_unknown", "denied"];
     "machine.rm" => machine_rm, MachineParams => RemoveResult,
-        "Forget a machine. Its terminals keep running there.",
-        errors ["machine_unknown", "denied"];
+        "Forget an SSH machine or revoke a network device (admins only). Its terminals keep running there.",
+        errors ["machine_unknown", "invalid_params", "denied", "unavailable"];
+    "machine.access" => machine_access, MachineAccessParams => NetworkAccessResult,
+        "Update a network device's inbound/outbound scope, admin role, or expiry (admins only).",
+        errors ["denied", "invalid_params", "unavailable", "internal"];
+    "machine.block" => machine_block, MachineBlockParams => NetworkBlockResult,
+        "Block or unblock a network device locally on this core.",
+        errors ["denied", "invalid_params", "unavailable", "internal"];
     "rpc.discover" => rpc_discover, Empty => serde_json::Value,
         "The whole API as an OpenRPC document: every method with its params, result and errors in JSON Schema.",
         errors [];
@@ -558,7 +573,7 @@ async fn machine_exec(core: Ctx<'_>, p: ExecParams) -> Result<ExecResult, RpcErr
 }
 
 fn from_afar(core: Ctx<'_>) -> bool {
-    core.conn.is_some_and(|conn| conn.home || crate::remote::is_peer(core, conn))
+    core.conn.is_some_and(|conn| conn.network || crate::remote::is_peer(core, conn))
 }
 
 async fn file_read(core: Ctx<'_>, p: FileReadParams) -> Result<FileReadResult, RpcError> {
@@ -635,7 +650,7 @@ async fn events_subscribe(core: Ctx<'_>, p: SubscribeParams) -> Result<Subscribe
         (st.events.seq, terminals)
     };
     if let (Some(channel), Some(conn)) = (channel, core.conn)
-        && !conn.home
+        && !conn.network
     {
         crate::server::heartbeat(core.core.clone(), conn.clone(), channel);
     }
@@ -679,8 +694,8 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     let hello = crate::machines::hello(&core.paths, to, p.session.as_deref()).await?;
     let text = |k: &str| hello["core"][k].as_str().unwrap_or_default().to_string();
     let id = text("id");
-    if core.home().is_some_and(|home| home.has_core(&id)) {
-        return Err(RpcError::new("already_added", "that core already belongs to this Home", "hc machine ls"));
+    if core.network().is_some_and(|net| net.has_core(&id)) {
+        return Err(RpcError::new("already_added", "that core already belongs to this network", "hc machine ls"));
     }
     let mut st = core.lock();
     let machine = crate::machines::Machine {
@@ -719,33 +734,66 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     crate::machines::save(&core.paths.state, &st.machines);
     drop(st);
     crate::remote::keep_up(core.core, machine.id.clone());
-    if let Some(home) = core.home() {
-        home.sync_machines(core.core);
+    if let Some(net) = core.network() {
+        net.sync_machines(core.core);
     }
     Ok(machine)
 }
 
-async fn home_status(core: Ctx<'_>, _: Empty) -> Result<HomeStatusResult, RpcError> {
+fn require_local_network(core: Ctx<'_>, action: &str) -> Result<Arc<crate::network::Network>, RpcError> {
     if from_afar(core) {
-        return Err(RpcError::new("denied", "inspect Home status from this core's console", ""));
+        return Err(RpcError::new("denied", format!("{action} from this core's console"), ""));
     }
-    crate::home::status(core.core)
+    core.network().ok_or_else(|| {
+        RpcError::new("unavailable", "this core is not connected to a network", "hc login, hc join, or hc network new")
+    })
 }
 
-async fn home_leave(core: Ctx<'_>, _: Empty) -> Result<HomeLeaveResult, RpcError> {
+async fn network_status(core: Ctx<'_>, _: Empty) -> Result<NetworkStatusResult, RpcError> {
     if from_afar(core) {
-        return Err(RpcError::new("denied", "leave a Home from this core's console", ""));
+        return Err(RpcError::new("denied", "inspect network status from this core's console", ""));
     }
-    crate::home::leave(core.core).await
+    crate::network::status(core.core)
 }
 
-async fn home_block(core: Ctx<'_>, p: HomeBlockParams) -> Result<HomeBlockResult, RpcError> {
+async fn network_leave(core: Ctx<'_>, _: Empty) -> Result<NetworkLeaveResult, RpcError> {
     if from_afar(core) {
-        return Err(RpcError::new("denied", "change blocks from this core's console", ""));
+        return Err(RpcError::new("denied", "leave a network from this core's console", ""));
     }
-    let home =
-        core.home().ok_or_else(|| RpcError::new("unavailable", "this core is not connected to a Home", "hc join"))?;
-    home.block(core.core, &p.member, p.off)
+    crate::network::leave(core.core).await
+}
+
+async fn network_invite_create(core: Ctx<'_>, p: NetworkInviteCreateParams) -> Result<NetworkInviteResult, RpcError> {
+    let net = require_local_network(core, "create invites")?;
+    net.create_invite_rpc(p).await
+}
+
+async fn network_invite_list(core: Ctx<'_>, _: Empty) -> Result<NetworkInviteListResult, RpcError> {
+    let net = require_local_network(core, "list invites")?;
+    Ok(NetworkInviteListResult { invites: net.list_invites() })
+}
+
+async fn network_invite_cancel(
+    core: Ctx<'_>,
+    p: NetworkInviteCancelParams,
+) -> Result<NetworkInviteCancelResult, RpcError> {
+    let net = require_local_network(core, "cancel invites")?;
+    Ok(net.cancel_invite_rpc(p.id.as_deref()))
+}
+
+async fn network_relays(core: Ctx<'_>, p: NetworkRelaysParams) -> Result<NetworkRelaysResult, RpcError> {
+    let net = require_local_network(core, "update relays")?;
+    net.set_relays_rpc(core.core, p.relays, p.claim_token).await
+}
+
+async fn machine_access(core: Ctx<'_>, p: MachineAccessParams) -> Result<NetworkAccessResult, RpcError> {
+    let net = require_local_network(core, "change member access")?;
+    net.set_access_rpc(core.core, p).await
+}
+
+async fn machine_block(core: Ctx<'_>, p: MachineBlockParams) -> Result<NetworkBlockResult, RpcError> {
+    let net = require_local_network(core, "change blocks")?;
+    net.block(core.core, &p.machine, p.off)
 }
 
 async fn machine_list(core: Ctx<'_>, _: Empty) -> Result<MachineListResult, RpcError> {
@@ -753,12 +801,8 @@ async fn machine_list(core: Ctx<'_>, _: Empty) -> Result<MachineListResult, RpcE
         let st = core.lock();
         st.machines.iter().map(|m| crate::remote::view(&st, m)).collect()
     };
-    if let Some(home) = core.home() {
-        for view in &mut machines {
-            if !view.home {
-                view.shadows_home = home.shadowed_name(&view.machine.id);
-            }
-        }
+    if let Some(net) = core.network() {
+        net.merge_machine_views(&mut machines);
     }
     Ok(MachineListResult { machines })
 }
@@ -787,8 +831,8 @@ async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::
         .iter()
         .position(|m| m.name == p.machine)
         .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
-    if st.machines[i].is_home() {
-        return Err(RpcError::new("denied", "this machine's name comes from the Home", "hc home ls"));
+    if st.machines[i].is_network() {
+        return Err(RpcError::new("denied", "this machine's name comes from the network", "hc network status"));
     }
     if p.new_name != p.machine {
         free_name(core, &st, &p.new_name)?;
@@ -803,27 +847,65 @@ async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::
 }
 
 async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, RpcError> {
-    let mut st = core.lock();
-    let i = st
-        .machines
-        .iter()
-        .position(|m| m.name == p.machine)
-        .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
-    if st.machines[i].is_home() {
-        return Err(RpcError::new("denied", "this machine is a member of the Home", "hc home rm"));
+    let net = core.network();
+    let net_member = match &net {
+        Some(net) => match net.match_member(&p.machine) {
+            Ok(found) => found,
+            Err(msg) => return Err(RpcError::invalid_params(msg).with_hint("see `hc machine ls`")),
+        },
+        None => None,
+    };
+
+    let (ssh_match, net_machine_key) = {
+        let st = core.lock();
+        let ssh_match = st.machines.iter().any(|m| !m.is_network() && m.name == p.machine);
+        let net_machine_key = st
+            .machines
+            .iter()
+            .find(|m| m.is_network() && m.name == p.machine)
+            .and_then(|m| m.target.strip_prefix(crate::network::TARGET).map(str::to_string));
+        (ssh_match, net_machine_key)
+    };
+
+    let network_target = net_machine_key.or_else(|| net_member.map(|k| k.to_string()));
+    if ssh_match && network_target.is_some() {
+        return Err(RpcError::invalid_params(format!(
+            "{:?} matches both an SSH machine and a network device",
+            p.machine
+        ))
+        .with_hint("pass a key prefix to revoke the network device, or rename the SSH machine first"));
     }
-    let gone = st.machines.remove(i);
-    crate::remote::forget(core, &mut st, &gone.id);
-    crate::machines::save(&core.paths.state, &st.machines);
-    let last_on_target = !st.machines.iter().any(|m| m.target == gone.target);
-    drop(st);
-    if last_on_target {
-        crate::machines::logout(&core.paths, gone.reach());
+
+    if ssh_match {
+        let mut st = core.lock();
+        let i = st
+            .machines
+            .iter()
+            .position(|m| !m.is_network() && m.name == p.machine)
+            .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
+        let gone = st.machines.remove(i);
+        crate::remote::forget(core, &mut st, &gone.id);
+        crate::machines::save(&core.paths.state, &st.machines);
+        let last_on_target = !st.machines.iter().any(|m| m.target == gone.target);
+        drop(st);
+        if last_on_target {
+            crate::machines::logout(&core.paths, gone.reach());
+        }
+        if let Some(net) = net {
+            net.sync_machines(core.core);
+        }
+        return Ok(RemoveResult { removed: gone.name });
     }
-    if let Some(home) = core.home() {
-        home.sync_machines(core.core);
+
+    if let (Some(net), Some(target)) = (net, network_target) {
+        if from_afar(core) {
+            return Err(RpcError::new("denied", "revoke network devices from this core's console", ""));
+        }
+        let revoked = net.revoke_member_rpc(core.core, &target).await?;
+        return Ok(RemoveResult { removed: revoked.name });
     }
-    Ok(RemoveResult { removed: gone.name })
+
+    Err(crate::machines::unknown(&core.lock().machines, &p.machine))
 }
 
 async fn rpc_discover(_: Ctx<'_>, _: Empty) -> Result<serde_json::Value, RpcError> {

@@ -3,21 +3,23 @@
 //! tail per terminal so a core that crashed can rebuild screens, and restarts
 //! a crashed core itself.
 
+mod output;
+
+use self::output::{Abort, OutputQueue, TURN};
 use crate::holder_proto::{self as proto, Exit, Goodbye, HeldTerminal};
 use crate::paths::Paths;
 use crate::platform::{self, Process, Pty, Stream};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const TAIL_BYTES: usize = 1 << 20;
 const EXIT_DRAIN: Duration = Duration::from_millis(200);
-/// Output queued for a core that reads slowly before programs have to wait for it.
-const BACKLOG_BYTES: usize = 8 << 20;
+const BYE_DEADLINE: Duration = Duration::from_secs(5);
 
 struct Term {
+    serial: u64,
     pid: u32,
     pty: Arc<Pty>,
     /// Input goes through its own thread: a program that stops reading blocks only itself.
@@ -38,39 +40,28 @@ struct Term {
 /// that stops reading must never block anyone holding the state lock.
 struct Core {
     generation: u64,
-    frames: std::sync::mpsc::Sender<Vec<u8>>,
-    backlog: Arc<Backlog>,
-    /// Shut down to free a writer stuck on a core that is gone.
+    output: Arc<OutputQueue>,
     stream: Stream,
 }
 
-/// Bytes queued for one core; None once its writer stopped.
-struct Backlog {
-    bytes: Mutex<Option<usize>>,
-    changed: Condvar,
-}
-
-impl Backlog {
-    fn update(&self, f: impl FnOnce(&mut Option<usize>)) {
-        f(&mut self.bytes.lock().unwrap_or_else(|p| p.into_inner()));
-        self.changed.notify_all();
-    }
-
-    fn over(&self, limit: usize) -> bool {
-        self.bytes.lock().unwrap_or_else(|p| p.into_inner()).is_some_and(|n| n > limit)
-    }
-
-    /// Waits (never under the state lock) until at most `limit` bytes are queued or the writer stopped.
-    fn wait(&self, limit: usize, timeout: Duration) {
-        let bytes = self.bytes.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = self.changed.wait_timeout_while(bytes, timeout, |b| b.is_some_and(|n| n > limit));
+impl Core {
+    /// Closing clones alone does not interrupt a blocked socket or pipe write.
+    fn abort(&self, defer_finishing: bool) -> Abort {
+        let result = self.output.abort(defer_finishing);
+        if result == Abort::Aborted {
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        }
+        result
     }
 }
 
 struct State {
     terms: HashMap<u32, Term>,
     core: Option<Core>,
+    handover: Option<Core>,
+    stopping: bool,
     generation: u64,
+    next_term: u64,
     previous: &'static str,
     core_left: Instant,
     restarts: Vec<Instant>,
@@ -106,7 +97,10 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
         state: Mutex::new(State {
             terms: HashMap::new(),
             core: None,
+            handover: None,
+            stopping: false,
             generation: 0,
+            next_term: 0,
             previous: "none",
             core_left: Instant::now(),
             restarts: Vec::new(),
@@ -121,8 +115,15 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
     let supervisor = holder.clone();
     std::thread::spawn(move || supervisor.supervise());
     for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "holder: accept failed: {err}");
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+        };
         let holder = holder.clone();
-        let stream = stream?;
         std::thread::spawn(move || {
             if let Err(e) = holder.serve(stream) {
                 let _ = writeln!(io::stderr(), "holder: core connection: {e}");
@@ -138,8 +139,8 @@ impl Holder {
         std::process::exit(0);
     }
 
-    fn exit_if_drained(&self) {
-        if self.draining.load(std::sync::atomic::Ordering::SeqCst) && self.lock().terms.is_empty() {
+    fn exit_if_drained(&self, st: &State) {
+        if self.draining.load(std::sync::atomic::Ordering::SeqCst) && st.terms.is_empty() {
             self.exit();
         }
     }
@@ -148,39 +149,57 @@ impl Holder {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Queues a frame for the current core.
-    fn to_core(&self, st: &mut State, frame: &[u8]) {
-        if let Some(core) = &st.core {
-            core.backlog.update(|b| *b = b.map(|n| n + frame.len()));
-            let _ = core.frames.send(frame.to_vec());
+    fn respond(&self, st: &mut State, id: u32, frame: Vec<u8>) {
+        if st.core.as_ref().is_some_and(|core| !core.output.respond(id, frame)) {
+            self.core_gone(st);
         }
     }
 
-    /// A handover lets the writer deliver what is queued (BYE last) but no longer
-    /// holds programs back for it; any other end cuts it off.
-    fn core_gone(&self, st: &mut State, how: &'static str) {
+    fn core_gone(&self, st: &mut State) {
         if let Some(core) = st.core.take() {
-            match how {
-                "handover" => core.backlog.update(|b| *b = None),
-                _ => drop(core.stream.shutdown(std::net::Shutdown::Both)),
-            }
+            core.abort(false);
+            st.previous = "crash";
+            st.core_left = Instant::now();
         }
-        st.previous = how;
-        st.core_left = Instant::now();
     }
 
-    /// Writes one core's frames in order; a failed write means that core is gone.
-    fn write_to_core(&self, generation: u64, mut stream: Stream, frames: Receiver<Vec<u8>>, backlog: Arc<Backlog>) {
-        for frame in frames {
-            if stream.write_all(&frame).is_err() {
+    fn finish_handover<'a>(&'a self, mut st: MutexGuard<'a, State>, deadline_expired: bool) -> MutexGuard<'a, State> {
+        let Some(core) = &st.handover else { return st };
+        let generation = core.generation;
+        // At expiry, mark the handover aborted before shutting down the
+        // transport. Disconnecting a Windows pipe can discard an unread BYE.
+        let delivered = match core.abort(!deadline_expired) {
+            Abort::Finished => true,
+            Abort::Aborted => false,
+            Abort::Deferred => {
+                let output = core.output.clone();
+                drop(st);
+                let delivered = output.wait_for_bye_result();
+                st = self.lock();
+                if st.handover.as_ref().is_none_or(|core| core.generation != generation) {
+                    return st;
+                }
+                delivered
+            }
+        };
+        st.previous = if delivered { "handover" } else { "crash" };
+        st.handover = None;
+        st.core_left = Instant::now();
+        st
+    }
+
+    fn write_to_core(&self, generation: u64, mut stream: Stream, output: Arc<OutputQueue>) {
+        while let Some(write) = output.next() {
+            if stream.write_all(write.frame()).is_err() {
+                output.abort(false);
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                let mut st = self.lock();
+                if st.core.as_ref().is_some_and(|c| c.generation == generation) {
+                    self.core_gone(&mut st);
+                }
                 break;
             }
-            backlog.update(|b| *b = b.map(|n| n.saturating_sub(frame.len())));
-        }
-        backlog.update(|b| *b = None);
-        let mut st = self.lock();
-        if st.core.as_ref().is_some_and(|c| c.generation == generation) {
-            self.core_gone(&mut st, "crash");
+            output.complete(write);
         }
     }
 
@@ -189,10 +208,17 @@ impl Holder {
             Some((proto::HELLO, _, payload)) => proto::parse::<proto::Hello>(&payload)?,
             _ => return Ok(()),
         };
-        let generation = {
+        let (writer, kept) = (stream.try_clone()?, stream.try_clone()?);
+        let (generation, output) = {
             let mut st = self.lock();
-            if st.core.is_some() {
-                self.core_gone(&mut st, "crash");
+            if st.stopping {
+                return Ok(());
+            }
+            self.core_gone(&mut st);
+            let previous_generation = st.generation;
+            st = self.finish_handover(st, false);
+            if st.stopping || st.generation != previous_generation {
+                return Ok(());
             }
             st.generation += 1;
             let mut ids: Vec<u32> = st.terms.keys().copied().collect();
@@ -235,95 +261,101 @@ impl Holder {
                 let (a, b) = t.tail.as_slices();
                 out.extend(proto::frame(proto::TAIL, *id, &[a, b].concat()[tail_start(t)..]));
             }
-            let (frames, queued) = std::sync::mpsc::channel();
-            let backlog = Arc::new(Backlog { bytes: Mutex::new(Some(0)), changed: Condvar::new() });
-            let (writer, kept) = (stream.try_clone()?, stream.try_clone()?);
-            let (holder, written, generation) = (self.clone(), backlog.clone(), st.generation);
-            std::thread::spawn(move || holder.write_to_core(generation, writer, queued, written));
-            st.core = Some(Core { generation, frames, backlog, stream: kept });
-            self.to_core(&mut st, &out);
-            generation
+            let output = Arc::new(OutputQueue::new(out));
+            let generation = st.generation;
+            st.core = Some(Core { generation, output: output.clone(), stream: kept });
+            (generation, output)
         };
+        let holder = self.clone();
+        std::thread::spawn(move || holder.write_to_core(generation, writer, output));
 
         let result = self.commands(&mut stream, generation);
         let mut st = self.lock();
         if st.core.as_ref().is_some_and(|c| c.generation == generation) {
-            self.core_gone(&mut st, "crash");
+            self.core_gone(&mut st);
         }
         result
     }
 
     fn commands(self: &Arc<Self>, stream: &mut Stream, generation: u64) -> io::Result<()> {
         while let Some((kind, id, payload)) = proto::read(stream)? {
+            let mut st = self.lock();
+            if st.core.as_ref().is_none_or(|core| core.generation != generation) {
+                return Ok(());
+            }
             match kind {
-                proto::SPAWN => self.spawn(id, proto::parse(&payload)?),
+                proto::SPAWN => self.spawn(&mut st, id, proto::parse(&payload)?),
                 proto::INPUT => {
-                    if let Some(t) = self.lock().terms.get(&id) {
+                    if let Some(t) = st.terms.get(&id) {
                         let _ = t.input.send(payload);
                     }
                 }
                 proto::RESIZE => {
                     let size: proto::Size = proto::parse(&payload)?;
-                    let mut st = self.lock();
                     if let Some(t) = st.terms.get_mut(&id) {
                         t.cols = size.cols;
                         t.rows = size.rows;
-                        t.pty.resize(size.cols, size.rows);
+                        let pty = t.pty.clone();
+                        drop(st);
+                        pty.resize(size.cols, size.rows);
                     }
                 }
                 proto::SIGNAL => {
                     let sig: proto::Signal = proto::parse(&payload)?;
-                    let st = self.lock();
-                    // Never signal after reaping: the pid may belong to someone else now.
                     if let Some(t) = st.terms.get(&id).filter(|t| t.exit.is_none()) {
-                        t.pty.signal(t.pid, sig.signal);
+                        // A Windows interrupt can block on the PTY input pipe.
+                        let (pty, pid) = (t.pty.clone(), t.pid);
+                        drop(st);
+                        pty.signal(pid, sig.signal);
                     }
                 }
                 proto::FOREGROUND => {
-                    let mut st = self.lock();
                     let pgid = st.terms.get(&id).filter(|t| t.exit.is_none()).map_or(-1, |t| t.pty.foreground());
-                    self.to_core(&mut st, &proto::json_frame(proto::FOREGROUND_IS, id, &proto::Foreground { pgid }));
+                    self.respond(&mut st, id, proto::json_frame(proto::FOREGROUND_IS, id, &proto::Foreground { pgid }));
                 }
                 proto::RELEASE => {
-                    if let Some(t) = self.lock().terms.remove(&id) {
+                    st.core.as_ref().expect("current core").output.retire(id);
+                    if let Some(t) = st.terms.remove(&id) {
                         // Leftover jobs may still hold the PTY (or, on macOS,
                         // survive after XNU revokes the PTY on leader exit).
                         t.pty.hang_up(t.pid, !t.reader_done);
+                        self.changed.notify_all();
                     }
-                    self.exit_if_drained();
+                    self.exit_if_drained(&st);
                 }
                 proto::DRAIN => {
                     self.draining.store(true, std::sync::atomic::Ordering::SeqCst);
-                    self.exit_if_drained();
+                    self.exit_if_drained(&st);
                 }
                 proto::GOODBYE => {
                     let mode: Goodbye = proto::parse(&payload)?;
-                    let mut st = self.lock();
-                    // Read late, after a newer core said hello: that one stays.
-                    if st.core.as_ref().is_none_or(|c| c.generation != generation) {
-                        return Ok(());
-                    }
-                    if mode == Goodbye::Handover {
-                        // The core saves screens up to here. Keep the covered bytes too:
-                        // a crash before the next snapshot still needs them for recovery.
-                        st.terms.values_mut().for_each(|t| t.saved_offset = t.raw_offset + t.tail.len() as u64);
-                    }
+                    let output = st.core.as_ref().expect("current core").output.clone();
                     if mode == Goodbye::Shutdown {
+                        st.stopping = true;
                         // A spawn may have completed after the core gave up waiting.
                         // End its program and foreground job, not detached descendants.
                         for t in st.terms.values().filter(|t| t.exit.is_none()) {
-                            t.pty.signal(t.pid, crate::platform::signal::KILL);
+                            t.pty.signal(t.pid, platform::signal::KILL);
                         }
-                        self.to_core(&mut st, &proto::frame(proto::BYE, 0, &[]));
-                        let backlog = st.core.as_ref().map(|c| c.backlog.clone());
-                        drop(st);
-                        if let Some(backlog) = backlog {
-                            backlog.wait(0, Duration::from_secs(5));
+                    } else {
+                        // The old core saves screens up to here. Keep the covered bytes
+                        // too, in case the next core needs the full tail after a crash.
+                        st.terms.values_mut().for_each(|t| t.saved_offset = t.raw_offset + t.tail.len() as u64);
+                        st.handover = st.core.take();
+                    }
+                    output.seal();
+                    drop(st);
+                    let delivered = output.wait_for_bye(BYE_DEADLINE);
+                    let mut st = self.lock();
+                    if mode == Goodbye::Shutdown {
+                        if !delivered {
+                            self.core_gone(&mut st);
                         }
                         self.exit();
                     }
-                    self.to_core(&mut st, &proto::frame(proto::BYE, 0, &[]));
-                    self.core_gone(&mut st, "handover");
+                    if st.handover.as_ref().is_some_and(|core| core.generation == generation) {
+                        drop(self.finish_handover(st, !delivered));
+                    }
                     return Ok(());
                 }
                 _ => {}
@@ -332,19 +364,22 @@ impl Holder {
         Ok(())
     }
 
-    fn spawn(self: &Arc<Self>, id: u32, spec: proto::Spawn) {
-        let mut st = self.lock();
+    fn spawn(self: &Arc<Self>, st: &mut State, id: u32, spec: proto::Spawn) {
         if let Some(t) = st.terms.get(&id) {
-            let frame = proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid: t.pid });
-            return self.to_core(&mut st, &frame);
+            return self.respond(st, id, proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid: t.pid }));
         }
         if self.draining.load(std::sync::atomic::Ordering::SeqCst) {
-            let frame = proto::json_frame(
-                proto::SPAWN_FAILED,
+            return self.respond(
+                st,
                 id,
-                &proto::SpawnFailed { error: "holder is draining; start a terminal through the current core".into() },
+                proto::json_frame(
+                    proto::SPAWN_FAILED,
+                    id,
+                    &proto::SpawnFailed {
+                        error: "holder is draining; start a terminal through the current core".into(),
+                    },
+                ),
             );
-            return self.to_core(&mut st, &frame);
         }
         let started = platform::spawn_pty(&spec.argv, &spec.env, &spec.cwd, spec.cols, spec.rows)
             .and_then(|(pty, child)| Ok((pty.reader()?, pty.writer()?, pty, child)));
@@ -364,9 +399,12 @@ impl Holder {
                         }
                     }
                 });
+                st.next_term += 1;
+                let serial = st.next_term;
                 st.terms.insert(
                     id,
                     Term {
+                        serial,
                         pid,
                         input,
                         pty: Arc::new(pty),
@@ -381,17 +419,17 @@ impl Holder {
                     },
                 );
                 let (holder, waiter) = (self.clone(), self.clone());
-                std::thread::spawn(move || holder.pump(id, reader));
-                std::thread::spawn(move || waiter.reap(id, child));
+                std::thread::spawn(move || holder.pump(id, serial, reader));
+                std::thread::spawn(move || waiter.reap(id, serial, child));
                 proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid })
             }
         };
-        self.to_core(&mut st, &frame);
+        self.respond(st, id, frame);
     }
 
-    /// Always reads, core or not, so programs never stall on a full PTY.
-    fn pump(&self, id: u32, mut reader: impl Read) {
-        let mut buf = vec![0u8; 64 * 1024];
+    /// Reads into the recovery tail even while between cores.
+    fn pump(&self, id: u32, serial: u64, mut reader: impl Read) {
+        let mut buf = [0; TURN];
         loop {
             let n = match reader.read(&mut buf) {
                 Ok(0) => break,
@@ -400,32 +438,35 @@ impl Holder {
                 Err(_) => break, // EIO: every slave side closed
             };
             let mut st = self.lock();
-            let Some(t) = st.terms.get_mut(&id) else { break };
+            let Some(t) = st.terms.get_mut(&id).filter(|t| t.serial == serial) else { return };
             t.tail.extend(&buf[..n]);
             let excess = t.tail.len().saturating_sub(TAIL_BYTES);
             t.tail.drain(..excess);
             t.raw_offset += excess as u64;
-            self.to_core(&mut st, &proto::frame(proto::OUTPUT, id, &buf[..n]));
-            // A core that falls behind slows its programs, as a PTY nobody reads would.
-            let Some(backlog) = st.core.as_ref().map(|c| c.backlog.clone()).filter(|b| b.over(BACKLOG_BYTES)) else {
+            if t.exit.is_some() {
                 continue;
-            };
+            }
+            let Some(core) = &st.core else { continue };
+            let Some(ticket) = core.output.push_output(id, &buf[..n]) else { continue };
+            let output = core.output.clone();
             st.terms.get_mut(&id).expect("just found").drains_since = None;
             drop(st);
-            backlog.wait(BACKLOG_BYTES, Duration::MAX);
-            if let Some(t) = self.lock().terms.get_mut(&id) {
-                t.drains_since = Some(Instant::now());
-            }
+            output.wait_to_resume(ticket);
+            let mut st = self.lock();
+            let Some(t) = st.terms.get_mut(&id).filter(|t| t.serial == serial) else { return };
+            // The next read uses the then-current connection, even if this wait
+            // ended because the previous one was sealed or replaced.
+            t.drains_since = Some(Instant::now());
             self.changed.notify_all();
         }
-        if let Some(t) = self.lock().terms.get_mut(&id) {
+        if let Some(t) = self.lock().terms.get_mut(&id).filter(|t| t.serial == serial) {
             t.reader_done = true;
         }
         self.changed.notify_all();
     }
 
     /// The exit code comes from here, after the last output has been forwarded.
-    fn reap(self: &Arc<Self>, id: u32, mut child: Process) {
+    fn reap(&self, id: u32, serial: u64, mut child: Process) {
         let (code, signal) = match platform::wait(&mut child) {
             Ok(ended) => ended,
             Err(e) => {
@@ -436,7 +477,7 @@ impl Holder {
         let exit = Exit { code, signal };
         let exited = Instant::now();
         let mut st = self.lock();
-        while let Some(t) = st.terms.get(&id).filter(|t| !t.reader_done) {
+        while let Some(t) = st.terms.get(&id).filter(|t| t.serial == serial && !t.reader_done) {
             // Its output goes first: time a slow core holds the reader back doesn't count.
             let Some(since) = t.drains_since else {
                 st = self.changed.wait(st).unwrap_or_else(|p| p.into_inner());
@@ -449,9 +490,13 @@ impl Holder {
             }
             st = self.changed.wait_timeout(st, left).unwrap_or_else(|p| p.into_inner()).0;
         }
-        if let Some(t) = st.terms.get_mut(&id) {
+        if let Some(t) = st.terms.get_mut(&id).filter(|t| t.serial == serial) {
+            // A descendant can still hold the PTY after the drain deadline.
+            // Setting exit seals this terminal against any further output.
             t.exit = Some(exit);
-            self.to_core(&mut st, &proto::json_frame(proto::EXITED, id, &exit));
+            if let Some(core) = &st.core {
+                core.output.exited(id, proto::json_frame(proto::EXITED, id, &exit));
+            }
         }
     }
 
@@ -460,7 +505,7 @@ impl Holder {
         loop {
             std::thread::sleep(self.grace.min(Duration::from_millis(100)));
             let mut st = self.lock();
-            if st.core.is_some() || st.core_left.elapsed() < self.grace {
+            if st.stopping || st.core.is_some() || st.handover.is_some() || st.core_left.elapsed() < self.grace {
                 continue;
             }
             if st.terms.is_empty() {
