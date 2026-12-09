@@ -1,4 +1,5 @@
 use super::*;
+use std::io::BufReader;
 
 impl Core {
     /// A holder of our build for new terminals, started if there is none.
@@ -130,13 +131,14 @@ impl Core {
             &mut stream,
             &proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION, tail_offsets: true }),
         )?;
-        let welcome: proto::Welcome = match proto::read(&mut stream)? {
+        let mut reader = BufReader::with_capacity(64 << 10, stream);
+        let welcome: proto::Welcome = match proto::read(&mut reader)? {
             Some((proto::WELCOME, _, payload)) => proto::parse(&payload)?,
             _ => return Err(io::Error::other("holder sent no welcome")),
         };
         let mut tails = HashMap::new();
         for _ in &welcome.terminals {
-            match proto::read(&mut stream)? {
+            match proto::read(&mut reader)? {
                 Some((proto::TAIL, id, bytes)) => tails.insert(id, bytes),
                 _ => return Err(io::Error::other("holder sent no tail")),
             };
@@ -159,14 +161,14 @@ impl Core {
             );
         }
         if require_current && !current {
-            io::Write::write_all(&mut stream, &proto::frame(proto::DRAIN, 0, &[]))?;
+            io::Write::write_all(reader.get_mut(), &proto::frame(proto::DRAIN, 0, &[]))?;
             return Err(io::Error::other(format!(
                 "holder build {} / login {:?} is not current for core build {build} / login {:?} (draining={})",
                 welcome.build, welcome.login_session, self.login_session, welcome.draining
             )));
         }
         let (writer, frames) = mpsc::channel::<Vec<u8>>();
-        let mut socket = stream.try_clone()?;
+        let mut socket = reader.get_ref().try_clone()?;
         std::thread::spawn(move || {
             for frame in frames {
                 if io::Write::write_all(&mut socket, &frame).is_err() {
@@ -194,7 +196,7 @@ impl Core {
         }
         let core = self.clone();
         let (instance, path) = (welcome.instance, path.to_path_buf());
-        std::thread::spawn(move || core.read_holder(stream, instance, path));
+        std::thread::spawn(move || core.read_holder(reader, instance, path));
         if !nudge.is_empty() {
             let core = self.clone();
             std::thread::spawn(move || core.nudge(nudge));
@@ -342,14 +344,14 @@ impl Core {
         }
     }
 
-    fn read_holder(self: Arc<Self>, mut stream: UnixStream, instance: String, socket: PathBuf) {
+    fn read_holder(self: Arc<Self>, mut reader: BufReader<UnixStream>, instance: String, socket: PathBuf) {
         let ended =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.holder_frames(&mut stream, &instance)));
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.holder_frames(&mut reader, &instance)));
         if matches!(ended, Ok(Ok(true))) {
             return;
         }
         // Never leave the link open with nobody reading: the holder would wait on us.
-        let _ = stream.shutdown(std::net::Shutdown::Both);
+        let _ = reader.get_ref().shutdown(std::net::Shutdown::Both);
         // Only our reading failed (a panic, a bad frame): a holder still there takes us
         // back. Not while stopping: the goodbye holds `holder_start` until this link ends.
         let stopping = || self.lock().stopping || self.restart.load(std::sync::atomic::Ordering::SeqCst);
@@ -372,7 +374,7 @@ impl Core {
             // Fully closed first (its writer holds a copy): an older holder stuck
             // writing to us only lets go when our end is gone, not just shut down.
             drop(link);
-            drop(stream);
+            drop(reader);
             if let Ok(stream) = platform::connect(&socket) {
                 return self.relink(stream, &instance, &socket, pid, &cause);
             }
@@ -452,8 +454,8 @@ impl Core {
     }
 
     /// Handles the holder's frames until it says goodbye (true) or the link ends (false).
-    fn holder_frames(self: &Arc<Self>, stream: &mut UnixStream, instance: &str) -> io::Result<bool> {
-        while let Some((kind, id, payload)) = proto::read(stream)? {
+    fn holder_frames(self: &Arc<Self>, reader: &mut BufReader<UnixStream>, instance: &str) -> io::Result<bool> {
+        while let Some((kind, id, payload)) = proto::read(reader)? {
             let mut st = self.lock();
             match kind {
                 proto::OUTPUT => self.output(&mut st, id, &payload),
