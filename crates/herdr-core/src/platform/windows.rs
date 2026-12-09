@@ -139,6 +139,10 @@ impl Stream {
     pub fn set_read_timeout(&self, _: Option<std::time::Duration>) -> io::Result<()> {
         Ok(())
     }
+
+    pub fn supports_half_close(&self) -> bool {
+        false
+    }
 }
 
 impl Read for Stream {
@@ -405,15 +409,6 @@ pub fn endpoints(_state: &Path) -> (PathBuf, String) {
     let user: String =
         std::env::var("USERNAME").unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     (PathBuf::from(r"\\.\pipe\"), format!("herdr-core-{user}-"))
-}
-
-pub(crate) fn home_endpoint(state: &Path, session: &str) -> PathBuf {
-    use sha2::{Digest, Sha256};
-    let (run, prefix) = endpoints(state);
-    // Encode session and state folder so isolated sessions and profiles serve independently.
-    let digest = Sha256::digest(state.as_os_str().as_encoded_bytes());
-    let suffix: String = digest[..12].iter().map(|byte| format!("{byte:02x}")).collect();
-    run.join(format!("home-{prefix}{session}-{suffix}"))
 }
 
 pub(crate) fn open_secret_temp(path: &Path) -> io::Result<File> {

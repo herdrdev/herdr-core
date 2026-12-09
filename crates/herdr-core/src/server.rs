@@ -101,8 +101,8 @@ pub fn serve() -> io::Result<()> {
             tokio::spawn(core.clone().run_jobs(jobs));
         }
         crate::remote::start_all(&core);
-        if let Err(err) = crate::home::reload(&core) {
-            eprintln!("core: Home unavailable: {err}");
+        if let Err(err) = crate::network::reload(&core) {
+            eprintln!("core: network unavailable: {err}");
         }
         tokio::spawn(core.clone().watch_foreground());
         tokio::spawn(core.clone().save_when_due());
@@ -112,8 +112,15 @@ pub fn serve() -> io::Result<()> {
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
-                    let (read, write) = accepted?;
-                    tokio::spawn(connection(core.clone(), read, write));
+                    match accepted {
+                        Ok((read, write)) => {
+                            tokio::spawn(connection(core.clone(), read, write));
+                        }
+                        Err(err) => {
+                            eprintln!("core: accept failed: {err}");
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        }
+                    }
                 }
                 _ = core.stop.notified() => break,
                 // Keep programs/screens, but only an explicit restart preserves environment.
@@ -187,7 +194,7 @@ fn load_identity(state: &Path, machine_id: Option<String>) -> io::Result<CoreInf
     Ok(identity.info)
 }
 
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     let name = platform::hostname();
     crate::addr::clean_name(name.split('.').next().unwrap_or_default())
 }
@@ -213,7 +220,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         if line.trim().is_empty() {
             continue;
         }
-        let handling = handle(&core, None, Some(&plain), line.as_bytes());
+        let handling = handle(&core, None, None, Some(&plain), line.as_bytes());
         // An exec ends when its caller goes away.
         let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
         let handled = match request["method"].as_str() {
@@ -264,9 +271,9 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     framed_connection(core, None, hello["params"].clone(), read, write).await
 }
 
-pub(crate) async fn serve_home_peer(
+pub(crate) async fn serve_network_peer(
     core: Arc<Core>,
-    peer: &crate::home::Peer,
+    peer: &crate::network::Peer,
     identity: Option<&CoreInfo>,
     rx: iroh::endpoint::RecvStream,
     mut tx: iroh::endpoint::SendStream,
@@ -281,42 +288,49 @@ pub(crate) async fn serve_home_peer(
     }
     let message: Value = serde_json::from_str(&line)?;
     let mut params = message["params"].clone();
-    let core_id = params["core"]["id"].as_str();
-    if let Some(identity) = identity
-        && let Some(ssh_name) = crate::home::colliding_ssh_machine(&core, &identity.id)
-    {
-        let err = crate::rpc::RpcError::new(
-            "denied",
-            format!(
-                "Home member shares a core with SSH machine {ssh_name} on {}; run `hc machine rm {ssh_name}` on {} to switch to Home",
-                core.info.name, core.info.name
-            ),
-            format!("hc machine rm {ssh_name}"),
-        );
-        let reply = serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "error": err.to_json()});
-        let _ = tx.write_all(format!("{reply}\n").as_bytes()).await;
-        return Ok(());
+    if !peer.trusted() || message["method"] != "hello" || params["framed"] != true {
+        return Err(io::Error::other("invalid network hello"));
     }
-    if !peer.trusted()
-        || message["method"] != "hello"
-        || params["framed"] != true
-        || core_id != identity.map(|info| info.id.as_str())
-        || (identity.is_none() && !params["core"].is_null())
-        || identity.is_some_and(|identity| !crate::home::identity_available(&core, identity))
-    {
-        return Err(io::Error::other("invalid Home hello"));
-    }
-    let handled = handle(&core, None, None, line.as_bytes()).await;
+    let verified_identity = if params["core"].is_null() {
+        if identity.is_some() {
+            return Err(io::Error::other("network hello missing core identity"));
+        }
+        None
+    } else {
+        let incoming: CoreInfo = serde_json::from_value(params["core"].clone())
+            .map_err(|_| io::Error::other("invalid network peer core identity"))?;
+        if let Some(ssh_name) = crate::network::colliding_ssh_machine(&core, &incoming.id) {
+            let err = crate::rpc::RpcError::new(
+                "denied",
+                format!(
+                    "network member shares a core with SSH machine {ssh_name} on {}; run `hc machine rm {ssh_name}` on {} to switch",
+                    core.info.name, core.info.name
+                ),
+                format!("hc machine rm {ssh_name}"),
+            );
+            let reply = serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "error": err.to_json()});
+            let _ = tx.write_all(format!("{reply}\n").as_bytes()).await;
+            return Ok(());
+        }
+        if let Some(known) = identity
+            && known.id != incoming.id
+        {
+            return Err(io::Error::other("network peer core identity changed"));
+        }
+        peer.verify_incoming_core(&core, &incoming).map_err(io::Error::other)?;
+        Some(incoming)
+    };
+    let handled = handle(&core, None, None, None, line.as_bytes()).await;
     if let Some(reply) = &handled.reply {
         tx.write_all(format!("{reply}\n").as_bytes()).await?;
     }
     if !handled.framed
         || !peer.trusted()
-        || identity.is_some_and(|identity| !crate::home::identity_available(&core, identity))
+        || verified_identity.as_ref().is_some_and(|id| !crate::network::identity_available(&core, id))
     {
         return Ok(());
     }
-    if let Some(identity) = identity {
+    if let Some(identity) = verified_identity {
         params["core"] = serde_json::to_value(identity)?;
     }
     framed_connection(core, Some(peer), params, read, tx).await
@@ -324,22 +338,22 @@ pub(crate) async fn serve_home_peer(
 
 async fn framed_connection(
     core: Arc<Core>,
-    home: Option<&crate::home::Peer>,
+    network: Option<&crate::network::Peer>,
     hello: Value,
     mut read: impl tokio::io::AsyncRead + Unpin,
     write: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
 ) -> io::Result<()> {
-    let conn = Arc::new(if home.is_some() { Conn::for_home() } else { Conn::default() });
+    let conn = Arc::new(if network.is_some() { Conn::for_network() } else { Conn::default() });
     let register = || crate::remote::peer_joined(&core, &conn, &hello);
-    if !home.map_or_else(register, |peer| peer.while_trusted(register).unwrap_or(false)) {
+    if !network.map_or_else(register, |peer| peer.while_trusted(register).unwrap_or(false)) {
         return Ok(());
     }
     let mut writer = tokio::spawn(write_frames(core.clone(), conn.clone(), write));
     // It ends when it closes, can't be written to, or stopped reading so long
     // that its replies passed `MAX_CONTROL`.
     let result = tokio::select! {
-        result = read_frames(&core, &conn, &mut read, home) => result,
-        () = crate::home::peer_closed(home) => Ok(()),
+        result = read_frames(&core, &conn, &mut read, network) => result,
+        () = crate::network::peer_closed(network) => Ok(()),
         _ = &mut writer => Ok(()),
         () = conn.end.notified() => Ok(()),
         () = conn.overflowed.notified() => {
@@ -463,12 +477,12 @@ async fn read_frames(
     core: &Arc<Core>,
     conn: &Arc<Conn>,
     read: &mut (impl tokio::io::AsyncRead + Unpin),
-    home: Option<&crate::home::Peer>,
+    network: Option<&crate::network::Peer>,
 ) -> io::Result<()> {
     let u16_at = |p: &[u8], i: usize| u16::from_le_bytes([p[i], p[i + 1]]);
     let mut inflight = Inflight::default();
     while let Some((channel, kind, payload)) = wire::read_frame(read).await? {
-        if home.is_some_and(|peer| !peer.trusted()) {
+        if network.is_some_and(|peer| !peer.trusted()) {
             break;
         }
         if channel != 0 && crate::remote::relay_in(core, conn, channel, kind, &payload) {
@@ -492,16 +506,21 @@ async fn read_frames(
                 }
                 let pending = crate::api::begin_read(conn, &request);
                 let (core, conn) = (core.clone(), conn.clone());
-                let call_peer = home.cloned();
+                let call_peer = network.cloned();
                 let lifecycle = matches!(request["method"].as_str(), Some("server.stop" | "server.restart"));
                 let call = async move {
                     if lifecycle && call_peer.as_ref().is_some_and(|peer| !peer.trusted()) {
                         return;
                     }
-                    let handled = handle(&core, Some(&conn), None, &payload).await;
+                    let handled = handle(&core, Some(&conn), call_peer.as_ref(), None, &payload).await;
                     drop(pending);
-                    finish_handled(&core, &conn, handled, call_peer.as_ref().is_some_and(crate::home::Peer::is_ended))
-                        .await;
+                    finish_handled(
+                        &core,
+                        &conn,
+                        handled,
+                        call_peer.as_ref().is_some_and(crate::network::Peer::is_ended),
+                    )
+                    .await;
                 };
                 // Abort only affects begins already read on this connection. Its
                 // local handler never waits for a piece or for the network.
@@ -509,11 +528,11 @@ async fn read_frames(
                     call.await;
                     continue;
                 }
-                // Once an authorized stop/restart starts, finish it locally even if the Home peer leaves.
-                let home = (!lifecycle).then_some(home).flatten().map(crate::home::Peer::closed);
+                // Once an authorized stop/restart starts, finish it locally even if the network peer leaves.
+                let peer_closed = (!lifecycle).then_some(network).flatten().map(crate::network::Peer::closed);
                 inflight.spawn(request, |_| async move {
-                    if let Some(home) = home {
-                        tokio::select! { biased; () = home => {}, () = call => {} }
+                    if let Some(peer_closed) = peer_closed {
+                        tokio::select! { biased; () = peer_closed => {}, () = call => {} }
                     } else {
                         call.await;
                     }
@@ -633,6 +652,7 @@ async fn finish_handled(core: &Core, conn: &Conn, handled: Handled, peer_ended: 
 async fn handle(
     core: &Arc<Core>,
     conn: Option<&Arc<Conn>>,
+    peer: Option<&crate::network::Peer>,
     plain: Option<&std::sync::Mutex<Option<api::PlainSub>>>,
     message: &[u8],
 ) -> Handled {
@@ -645,18 +665,26 @@ async fn handle(
         let err = RpcError::invalid_request("missing method");
         return reply(rpc::response(request["id"].clone(), Err(err)));
     };
-    let call = api::Call { core, conn, plain, can_wait: true };
+    let call = api::Call { core, conn, peer, plain, can_wait: true };
     let params = crate::remote::from_peer(core, conn, request["params"].clone());
-    let home = conn.is_some_and(|conn| conn.home);
+    let network = conn.is_some_and(|conn| conn.network);
+    let admin_invite = matches!(method, "network.invite.create" | "network.invite.list" | "network.invite.cancel");
     let route = crate::remote::route(core, method, &params);
     let result = match route {
-        _ if method == "home.reload" => match plain {
-            Some(_) => crate::home::reload(core).map(|()| Value::Null).map_err(|e| RpcError::internal(e.to_string())),
-            None => Err(RpcError::new("denied", "Home reload requires the local control socket", "")),
+        _ if method == "network.reload" => match plain {
+            Some(_) => {
+                crate::network::reload(core).map(|()| Value::Null).map_err(|e| RpcError::internal(e.to_string()))
+            }
+            None => Err(RpcError::new("denied", "network reload requires the local control socket", "")),
         },
-        Ok(Some(_)) if home => Err(RpcError::new("denied", "a Home line can only reach this core", "")),
-        _ if home && (method == "hello" || (method.starts_with("machine.") && method != "machine.exec")) => {
-            Err(RpcError::new("denied", "this method is unavailable over a Home line", ""))
+        Ok(Some(_)) if network => Err(RpcError::new("denied", "a network line can only reach this core", "")),
+        _ if network
+            && !admin_invite
+            && (method == "hello"
+                || method.starts_with("network.")
+                || (method.starts_with("machine.") && method != "machine.exec")) =>
+        {
+            Err(RpcError::new("denied", "this method is unavailable over a network line", ""))
         }
         _ if method == "$/orphaned" => crate::remote::orphaned(core, conn, &params).await,
         Ok(Some((crate::remote::To::Machine(machine), params))) if method == "terminal.attach" => match conn {

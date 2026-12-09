@@ -332,11 +332,11 @@ Usage: hc machine [OPTIONS] <COMMAND>
 
 Commands:
   add     Add a machine you reach with ssh: hc machine add vps
-  ls      List the machines added here
+  ls      List machines
   login   Log in again (a password or code) after the machine says it needs one. On Windows: reconnect once its SSH keys work
   update  Copy this hc there and restart hc there (its terminals keep running)
   rename  Give a machine a new name here
-  rm      Forget a machine (its terminals keep running there)
+  rm      Forget a machine
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -357,7 +357,7 @@ Arguments:
 Options:
       --json               JSON output even in a terminal
       --via <COMMAND>      Reach it with this command instead of ssh: it is given a shell line to run there as its last argument, like ssh (`ssh -p 2222 -i key user@ip`, `fly ssh console -a app --pty=false -C`). It must pass bytes both ways untouched and ask nothing. Needs --name. On Windows, a program and its arguments (CommandLineToArgvW split, no shell), with the remote line appended as one argument, no console window; Unix stays an sh line. WSL: --via 'wsl.exe -d Ubuntu -e sh -c' --name wsl
-      --temp               Mark it short-lived (a sandbox for a task), so clients can show it apart from machines that stay. hc treats it like any other; remove it with `hc machine rm`
+      --hidden             Hide from interactive pickers and client sidebars (e.g. short-lived sandboxes). hc treats it like any other machine; remove it with `hc machine rm`
       --install            Copy this hc there when it has none or one too old, without asking (for scripts; in a terminal you are asked)
       --name <NAME>        What to call it here (default: the target's host)
       --session <SESSION>  The hc session on that machine (default: its default)
@@ -382,7 +382,7 @@ Options:
 ## hc machine ls
 
 ```text
-List the machines added here
+List machines
 
 Usage: hc machine ls [OPTIONS]
 
@@ -410,7 +410,7 @@ Options:
 ## hc machine rm
 
 ```text
-Forget a machine (its terminals keep running there)
+Forget a machine
 
 Usage: hc machine rm [OPTIONS] <MACHINE>
 
