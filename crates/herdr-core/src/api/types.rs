@@ -302,7 +302,7 @@ pub struct RunParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
     /// Initial size before the program starts. Omitted: the configured
-    /// headless size (default 200 columns by 120 rows). Later viewers resize normally.
+    /// headless size (default 200 columns by 120 rows). Viewer claims set later sizes.
     #[arg(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<InitialSize>,
@@ -502,7 +502,7 @@ pub struct AttachParams {
     #[arg(skip)]
     #[serde(default)]
     pub display: crate::viewers::Display,
-    /// Back after a dropped line: sets the size only once active again.
+    /// Join passively. With no leader, take control only if the grid matches or has never been set.
     #[arg(skip)]
     #[serde(default)]
     pub resumed: bool,

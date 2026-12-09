@@ -33,6 +33,8 @@ pub struct Relay {
     /// The program's latest win32-input-mode request (DEC 9001, ConPTY's ask
     /// for key events), until taken. The screen doesn't keep it.
     pub win32_input: Option<bool>,
+    /// Mode 2048 was enabled with no viewer to report the grid.
+    pub(crate) geometry_owed: bool,
     /// An image the screen answered went to viewers, and none has answered yet.
     waiting: bool,
     /// Where, in the screen's pending replies, those after that image begin.
@@ -70,12 +72,19 @@ impl Relay {
         report_geometry: bool,
     ) -> (Vec<u8>, Option<u64>) {
         let replies = screen.take_responses();
+        if self.geometry_owed
+            && (!screen.dec_mode(2048) || (report_geometry && without_resize_reports(&replies).len() != replies.len()))
+        {
+            self.geometry_owed = false;
+        }
         let filter = |bytes: &[u8]| if report_geometry { bytes.to_vec() } else { without_resize_reports(bytes) };
         if !answering {
             self.queries.clear();
             self.wait_started = false;
             let mut now = self.end_wait();
-            now.extend(filter(&replies));
+            let filtered = filter(&replies);
+            self.geometry_owed |= filtered.len() != replies.len() && screen.dec_mode(2048);
+            now.extend(filtered);
             return (now, None);
         }
         let split = match self.behind_from.take() {

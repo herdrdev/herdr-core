@@ -71,8 +71,10 @@ as Windows' ConPTY does when it starts), then the program's raw output,
 minus terminal queries the core already answered. The core never encodes
 keys: a viewer that honors 9001 sends key events in that format itself.
 The viewer sends keys as DATA on the same channel, and RESIZE,
-FOCUS and FACTS as it changes. The last active viewer sets the size
-(active: it attached, typed, resized or gained focus); `observe` viewers never type or resize.
+FOCUS and FACTS as it changes. An active attach, typing, a resize or gaining
+focus claims control of the grid and display facts. Detaching leaves the
+applied grid and display facts in place. If the leader leaves, control stays
+vacant until another viewer claims it. Observers never type or resize.
 Automatic query answers (including mode 2048 reports, kitty graphics and XTGETTCAP
 replies) use AUTOMATIC_INPUT, not DATA. These replies do not take size/display ownership
 or reset the human quiet period. They follow the same input serialization as DATA.
@@ -105,9 +107,18 @@ use no DATA credit.
 A viewer can include `"size":{"cols":80,"rows":24}` alongside the display fields
 of FACTS. This updates its preferred grid without claiming control. The core
 applies the preference while that viewer leads. RESIZE, entering focus, and
-human DATA claim control. Attach with `resumed: true` to join passively.
-For mode 2048, the core sends geometry using the negotiated leader's display
-facts. Negotiated viewers suppress their locally generated mode 2048 replies.
+human DATA claim control. Attach with `resumed: true` to join passively. A
+passive viewer takes control only if there is no leader and the terminal
+either has no explicit or previously claimed size or already matches the
+viewer's grid.
+
+With a negotiated leader, the core sends mode 2048 geometry on subscription
+and when the grid or cell pixels change. With vacant control and at least
+one non-observer follower, the core answers a new subscription with the
+current geometry. If nobody can answer when the program subscribes, the
+core defers its report until a negotiated viewer takes control, even at
+the same geometry. Negotiated viewers suppress their locally generated
+mode 2048 replies. A legacy leader sends its own reports.
 
 ### Legacy observer resize notifications
 

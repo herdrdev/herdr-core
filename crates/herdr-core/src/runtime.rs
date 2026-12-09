@@ -269,10 +269,6 @@ impl Core {
         crate::config::load(&self.paths.config).unwrap_or_default()
     }
 
-    pub fn headless(&self) -> (u16, u16) {
-        self.settings().headless().unwrap_or((200, 120))
-    }
-
     pub fn history_bytes(&self) -> usize {
         self.settings().history_bytes()
     }

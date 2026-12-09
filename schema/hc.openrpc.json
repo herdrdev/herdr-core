@@ -2758,7 +2758,7 @@
           }
         },
         {
-          "description": "Initial size before the program starts. Omitted: the configured\nheadless size (default 200 columns by 120 rows). Later viewers resize normally.",
+          "description": "Initial size before the program starts. Omitted: the configured\nheadless size (default 200 columns by 120 rows). Viewer claims set later sizes.",
           "name": "size",
           "required": false,
           "schema": {
@@ -2770,7 +2770,7 @@
                 "type": "null"
               }
             ],
-            "description": "Initial size before the program starts. Omitted: the configured\nheadless size (default 200 columns by 120 rows). Later viewers resize normally."
+            "description": "Initial size before the program starts. Omitted: the configured\nheadless size (default 200 columns by 120 rows). Viewer claims set later sizes."
           }
         },
         {
@@ -3415,12 +3415,12 @@
           }
         },
         {
-          "description": "Back after a dropped line: sets the size only once active again.",
+          "description": "Join passively. With no leader, take control only if the grid matches or has never been set.",
           "name": "resumed",
           "required": false,
           "schema": {
             "default": false,
-            "description": "Back after a dropped line: sets the size only once active again.",
+            "description": "Join passively. With no leader, take control only if the grid matches or has never been set.",
             "type": "boolean"
           }
         },
