@@ -244,8 +244,7 @@ pub(crate) fn terminal_env(
     env.insert("HC_TERMINAL_SOCKET".into(), core.paths.socket.display().to_string());
     let scope = crate::sweep::token();
     env.insert(crate::sweep::VAR.into(), scope.clone());
-    // Preserve the requested spelling, including symlinks.
-    env.insert("PWD".into(), cwd.into());
+    crate::platform::set_cwd_env(&mut env, cwd);
     if let Some(resume) = resume {
         env.insert(crate::resume::TOKEN.into(), resume.token().into());
     }
@@ -276,6 +275,7 @@ pub(crate) fn child_env(base: BTreeMap<String, String>, extra: BTreeMap<String, 
     env.insert("TERM".into(), "xterm-256color".into());
     env.insert("COLORTERM".into(), "truecolor".into());
     env.insert("TERM_PROGRAM".into(), "ghostty".into());
+    crate::platform::drop_inherited_pwd(&mut env);
     let extra = extra.into_iter().map(|(key, value)| (identity_key(&key).map_or(key, str::to_owned), value)).collect();
     crate::platform::merge_env(&mut env, extra);
     env.retain(|key, _| !crate::platform::resume_env(key.as_ref()));
@@ -320,6 +320,22 @@ mod tests {
         }
         let env = super::child_env(Default::default(), overrides);
         assert!(!env.keys().any(|key| key.eq_ignore_ascii_case(crate::resume::TOKEN)));
+    }
+
+    #[test]
+    fn child_env_and_cwd_env_handle_pwd_per_platform() {
+        let base =
+            std::collections::BTreeMap::from([("PWD".into(), "/ambient".into()), ("pwd".into(), "/lower".into())]);
+        let mut env = super::child_env(base.clone(), Default::default());
+        crate::platform::set_cwd_env(&mut env, "/launch");
+        if cfg!(windows) {
+            assert!(!env.keys().any(|key| key.eq_ignore_ascii_case("PWD")), "{env:?}");
+            let mut explicit = super::child_env(base, [("PWD".into(), "/explicit".into())].into());
+            crate::platform::set_cwd_env(&mut explicit, "/launch");
+            assert_eq!(explicit.get("PWD").map(String::as_str), Some("/explicit"));
+        } else {
+            assert_eq!(env.get("PWD").map(String::as_str), Some("/launch"));
+        }
     }
 
     #[test]
