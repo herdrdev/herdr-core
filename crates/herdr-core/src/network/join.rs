@@ -427,6 +427,7 @@ struct ReservedInvite {
     outbound: Scope,
     expires_at_policy: Option<u64>,
     hidden: bool,
+    requested_by: Option<EndpointId>,
     retry: bool,
 }
 
@@ -475,6 +476,7 @@ fn reserve_invite(
         outbound: inv.outbound.clone(),
         expires_at_policy: inv.expires_at_policy,
         hidden: inv.hidden,
+        requested_by: inv.requested_by,
         retry,
     };
     match inv.reserved_by {
@@ -537,6 +539,12 @@ impl Network {
                 .is_some_and(|inv| inv.invite_expires_at > now && inv.reserved_by == Some(remote));
             if !still_valid {
                 return Err("invite was cancelled or expired".into());
+            }
+            if let Some(requester) = reserved.requested_by
+                && !self.lock_view().active_admin(requester, now)
+            {
+                self.cancel_invite(Some(&reserved.id));
+                return Err("inviting admin is no longer an active admin".into());
             }
             if !self.check_join_admissible(&self.lock_view(), remote, now)? {
                 let op = Op::AddMember {
@@ -651,6 +659,7 @@ mod tests {
             invite_expires_at: 1_000,
             reserved_by: None,
             hidden: false,
+            requested_by: None,
         };
         let mut invites = BTreeMap::from([("deadbeef".into(), inv)]);
 

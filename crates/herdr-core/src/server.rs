@@ -220,7 +220,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         if line.trim().is_empty() {
             continue;
         }
-        let handling = handle(&core, None, Some(&plain), line.as_bytes());
+        let handling = handle(&core, None, None, Some(&plain), line.as_bytes());
         // An exec ends when its caller goes away.
         let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
         let handled = match request["method"].as_str() {
@@ -320,7 +320,7 @@ pub(crate) async fn serve_network_peer(
         peer.verify_incoming_core(&core, &incoming).map_err(io::Error::other)?;
         Some(incoming)
     };
-    let handled = handle(&core, None, None, line.as_bytes()).await;
+    let handled = handle(&core, None, None, None, line.as_bytes()).await;
     if let Some(reply) = &handled.reply {
         tx.write_all(format!("{reply}\n").as_bytes()).await?;
     }
@@ -512,7 +512,7 @@ async fn read_frames(
                     if lifecycle && call_peer.as_ref().is_some_and(|peer| !peer.trusted()) {
                         return;
                     }
-                    let handled = handle(&core, Some(&conn), None, &payload).await;
+                    let handled = handle(&core, Some(&conn), call_peer.as_ref(), None, &payload).await;
                     drop(pending);
                     finish_handled(
                         &core,
@@ -652,6 +652,7 @@ async fn finish_handled(core: &Core, conn: &Conn, handled: Handled, peer_ended: 
 async fn handle(
     core: &Arc<Core>,
     conn: Option<&Arc<Conn>>,
+    peer: Option<&crate::network::Peer>,
     plain: Option<&std::sync::Mutex<Option<api::PlainSub>>>,
     message: &[u8],
 ) -> Handled {
@@ -664,9 +665,10 @@ async fn handle(
         let err = RpcError::invalid_request("missing method");
         return reply(rpc::response(request["id"].clone(), Err(err)));
     };
-    let call = api::Call { core, conn, plain, can_wait: true };
+    let call = api::Call { core, conn, peer, plain, can_wait: true };
     let params = crate::remote::from_peer(core, conn, request["params"].clone());
     let network = conn.is_some_and(|conn| conn.network);
+    let admin_invite = matches!(method, "network.invite.create" | "network.invite.cancel");
     let route = crate::remote::route(core, method, &params);
     let result = match route {
         _ if method == "network.reload" => match plain {
@@ -677,6 +679,7 @@ async fn handle(
         },
         Ok(Some(_)) if network => Err(RpcError::new("denied", "a network line can only reach this core", "")),
         _ if network
+            && !admin_invite
             && (method == "hello"
                 || method.starts_with("network.")
                 || (method.starts_with("machine.") && method != "machine.exec")) =>

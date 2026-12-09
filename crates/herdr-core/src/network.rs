@@ -114,6 +114,10 @@ impl View {
         links::allowed(&self.state, &self.local.blocked, &self.local.seen_removed, me, peer, outgoing)
     }
 
+    fn active_admin(&self, key: EndpointId, now: u64) -> bool {
+        !self.local.blocked.contains(&key) && self.state.is_live_admin(key, now)
+    }
+
     fn can_sync_peer(&self, me: EndpointId, peer: EndpointId) -> bool {
         links::can_sync(&self.state, &self.local.blocked, &self.local.seen_removed, me, peer)
     }
@@ -469,6 +473,11 @@ impl Network {
     fn reconcile(&self, core: &Arc<Core>, mut view: std::sync::MutexGuard<'_, View>) {
         let me = self.endpoint.id();
         view.cut_lines(me);
+        let now = chain::clock();
+        self.invites
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, inv| inv.invite_expires_at > now && inv.requested_by.is_none_or(|r| view.active_admin(r, now)));
         let mut st = core.lock();
         let ssh_ids: BTreeSet<String> =
             st.machines.iter().filter(|m| !is_network_machine(m)).map(|m| m.id.clone()).collect();

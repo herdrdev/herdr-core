@@ -56,6 +56,8 @@ pub struct Call<'a> {
     pub core: &'a Arc<Core>,
     /// The framed connection, if any.
     pub conn: Option<&'a Arc<crate::wire::Conn>>,
+    /// The authenticated network peer for this connection, if it came over a network line.
+    pub(crate) peer: Option<&'a crate::network::Peer>,
     /// Where a plain connection receives its subscription.
     pub plain: Option<&'a std::sync::Mutex<Option<PlainSub>>>,
     /// Whether this caller is allowed to call `terminal.wait` (and therefore
@@ -749,6 +751,21 @@ fn require_local_network(core: Ctx<'_>, action: &str) -> Result<Arc<crate::netwo
     })
 }
 
+fn require_invite_network(
+    core: Ctx<'_>,
+    action: &str,
+) -> Result<(Arc<crate::network::Network>, Option<iroh::EndpointId>), RpcError> {
+    let denied = || RpcError::new("denied", format!("{action} from this core's console or a live network admin"), "");
+    let peer = if from_afar(core) { Some(core.peer.filter(|p| p.is_live_admin()).ok_or_else(denied)?) } else { None };
+    let net = core.network().ok_or_else(|| {
+        RpcError::new("unavailable", "this core is not connected to a network", "hc login, hc join, or hc network new")
+    })?;
+    if peer.is_some_and(|p| !p.same_network(&net)) {
+        return Err(denied());
+    }
+    Ok((net, peer.map(crate::network::Peer::remote_id)))
+}
+
 async fn network_status(core: Ctx<'_>, _: Empty) -> Result<NetworkStatusResult, RpcError> {
     if from_afar(core) {
         return Err(RpcError::new("denied", "inspect network status from this core's console", ""));
@@ -764,8 +781,8 @@ async fn network_leave(core: Ctx<'_>, _: Empty) -> Result<NetworkLeaveResult, Rp
 }
 
 async fn network_invite_create(core: Ctx<'_>, p: NetworkInviteCreateParams) -> Result<NetworkInviteResult, RpcError> {
-    let net = require_local_network(core, "create invites")?;
-    net.create_invite_rpc(p).await
+    let (net, requester) = require_invite_network(core, "create invites")?;
+    net.create_invite_rpc(p, requester).await
 }
 
 async fn network_invite_list(core: Ctx<'_>, _: Empty) -> Result<NetworkInviteListResult, RpcError> {
@@ -777,8 +794,8 @@ async fn network_invite_cancel(
     core: Ctx<'_>,
     p: NetworkInviteCancelParams,
 ) -> Result<NetworkInviteCancelResult, RpcError> {
-    let net = require_local_network(core, "cancel invites")?;
-    Ok(net.cancel_invite_rpc(p.id.as_deref()))
+    let (net, requester) = require_invite_network(core, "cancel invites")?;
+    Ok(net.cancel_invite_rpc(p.id.as_deref(), requester))
 }
 
 async fn network_relays(core: Ctx<'_>, p: NetworkRelaysParams) -> Result<NetworkRelaysResult, RpcError> {

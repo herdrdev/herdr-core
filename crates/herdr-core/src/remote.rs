@@ -993,7 +993,7 @@ async fn from_machine(
                 if let Some(caller) = params["caller"].as_str() {
                     params["caller"] = format!("{}/{caller}", m.name).into();
                 }
-                let call = crate::api::Call { core: &core, conn: None, plain: None, can_wait: !restricted };
+                let call = crate::api::Call { core: &core, conn: None, peer: None, plain: None, can_wait: !restricted };
                 crate::api::dispatch(&call, method, params).await
             }
         }

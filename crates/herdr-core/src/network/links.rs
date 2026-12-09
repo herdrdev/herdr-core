@@ -123,6 +123,24 @@ impl Peer {
         !self.is_ended() && view.trusts(self.network.endpoint.id(), self.conn.remote_id(), self.outgoing)
     }
 
+    pub fn is_live_admin(&self) -> bool {
+        let view = self.network.lock_view();
+        let me = self.network.endpoint.id();
+        let peer = self.conn.remote_id();
+        !self.is_ended()
+            && !self.restricted()
+            && view.trusts(me, peer, false)
+            && view.state.is_live_admin(peer, chain::clock())
+    }
+
+    pub fn remote_id(&self) -> EndpointId {
+        self.conn.remote_id()
+    }
+
+    pub fn same_network(&self, net: &Arc<Network>) -> bool {
+        Arc::ptr_eq(&self.network, net)
+    }
+
     /// True when the reverse direction (`peer -> me`) was not allowed at admission.
     /// Callbacks from the peer on this connection are limited to explicit parent notes/send exceptions.
     pub fn restricted(&self) -> bool {
@@ -826,5 +844,247 @@ mod tests {
         let _ = acceptor.await;
         ep_a.close().await;
         ep_b.close().await;
+    }
+
+    #[tokio::test]
+    async fn remote_invite_rpc_allows_live_admin_and_denies_non_admin_and_demoted() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let host_key = SecretKey::generate();
+        let host_ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(host_key.clone())
+            .clear_address_lookup()
+            .alpns(vec![SHARED_CORE_ALPN.to_vec()])
+            .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let admin_ep = loopback_endpoint(SHARED_CORE_ALPN).await;
+        let guest_ep = loopback_endpoint(SHARED_CORE_ALPN).await;
+        let (admin_id, guest_id) = (admin_ep.id(), guest_ep.id());
+
+        let genesis = ChainEntry::sign_genesis(
+            &Op::Genesis {
+                version: 1,
+                created_at: 1_700_000_000,
+                founding_admin: host_key.public(),
+                relays: vec![RelayEndpoint {
+                    url: "https://relay.example".into(),
+                    qad_port: None,
+                    ca_sha256: Some("aa".repeat(32)),
+                }],
+                recovery_pubkey: None,
+                salt: [9u8; 32],
+            },
+            &host_key,
+        )
+        .unwrap();
+        let mut state = NetworkState::from_genesis(&genesis).unwrap();
+        for (id, admin) in [(admin_id, true), (guest_id, false)] {
+            state.members.insert(
+                id,
+                chain::Member {
+                    key: id,
+                    core_id: None,
+                    admin,
+                    policy: chain::Policy { inbound: Scope::Everyone, outbound: Scope::Everyone, expires_at: None },
+                },
+            );
+        }
+        let local = LocalNetwork {
+            version: LOCAL_NETWORK_VERSION,
+            key: host_key.to_bytes(),
+            network_id: state.network_id,
+            mode: NetworkMode::SelfHosted {
+                mirror_url: "https://relay.example".into(),
+                ca_sha256: Some("aa".repeat(32)),
+            },
+            entries: vec![genesis],
+            seen_removed: BTreeSet::new(),
+            blocked: BTreeSet::new(),
+            hidden: BTreeSet::new(),
+            names: BTreeMap::new(),
+            ticket: None,
+            equivocation: None,
+            self_name: Some("desktop".into()),
+        };
+
+        let tmp = crate::test_tmp().join(format!("hc-remote-invite-{}", crate::platform::random_hex()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = crate::paths::Paths {
+            socket: tmp.join("s.sock"),
+            holder_socket: tmp.join("h.sock"),
+            state: tmp.join("state"),
+            config: tmp.join("config"),
+        };
+        let core = Core::start(paths, crate::api::CoreInfo { id: "1".repeat(32), name: "desktop".into() }).unwrap();
+        let network = Arc::new(Network {
+            network_id: local.network_id,
+            secret_key: host_key,
+            endpoint: host_ep.clone(),
+            view: std::sync::Mutex::new(View {
+                local,
+                state,
+                hints: BTreeMap::new(),
+                peer_relays: BTreeMap::new(),
+                peer_cores: BTreeMap::new(),
+                lines: Vec::new(),
+                shared: BTreeMap::new(),
+                sync_conns: BTreeMap::new(),
+                peer_wake: BTreeMap::new(),
+                next_shared_id: 0,
+            }),
+            invites: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            writer_lock: tokio::sync::Mutex::new(()),
+            link_changed: tokio::sync::Notify::new(),
+            poll_now: tokio::sync::Notify::new(),
+            sync_state: std::sync::Mutex::new(crate::network::SyncState::Connected),
+            relay_migrating: std::sync::atomic::AtomicBool::new(false),
+            instance: [7u8; 32],
+        });
+        *core.network.lock().unwrap() = Some(network.clone());
+
+        let serve_ep = host_ep.clone();
+        let serve_core = core.clone();
+        let serve_net = network.clone();
+        let server_task = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..2 {
+                let conn = serve_ep.accept().await.unwrap().await.unwrap();
+                let (tx, rx) = conn.accept_bi().await.unwrap();
+                let peer = Peer {
+                    conn,
+                    network: serve_net.clone(),
+                    outgoing: false,
+                    incoming_allowed_at_admission: true,
+                    expires_at: None,
+                    ended: Arc::new(watch::channel(false).0),
+                };
+                let c = serve_core.clone();
+                tasks.spawn(async move {
+                    let _ = crate::server::serve_network_peer(c, &peer, None, rx, tx).await;
+                });
+            }
+            while tasks.join_next().await.is_some() {}
+        });
+
+        let host_addr = EndpointAddr::new(host_ep.id()).with_ip_addr(host_ep.bound_sockets()[0]);
+        async fn open_rpc(
+            ep: &iroh::Endpoint,
+            host_addr: EndpointAddr,
+        ) -> (iroh::endpoint::Connection, iroh::endpoint::SendStream, BufReader<iroh::endpoint::RecvStream>) {
+            let conn = ep.connect(host_addr, SHARED_CORE_ALPN).await.unwrap();
+            let (mut tx, rx) = conn.open_bi().await.unwrap();
+            tx.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n")
+                .await
+                .unwrap();
+            let mut reader = BufReader::new(rx);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let hello: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(hello["result"]["framed"], true);
+            (conn, tx, reader)
+        }
+        async fn rpc_call(
+            tx: &mut iroh::endpoint::SendStream,
+            reader: &mut BufReader<iroh::endpoint::RecvStream>,
+            id: u64,
+            method: &str,
+            params: serde_json::Value,
+        ) -> serde_json::Value {
+            let req = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            tx.write_all(&crate::wire::encode(0, crate::wire::DATA, req.to_string().as_bytes())).await.unwrap();
+            let (_, _, payload) = crate::wire::read_frame(reader).await.unwrap().unwrap();
+            serde_json::from_slice::<serde_json::Value>(&payload).unwrap()
+        }
+
+        let (admin_conn, mut admin_tx, mut admin_rx) = open_rpc(&admin_ep, host_addr.clone()).await;
+        let (guest_conn, mut guest_tx, mut guest_rx) = open_rpc(&guest_ep, host_addr).await;
+
+        // 1. Live admin peer can create and cancel its own invites, but cannot cancel host-local invites.
+        let host_local = network
+            .create_invite_rpc(
+                crate::api::NetworkInviteCreateParams {
+                    admin: Some(false),
+                    inbound: None,
+                    outbound: None,
+                    ttl: Some("1h".into()),
+                    hidden: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let created = rpc_call(
+            &mut admin_tx,
+            &mut admin_rx,
+            1,
+            "network.invite.create",
+            serde_json::json!({"admin": false, "outbound": host_ep.id().to_string(), "ttl": "1h"}),
+        )
+        .await;
+        assert!(created["result"]["token"].as_str().unwrap().starts_with("herdr-invite/2:"));
+        assert_eq!(network.list_invites().len(), 2);
+
+        // Remote cancel with no id only removes the caller's invites, never the host's own invite.
+        let cancelled = rpc_call(&mut admin_tx, &mut admin_rx, 2, "network.invite.cancel", serde_json::json!({})).await;
+        assert_eq!(cancelled["result"]["cancelled"], 1);
+        assert_eq!(network.list_invites().len(), 1);
+        assert_eq!(network.list_invites()[0].id, host_local.id);
+
+        // Remote cancel targeting the host-local invite id is also a no-op.
+        let cancel_host = rpc_call(
+            &mut admin_tx,
+            &mut admin_rx,
+            3,
+            "network.invite.cancel",
+            serde_json::json!({"id": host_local.id}),
+        )
+        .await;
+        assert_eq!(cancel_host["result"]["cancelled"], 0);
+        assert_eq!(network.list_invites().len(), 1);
+
+        // 2. Adjacent network.* methods remain denied even for a live admin peer.
+        let list = rpc_call(&mut admin_tx, &mut admin_rx, 5, "network.invite.list", serde_json::json!({})).await;
+        assert_eq!(list["error"]["data"]["kind"], "denied");
+
+        // 3. Non-admin peer (even with Everyone scope) is denied invite create/cancel.
+        let guest_create =
+            rpc_call(&mut guest_tx, &mut guest_rx, 6, "network.invite.create", serde_json::json!({})).await;
+        assert_eq!(guest_create["error"]["data"]["kind"], "denied");
+        let guest_cancel =
+            rpc_call(&mut guest_tx, &mut guest_rx, 7, "network.invite.cancel", serde_json::json!({})).await;
+        assert_eq!(guest_cancel["error"]["data"]["kind"], "denied");
+
+        // 4. Demoting the admin invalidates its previously-minted invite at redemption AND denies new creates.
+        let created2 =
+            rpc_call(&mut admin_tx, &mut admin_rx, 8, "network.invite.create", serde_json::json!({"admin": true}))
+                .await;
+        let invite2_id = created2["result"]["id"].as_str().unwrap();
+        let decoded = chain::Invite::decode(created2["result"]["token"].as_str().unwrap()).unwrap();
+        let joiner = SecretKey::generate();
+        let pop = sign_join_pop(network.network_id, &joiner);
+
+        network.lock_view().state.members.get_mut(&admin_id).unwrap().admin = false;
+        let redeem_err = network
+            .handle_join_request(&core, joiner.public(), decoded.join_token, None, None, pop)
+            .await
+            .err()
+            .expect("demoted admin invite must be rejected");
+        assert!(redeem_err.contains("no longer an active admin"), "unexpected err: {redeem_err}");
+        assert!(!network.list_invites().iter().any(|i| i.id == invite2_id));
+
+        let demoted = rpc_call(&mut admin_tx, &mut admin_rx, 9, "network.invite.create", serde_json::json!({})).await;
+        assert_eq!(demoted["error"]["data"]["kind"], "denied");
+
+        drop((admin_tx, admin_rx, guest_tx, guest_rx));
+        admin_conn.close(0u32.into(), b"done");
+        guest_conn.close(0u32.into(), b"done");
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        admin_ep.close().await;
+        guest_ep.close().await;
+        host_ep.close().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

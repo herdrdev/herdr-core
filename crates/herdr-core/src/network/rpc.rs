@@ -32,6 +32,19 @@ impl Drop for MigrationGuard<'_> {
     }
 }
 
+struct PendingInviteGuard<'a> {
+    net: &'a Network,
+    id: Option<String>,
+}
+
+impl Drop for PendingInviteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.net.cancel_invite(Some(&id));
+        }
+    }
+}
+
 /// Put the admin's currently active home relay(s) first while preserving full endpoint metadata.
 fn prioritize_active_relays(
     mut relays: Vec<chain::RelayEndpoint>,
@@ -178,6 +191,7 @@ impl Network {
     pub(crate) async fn create_invite_rpc(
         &self,
         p: NetworkInviteCreateParams,
+        requested_by: Option<EndpointId>,
     ) -> Result<NetworkInviteResult, RpcError> {
         let me = self.endpoint.id();
         let active_relays: Vec<iroh::RelayUrl> = self.endpoint.addr().relay_urls().cloned().collect();
@@ -231,8 +245,10 @@ impl Network {
                 expires_at: member_expires_at,
                 ttl_secs: Some(sync::INVITE_TTL_SECS),
                 hidden: p.hidden,
+                requested_by,
             })
             .map_err(append_rpc_error)?;
+        let mut guard = PendingInviteGuard { net: self, id: Some(pending.id.clone()) };
 
         let net_hex = self.id_hex();
         let mut expires_at = pending.invite_expires_at;
@@ -253,13 +269,10 @@ impl Network {
             store::NetworkMode::Hosted { cloud_url, .. } => {
                 let bootstrap_secret = chain::hex_encode(&random_bytes::<32>());
                 let secret_hash = client::sha256_hex(bootstrap_secret.as_bytes());
-                let cloud_exp = match mirror.register_bootstrap(&self.secret_key, &net_hex, &secret_hash).await {
-                    Ok(exp) => exp,
-                    Err(err) => {
-                        self.cancel_invite(Some(&pending.id));
-                        return Err(client_rpc_error(err));
-                    }
-                };
+                let cloud_exp = mirror
+                    .register_bootstrap(&self.secret_key, &net_hex, &secret_hash)
+                    .await
+                    .map_err(client_rpc_error)?;
                 if cloud_exp > now && cloud_exp < expires_at {
                     expires_at = cloud_exp;
                     if let Some(slot) = self.invites.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&pending.id) {
@@ -270,53 +283,54 @@ impl Network {
                 invite.bootstrap_secret = Some(bootstrap_secret);
             }
             store::NetworkMode::SelfHosted { .. } => {
-                let ticket = match chain::AdminBootstrapTicket::sign(
+                let ticket = chain::AdminBootstrapTicket::sign(
                     self.network_id,
                     &self.secret_key,
                     expires_at,
                     random_bytes::<16>(),
                 )
                 .encode()
-                {
-                    Ok(ticket) => ticket,
-                    Err(err) => {
-                        self.cancel_invite(Some(&pending.id));
-                        return Err(RpcError::internal(err.to_string()));
-                    }
-                };
+                .map_err(|err| RpcError::internal(err.to_string()))?;
                 invite.mode = chain::InviteMode::SelfHosted;
                 invite.relays = relays.into_iter().take(1).collect();
                 invite.admin_bootstrap = Some(ticket);
             }
         }
 
-        let token = match invite.encode() {
-            Ok(token) => token,
-            Err(err) => {
-                self.cancel_invite(Some(&pending.id));
-                return Err(RpcError::internal(err.to_string()));
-            }
-        };
+        let token = invite.encode().map_err(|err| RpcError::internal(err.to_string()))?;
+        guard.id = None;
         Ok(NetworkInviteResult { id: pending.id, token, admin, expires_at, os_warning })
     }
 
-    pub(crate) fn cancel_invite_rpc(&self, id: Option<&str>) -> NetworkInviteCancelResult {
+    pub(crate) fn cancel_invite_rpc(
+        &self,
+        id: Option<&str>,
+        requested_by: Option<EndpointId>,
+    ) -> NetworkInviteCancelResult {
+        let mut invites = self.live_invites(chain::clock());
+        let matches_caller = |inv: &sync::PendingInvite| requested_by.is_none() || inv.requested_by == requested_by;
         let cancelled = match id {
-            None => self.cancel_invite(None),
+            None => {
+                let before = invites.len();
+                invites.retain(|_, inv| !matches_caller(inv));
+                before - invites.len()
+            }
             Some(target) => {
                 let q = target.trim().to_ascii_lowercase();
-                let exact = {
-                    let invites = self.invites.lock().unwrap_or_else(|p| p.into_inner());
-                    if invites.contains_key(&q) {
-                        Some(q)
-                    } else {
-                        let matches: Vec<String> = invites.keys().filter(|k| k.starts_with(&q)).cloned().collect();
-                        (matches.len() == 1).then(|| matches[0].clone())
-                    }
+                let exact = if invites.get(&q).is_some_and(matches_caller) {
+                    Some(q)
+                } else {
+                    let matches: Vec<String> = invites
+                        .iter()
+                        .filter(|(k, inv)| k.starts_with(&q) && matches_caller(inv))
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    (matches.len() == 1).then(|| matches[0].clone())
                 };
-                exact.map_or(0, |key| self.cancel_invite(Some(&key)))
+                exact.map_or(0, |key| usize::from(invites.remove(&key).is_some()))
             }
         };
+        drop(invites);
         let is_hosted = matches!(self.lock_view().local.mode, store::NetworkMode::Hosted { .. });
         let note = (is_hosted && cancelled > 0).then(|| {
             "local invite cancelled; hosted cloud voucher slots release automatically after their 10-minute TTL".into()
