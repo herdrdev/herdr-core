@@ -504,12 +504,22 @@ impl Network {
         let entry =
             self.append_op(core, chain::Op::SetRelays { relays: relays.clone() }).await.map_err(append_rpc_error)?;
 
+        let mut sync_err = None;
         if let Some((new_client, seeded_rev)) = migration_client {
             let all_entries = self.lock_view().local.entries.clone();
-            if let Err(err) =
+            if let Err(first_err) =
                 replay_entries_to_mirror(&new_client, &self.secret_key, &net_hex, &all_entries, seeded_rev).await
             {
-                eprintln!("core: warning: failed to append committed SetRelays entry to new mirror: {}", err.message);
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if let Err(err) =
+                    replay_entries_to_mirror(&new_client, &self.secret_key, &net_hex, &all_entries, seeded_rev).await
+                {
+                    eprintln!(
+                        "core: warning: failed to append committed SetRelays entry to new mirror: {} (retry: {})",
+                        first_err.message, err.message
+                    );
+                    sync_err = Some(err);
+                }
             }
         }
 
@@ -524,6 +534,16 @@ impl Network {
         store::save_matching_network(&core.paths, &snapshot).map_err(|e| RpcError::internal(e.to_string()))?;
         drop(_guard);
         let _ = reload(core);
+        if let Some(err) = sync_err {
+            return Err(RpcError::new(
+                "unavailable",
+                format!(
+                    "relays updated at rev {} on the previous mirror, but syncing that entry to the new mirror failed: {}",
+                    entry.rev, err.message
+                ),
+                "verify the new relay is reachable and re-run the same command (include --claim <token>) to finish syncing",
+            ));
+        }
         Ok(NetworkRelaysResult { relays, rev: entry.rev })
     }
 

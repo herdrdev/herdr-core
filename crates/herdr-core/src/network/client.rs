@@ -35,6 +35,7 @@ pub(crate) enum ClientError {
     Conflict(String),
     PlanLimit(String),
     NotFound(String),
+    RateLimited { retry_after: Option<u64>, message: String },
     Status(u16, String),
     Transport(String),
 }
@@ -49,6 +50,7 @@ impl fmt::Display for ClientError {
             | Self::PlanLimit(msg)
             | Self::NotFound(msg)
             | Self::Transport(msg) => f.write_str(msg),
+            Self::RateLimited { message, .. } => f.write_str(message),
             Self::Status(code, msg) => write!(f, "HTTP {code}: {msg}"),
         }
     }
@@ -276,6 +278,7 @@ pub(crate) struct HttpClient {
 struct RawResponse {
     status: StatusCode,
     etag: Option<String>,
+    retry_after: Option<u64>,
     body: Vec<u8>,
 }
 
@@ -434,7 +437,7 @@ impl HttpClient {
             return Ok(HeadPoll::NotModified);
         }
         if !res.status.is_success() {
-            return Err(parse_error_response(res.status.as_u16(), &res.body));
+            return Err(parse_error_response(res.status.as_u16(), &res.body, res.retry_after));
         }
         let etag = res.etag;
         let parsed: Resp = decode_json(&res.body)?;
@@ -627,6 +630,11 @@ where
         sender.send_request(req).await.map_err(|e| ClientError::Transport(format!("HTTP request failed: {e}")))?;
     let status = res.status();
     let etag = res.headers().get(hyper::header::ETAG).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string());
+    let retry_after = res
+        .headers()
+        .get(hyper::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
     let collected = Limited::new(res.into_body(), max_body).collect().await.map_err(|err| {
         if err.is::<LengthLimitError>() {
             ClientError::Transport(format!("response exceeded {max_body} byte limit"))
@@ -634,7 +642,7 @@ where
             ClientError::Transport(format!("failed reading response body: {err}"))
         }
     })?;
-    Ok(RawResponse { status, etag, body: collected.to_bytes().to_vec() })
+    Ok(RawResponse { status, etag, retry_after, body: collected.to_bytes().to_vec() })
 }
 
 fn normalize_unix_secs(raw: u64) -> u64 {
@@ -658,7 +666,7 @@ fn decode_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ClientE
 
 fn decode_ok<T: serde::de::DeserializeOwned>(res: RawResponse) -> Result<T, ClientError> {
     if !res.status.is_success() {
-        return Err(parse_error_response(res.status.as_u16(), &res.body));
+        return Err(parse_error_response(res.status.as_u16(), &res.body, res.retry_after));
     }
     decode_json(&res.body)
 }
@@ -678,7 +686,7 @@ fn decode_append_outcome(res: RawResponse) -> Result<AppendOutcome, ClientError>
     Ok(AppendOutcome::Committed { rev: committed.rev, head_hash: committed.head_hash })
 }
 
-pub(crate) fn parse_error_response(status: u16, body: &[u8]) -> ClientError {
+pub(crate) fn parse_error_response(status: u16, body: &[u8], retry_after: Option<u64>) -> ClientError {
     let (kind, mut message) = extract_error_fields(status, body);
     let lower = message.to_ascii_lowercase();
     if (lower.contains("clock") || lower.contains("timestamp") || lower.contains("skew"))
@@ -704,6 +712,7 @@ pub(crate) fn parse_error_response(status: u16, body: &[u8]) -> ClientError {
         }
         404 => ClientError::NotFound(message),
         409 => ClientError::Conflict(message),
+        429 => ClientError::RateLimited { retry_after, message },
         code => ClientError::Status(code, message),
     }
 }
@@ -915,11 +924,20 @@ mod tests {
                 ClientError::NotLiveMember("key is not a live member".into()),
             ),
             (409, br#"{"error":"mirror already claimed"}"#, ClientError::Conflict("mirror already claimed".into())),
+            (
+                429,
+                br#"{"error":{"kind":"rate_limited","message":"too many requests"}}"#,
+                ClientError::RateLimited { retry_after: None, message: "too many requests".into() },
+            ),
             (502, b"bad gateway", ClientError::Status(502, "bad gateway".into())),
         ];
         for (status, body, expected) in cases {
-            assert_eq!(&parse_error_response(*status, body), expected);
+            assert_eq!(&parse_error_response(*status, body, None), expected);
         }
+        assert_eq!(
+            parse_error_response(429, b"slow down", Some(45)),
+            ClientError::RateLimited { retry_after: Some(45), message: "slow down".into() }
+        );
     }
 
     #[test]
@@ -937,6 +955,7 @@ mod tests {
         let outcome = decode_append_outcome(RawResponse {
             status: StatusCode::CONFLICT,
             etag: None,
+            retry_after: None,
             body: br#"{"head_rev":3,"head_hash":"aa","missing":[]}"#.to_vec(),
         })
         .unwrap();
