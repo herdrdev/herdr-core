@@ -248,8 +248,7 @@ pub(crate) fn terminal_env(
     env.insert("HC_TERMINAL_SOCKET".into(), core.paths.socket.display().to_string());
     let scope = crate::sweep::token();
     env.insert(crate::sweep::VAR.into(), scope.clone());
-    // Preserve the requested spelling, including symlinks.
-    env.insert("PWD".into(), cwd.into());
+    crate::platform::set_cwd_env(&mut env, cwd);
     if let Some(resume) = resume {
         env.insert(crate::resume::TOKEN.into(), resume.token().into());
     }

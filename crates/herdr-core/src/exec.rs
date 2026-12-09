@@ -74,7 +74,7 @@ fn program(argv: Vec<String>, line: Option<&str>) -> Result<Vec<String>, RpcErro
 }
 
 /// The core's environment without hc's own marks, plus `extra`, plus its
-/// token; `PWD` is its folder as the caller named it (as for terminals).
+/// token; on Unix, `PWD` is its folder as the caller named it (as for terminals).
 fn env(
     base: BTreeMap<String, String>,
     extra: BTreeMap<String, String>,
@@ -89,7 +89,7 @@ fn env(
     if let Some(lang) = crate::locale::for_programs(&env) {
         env.insert("LANG".into(), lang);
     }
-    env.insert("PWD".into(), cwd.into());
+    crate::platform::set_cwd_env(&mut env, cwd);
     env.extend(extra);
     env.retain(|key, _| !crate::platform::resume_env(key.as_ref()));
     env.insert(crate::sweep::VAR.into(), token.into());
