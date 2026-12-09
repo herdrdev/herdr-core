@@ -168,10 +168,11 @@ async fn try_member_fallback(
     invite: &Invite,
     cloud_url: Option<&str>,
     name: &Option<String>,
+    reported_name: &str,
 ) -> io::Result<Option<(LocalNetwork, JoinResult)>> {
     let net_hex = chain::hex_encode(&network_id);
     if let Some(cloud_url) = cloud_url {
-        let Ok(t) = client.fetch_member_ticket(key, &net_hex).await else { return Ok(None) };
+        let Ok(t) = client.fetch_member_ticket(key, &net_hex, reported_name).await else { return Ok(None) };
         if t.network_id != net_hex {
             return Err(bad_data("cloud ticket network_id mismatch"));
         }
@@ -240,6 +241,8 @@ pub(crate) async fn join_network(
     };
     let key = SecretKey::from_bytes(&pending.key);
     let is_self_hosted = matches!(invite.mode, InviteMode::SelfHosted);
+    let reported_name =
+        name.clone().or_else(|| core_info.as_ref().map(|c| c.name.clone())).unwrap_or_else(crate::server::hostname);
 
     let (join_relays, hosted_client) = match invite.mode {
         InviteMode::Hosted => {
@@ -249,7 +252,8 @@ pub(crate) async fn join_network(
             let cloud = HttpClient::cloud(&cloud_url)?;
             if resumed
                 && let Some((local, res)) =
-                    try_member_fallback(&cloud, &key, network_id, &invite, Some(&cloud_url), &name).await?
+                    try_member_fallback(&cloud, &key, network_id, &invite, Some(&cloud_url), &name, &reported_name)
+                        .await?
             {
                 finish_join_persist(paths, lock, &local).await?;
                 return Ok(res);
@@ -275,8 +279,16 @@ pub(crate) async fn join_network(
                         (cached, resp.relays)
                     }
                     Err(boot_err) => {
-                        if let Some((local, res)) =
-                            try_member_fallback(&cloud, &key, network_id, &invite, Some(&cloud_url), &name).await?
+                        if let Some((local, res)) = try_member_fallback(
+                            &cloud,
+                            &key,
+                            network_id,
+                            &invite,
+                            Some(&cloud_url),
+                            &name,
+                            &reported_name,
+                        )
+                        .await?
                         {
                             finish_join_persist(paths, lock, &local).await?;
                             return Ok(res);
@@ -304,7 +316,7 @@ pub(crate) async fn join_network(
             let relay_client = HttpClient::relay(&primary.url, ca)?;
             if resumed
                 && let Some((local, res)) =
-                    try_member_fallback(&relay_client, &key, network_id, &invite, None, &name).await?
+                    try_member_fallback(&relay_client, &key, network_id, &invite, None, &name, &reported_name).await?
             {
                 finish_join_persist(paths, lock, &local).await?;
                 return Ok(res);
@@ -388,7 +400,7 @@ pub(crate) async fn join_network(
     let state = verify_join_chain(&entries, network_id, invite.admin_key, key.public(), chain::clock())?;
     let (mode, ticket) = match hosted_client {
         Some((cloud, cloud_url)) => {
-            let t = cloud.fetch_member_ticket(&key, &net_hex).await?;
+            let t = cloud.fetch_member_ticket(&key, &net_hex, &reported_name).await?;
             if t.network_id != net_hex {
                 return Err(bad_data("cloud ticket network_id mismatch"));
             }

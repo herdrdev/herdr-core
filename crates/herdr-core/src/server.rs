@@ -194,7 +194,7 @@ fn load_identity(state: &Path, machine_id: Option<String>) -> io::Result<CoreInf
     Ok(identity.info)
 }
 
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     let name = platform::hostname();
     crate::addr::clean_name(name.split('.').next().unwrap_or_default())
 }

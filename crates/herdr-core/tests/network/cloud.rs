@@ -150,6 +150,7 @@ struct CloudState {
     first_login_ttl: u64,
     refresh_ticket_ttl: u64,
     ticket_refresh_calls: usize,
+    ticket_names: BTreeMap<EndpointId, String>,
     head_and_chain_503: bool,
     force_403_not_live: bool,
     synthetic_head_rev_bump: u64,
@@ -183,6 +184,7 @@ impl MockCloud {
             first_login_ttl: 3600,
             refresh_ticket_ttl: 3600,
             ticket_refresh_calls: 0,
+            ticket_names: BTreeMap::new(),
             head_and_chain_503: false,
             force_403_not_live: false,
             synthetic_head_rev_bump: 0,
@@ -230,6 +232,11 @@ impl MockCloud {
 
     pub(super) fn ticket_refresh_calls(&self) -> usize {
         self.state.lock().unwrap().ticket_refresh_calls
+    }
+
+    pub(super) fn ticket_name(&self, key: &str) -> Option<String> {
+        let id: EndpointId = key.parse().unwrap();
+        self.state.lock().unwrap().ticket_names.get(&id).cloned()
     }
 
     pub(super) fn set_force_403_not_live(&self, on: bool, bump_head_rev: u64) {
@@ -399,6 +406,9 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
             let net_id = hex_decode_32(v["network_id"].as_str().unwrap_or_default()).unwrap();
             let mut st = state.lock().unwrap();
             st.ticket_refresh_calls += 1;
+            if let Some(name) = v.get("name").and_then(Value::as_str) {
+                st.ticket_names.insert(caller, name.to_string());
+            }
             if st.force_403_not_live {
                 return err_resp(StatusCode::FORBIDDEN, "caller is not a live network member");
             }

@@ -304,7 +304,8 @@ async fn run(
         if needs_ticket {
             let client = HttpClient::cloud(&cloud_url).map_err(|e| RunError::Permanent(io::Error::from(e)))?;
             let net_hex = hex_encode(&local.network_id);
-            match client.fetch_member_ticket(&key, &net_hex).await {
+            let device_name = local.self_name.as_deref().unwrap_or(&core.info.name);
+            match client.fetch_member_ticket(&key, &net_hex, device_name).await {
                 Ok(resp) => {
                     let mut candidate = local.clone();
                     candidate.ticket = Some(CachedTicket { token: resp.ticket, exp: resp.exp });
@@ -963,15 +964,16 @@ async fn ticket_refresh_inner(
         let next_hosted = {
             let view = network.lock_view();
             let member_exp = view.state.members.get(&network.own_key()).and_then(|m| m.policy.expires_at);
+            let device_name = network.own_name(core, &view);
             match &view.local.mode {
                 NetworkMode::Hosted { cloud_url, .. } => {
                     let exp = view.local.ticket.as_ref().map(|t| t.exp).unwrap_or(0);
-                    Some((cloud_url.clone(), exp, member_exp))
+                    Some((cloud_url.clone(), exp, member_exp, device_name))
                 }
                 NetworkMode::SelfHosted { .. } => None,
             }
         };
-        let Some((cloud_url, exp, member_exp)) = next_hosted else {
+        let Some((cloud_url, exp, member_exp, device_name)) = next_hosted else {
             return std::future::pending().await;
         };
 
@@ -995,7 +997,7 @@ async fn ticket_refresh_inner(
             }
         };
 
-        match client.fetch_member_ticket(&network.secret_key, &network.id_hex()).await {
+        match client.fetch_member_ticket(&network.secret_key, &network.id_hex(), &device_name).await {
             Ok(resp) => {
                 if resp.exp <= exp && exp > clock() {
                     // Cloud returned a ticket capped at or before our current expiry; avoid reload churn.

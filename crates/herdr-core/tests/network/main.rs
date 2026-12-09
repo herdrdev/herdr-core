@@ -386,6 +386,7 @@ fn hosted_ticket_refresh_and_revoked_403() {
     let st = a.json(&["network", "status"]);
     let refreshed_exp = st["ticket_exp"].as_u64().unwrap();
     assert!(refreshed_exp > initial_exp + 1800, "ticket_exp should advance: {initial_exp} -> {refreshed_exp}");
+    assert_eq!(cloud.ticket_name(login["own_key"].as_str().unwrap()).as_deref(), Some("admin"));
 
     // Flip mock cloud `/ticket` & `/chain` to 403 "caller is not a live network member"
     // and reload -> core transitions cleanly to `removed` without crashing.
@@ -418,6 +419,7 @@ fn invited_admin_hosted_relogin_succeeds() {
     let inv = a.json(&["invite", "--admin"]);
     let joined_b = join_via_stdin(&b, inv["token"].as_str().unwrap(), "admin-b");
     assert_eq!(joined_b["admin"], true);
+    assert_eq!(cloud.ticket_name(joined_b["key"].as_str().unwrap()).as_deref(), Some("admin-b"));
     let _ = b.json(&["server", "status"]);
     wait_connected(&a, "admin-b");
     wait_connected(&b, "founder");

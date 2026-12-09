@@ -537,9 +537,10 @@ impl HttpClient {
         &self,
         key: &SecretKey,
         network_id_hex: &str,
+        name: &str,
     ) -> Result<MemberTicketResponse, ClientError> {
         validate_hex64(network_id_hex, "network_id")?;
-        let body = serialize_json(&json!({ "network_id": network_id_hex }))?;
+        let body = serialize_json(&json!({ "network_id": network_id_hex, "name": name }))?;
         let res = self.send_signed_cloud(key, Method::POST, "/api/v1/ticket", body, MAX_RESPONSE_BYTES).await?;
         let mut resp: MemberTicketResponse = decode_ok(res)?;
         if resp.network_id.is_empty() {
