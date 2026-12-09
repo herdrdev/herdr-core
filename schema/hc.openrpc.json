@@ -1125,6 +1125,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "joined": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "outbound": {
             "type": "string"
           }

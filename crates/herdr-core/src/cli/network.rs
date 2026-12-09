@@ -263,7 +263,9 @@ pub(super) fn format_invite_list(r: &Value) -> String {
                 .as_u64()
                 .map(|e| format!("  ttl: {}", format_remaining(e)))
                 .unwrap_or_default();
-            format!("{id}  {role:<7} in: {inbound}, out: {outbound}{member_exp}  expires in {exp}")
+            let joined =
+                inv["joined"].as_str().map(|k| format!("  joined: {}", &k[..k.len().min(8)])).unwrap_or_default();
+            format!("{id}  {role:<7} in: {inbound}, out: {outbound}{member_exp}{joined}  expires in {exp}")
         })
         .collect::<Vec<_>>()
         .join("\n")

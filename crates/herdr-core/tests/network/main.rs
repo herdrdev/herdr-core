@@ -420,6 +420,9 @@ fn invited_admin_hosted_relogin_succeeds() {
     let joined_b = join_via_stdin(&b, inv["token"].as_str().unwrap(), "admin-b");
     assert_eq!(joined_b["admin"], true);
     assert_eq!(cloud.ticket_name(joined_b["key"].as_str().unwrap()).as_deref(), Some("admin-b"));
+    let listed = a.json(&["invite", "--list"]);
+    let matched = listed["invites"].as_array().unwrap().iter().find(|i| i["id"] == inv["id"]).unwrap();
+    assert_eq!(matched["joined"], joined_b["key"]);
     let _ = b.json(&["server", "status"]);
     wait_connected(&a, "admin-b");
     wait_connected(&b, "founder");

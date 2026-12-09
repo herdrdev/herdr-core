@@ -786,8 +786,8 @@ async fn network_invite_create(core: Ctx<'_>, p: NetworkInviteCreateParams) -> R
 }
 
 async fn network_invite_list(core: Ctx<'_>, _: Empty) -> Result<NetworkInviteListResult, RpcError> {
-    let net = require_local_network(core, "list invites")?;
-    Ok(NetworkInviteListResult { invites: net.list_invites() })
+    let (net, requester) = require_invite_network(core, "list invites")?;
+    Ok(NetworkInviteListResult { invites: net.list_invites(requester) })
 }
 
 async fn network_invite_cancel(

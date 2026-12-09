@@ -561,6 +561,9 @@ impl Network {
                 {
                     return Err(err.to_string());
                 }
+                if let Some(inv) = self.invites.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&reserved.id) {
+                    inv.joined_by = Some(remote);
+                }
             }
         }
 
@@ -658,6 +661,7 @@ mod tests {
             expires_at_policy: Some(2_000),
             invite_expires_at: 1_000,
             reserved_by: None,
+            joined_by: None,
             hidden: false,
             requested_by: None,
         };

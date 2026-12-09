@@ -1025,13 +1025,28 @@ mod tests {
         )
         .await;
         assert!(created["result"]["token"].as_str().unwrap().starts_with("herdr-invite/2:"));
-        assert_eq!(network.list_invites().len(), 2);
+        let created_id = created["result"]["id"].as_str().unwrap();
+        assert_eq!(network.list_invites(None).len(), 2);
+
+        // Remote invite list is scoped to the calling admin's own invites and omits joined until admitted.
+        let remote_list =
+            rpc_call(&mut admin_tx, &mut admin_rx, 11, "network.invite.list", serde_json::json!({})).await;
+        let remote_invites = remote_list["result"]["invites"].as_array().unwrap();
+        assert_eq!(remote_invites.len(), 1);
+        assert_eq!(remote_invites[0]["id"], created_id);
+        assert!(remote_invites[0].get("joined").is_none());
+
+        // Once the invite admits a member, remote invite list reports the exact joined key.
+        network.invites.lock().unwrap().get_mut(created_id).unwrap().joined_by = Some(guest_id);
+        let remote_list2 =
+            rpc_call(&mut admin_tx, &mut admin_rx, 12, "network.invite.list", serde_json::json!({})).await;
+        assert_eq!(remote_list2["result"]["invites"][0]["joined"], guest_id.to_string());
 
         // Remote cancel with no id only removes the caller's invites, never the host's own invite.
         let cancelled = rpc_call(&mut admin_tx, &mut admin_rx, 2, "network.invite.cancel", serde_json::json!({})).await;
         assert_eq!(cancelled["result"]["cancelled"], 1);
-        assert_eq!(network.list_invites().len(), 1);
-        assert_eq!(network.list_invites()[0].id, host_local.id);
+        assert_eq!(network.list_invites(None).len(), 1);
+        assert_eq!(network.list_invites(None)[0].id, host_local.id);
 
         // Remote cancel targeting the host-local invite id is also a no-op.
         let cancel_host = rpc_call(
@@ -1043,16 +1058,18 @@ mod tests {
         )
         .await;
         assert_eq!(cancel_host["result"]["cancelled"], 0);
-        assert_eq!(network.list_invites().len(), 1);
+        assert_eq!(network.list_invites(None).len(), 1);
 
-        // 2. Adjacent network.* methods remain denied even for a live admin peer.
-        let list = rpc_call(&mut admin_tx, &mut admin_rx, 5, "network.invite.list", serde_json::json!({})).await;
-        assert_eq!(list["error"]["data"]["kind"], "denied");
+        // 2. Other network.* methods remain denied even for a live admin peer.
+        let leave = rpc_call(&mut admin_tx, &mut admin_rx, 5, "network.leave", serde_json::json!({})).await;
+        assert_eq!(leave["error"]["data"]["kind"], "denied");
 
-        // 3. Non-admin peer (even with Everyone scope) is denied invite create/cancel.
+        // 3. Non-admin peer (even with Everyone scope) is denied invite create/list/cancel.
         let guest_create =
             rpc_call(&mut guest_tx, &mut guest_rx, 6, "network.invite.create", serde_json::json!({})).await;
         assert_eq!(guest_create["error"]["data"]["kind"], "denied");
+        let guest_list = rpc_call(&mut guest_tx, &mut guest_rx, 13, "network.invite.list", serde_json::json!({})).await;
+        assert_eq!(guest_list["error"]["data"]["kind"], "denied");
         let guest_cancel =
             rpc_call(&mut guest_tx, &mut guest_rx, 7, "network.invite.cancel", serde_json::json!({})).await;
         assert_eq!(guest_cancel["error"]["data"]["kind"], "denied");
@@ -1073,7 +1090,7 @@ mod tests {
             .err()
             .expect("demoted admin invite must be rejected");
         assert!(redeem_err.contains("no longer an active admin"), "unexpected err: {redeem_err}");
-        assert!(!network.list_invites().iter().any(|i| i.id == invite2_id));
+        assert!(!network.list_invites(None).iter().any(|i| i.id == invite2_id));
 
         let demoted = rpc_call(&mut admin_tx, &mut admin_rx, 9, "network.invite.create", serde_json::json!({})).await;
         assert_eq!(demoted["error"]["data"]["kind"], "denied");

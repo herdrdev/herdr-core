@@ -668,7 +668,7 @@ async fn handle(
     let call = api::Call { core, conn, peer, plain, can_wait: true };
     let params = crate::remote::from_peer(core, conn, request["params"].clone());
     let network = conn.is_some_and(|conn| conn.network);
-    let admin_invite = matches!(method, "network.invite.create" | "network.invite.cancel");
+    let admin_invite = matches!(method, "network.invite.create" | "network.invite.list" | "network.invite.cancel");
     let route = crate::remote::route(core, method, &params);
     let result = match route {
         _ if method == "network.reload" => match plain {

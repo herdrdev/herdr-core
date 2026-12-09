@@ -41,6 +41,7 @@ pub(crate) struct PendingInvite {
     pub expires_at_policy: Option<u64>,
     pub invite_expires_at: u64,
     pub reserved_by: Option<EndpointId>,
+    pub joined_by: Option<EndpointId>,
     pub hidden: bool,
     pub requested_by: Option<EndpointId>,
 }
@@ -65,6 +66,8 @@ pub struct PendingInviteSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_policy: Option<u64>,
     pub invite_expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined: Option<String>,
 }
 
 impl PendingInvite {
@@ -76,6 +79,7 @@ impl PendingInvite {
             outbound: format_scope_short(&self.outbound),
             expires_at_policy: self.expires_at_policy,
             invite_expires_at: self.invite_expires_at,
+            joined: self.joined_by.map(|k| k.to_string()),
         }
     }
 }
@@ -122,6 +126,7 @@ impl Network {
             expires_at_policy: req.expires_at,
             invite_expires_at,
             reserved_by: None,
+            joined_by: None,
             hidden: req.hidden,
             requested_by: req.requested_by,
         };
@@ -129,9 +134,13 @@ impl Network {
         Ok(PendingInvite { join_token, ..stored })
     }
 
-    pub(crate) fn list_invites(&self) -> Vec<PendingInviteSummary> {
+    pub(crate) fn list_invites(&self, requested_by: Option<EndpointId>) -> Vec<PendingInviteSummary> {
         let invites = self.live_invites(chain::clock());
-        let mut out: Vec<PendingInviteSummary> = invites.values().map(PendingInvite::summary).collect();
+        let mut out: Vec<PendingInviteSummary> = invites
+            .values()
+            .filter(|inv| requested_by.is_none() || inv.requested_by == requested_by)
+            .map(PendingInvite::summary)
+            .collect();
         out.sort_by(|a, b| a.invite_expires_at.cmp(&b.invite_expires_at).then_with(|| a.id.cmp(&b.id)));
         out
     }
