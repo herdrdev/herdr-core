@@ -483,6 +483,33 @@ fn a_machine_reached_through_any_command_works_like_one_over_ssh() {
     s.json(&["machine", "rm", "box"]);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_connection_command_that_exits_early_is_reaped_while_its_line_lasts() {
+    let rohan = Session::new();
+    let s = Session::new();
+    let (_, command) = fake_ssh(&s, &[("rohan", &rohan)]);
+    // The command hands the line to a process of its own and exits at once
+    // (fd 3: a background job's stdin would be /dev/null).
+    let via = format!("exec 3<&0; f() {{ {command} rohan \"$@\" <&3 3<&- & }}; f");
+    s.json(&["machine", "add", "--via", &via, "--name", "box", "--temp"]);
+    let core = s.json(&["server", "status"])["pid"].as_i64().unwrap();
+    let zombies = || {
+        let children = std::fs::read_to_string(format!("/proc/{core}/task/{core}/children")).unwrap_or_default();
+        children
+            .split_whitespace()
+            .filter(|pid| {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z')
+            })
+            .count()
+    };
+    wait_until("connected", || s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(zombies(), 0, "the core reaps the command it started");
+    s.json(&["machine", "rm", "box"]);
+}
+
 #[test]
 fn a_login_banner_does_not_get_in_the_way() {
     let rohan = Session::new();

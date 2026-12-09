@@ -504,6 +504,9 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     }
     core.changed.notify_waiters();
     tokio::spawn(reattach(core.clone(), m.clone(), line.clone()));
+    // Waited on while the line lasts: a connection command may hand the line
+    // to a process of its own and exit, and an exit nobody waits for stays a zombie.
+    let child = d.child.take().map(|mut child| tokio::spawn(async move { child.wait().await }));
     let network = d.network.is_some();
     let refresh = refresh_status(core, m, &line, Duration::from_secs(if network { 300 } else { 3 }));
     tokio::pin!(refresh);
@@ -676,9 +679,10 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
         });
     }
     // Killed, not waited for: a Mac core once never heard the old ssh had
-    // died and stayed "connecting" for good. It is reaped in the background.
-    if let Some(mut child) = d.child {
-        let _ = child.start_kill();
+    // died and stayed "connecting" for good. Dropping it kills it, and it is
+    // reaped in the background.
+    if let Some(child) = child {
+        child.abort();
     }
     if let Some(peer) = &d.network {
         peer.finish();
