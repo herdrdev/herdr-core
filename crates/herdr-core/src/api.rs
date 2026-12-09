@@ -78,7 +78,7 @@ methods! { Ctx<'_>;
         errors ["unsupported_generation", "denied"];
     "server.status" => server_status, Empty => StatusResult,
         "This core's identity, version, pid, uptime, holder and terminal counts.",
-        errors [];
+        errors ["unavailable", "internal"];
     "server.stop" => server_stop, Empty => StopResult,
         "Stop the core and its programs. Kept terminals remain pending and get new shells when the core next starts.",
         errors [];
@@ -244,6 +244,7 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
 }
 
 async fn server_status(core: Ctx<'_>, _: Empty) -> Result<StatusResult, RpcError> {
+    let installed_by = status_installed_by(crate::client::installed_by).await?;
     let (keeps_running_after_logout, logout_linger_user) = crate::platform::logout_linger();
     let st = core.lock();
     let live = st.reg.terminals.values().filter(|t| t.is_live()).count();
@@ -271,10 +272,53 @@ async fn server_status(core: Ctx<'_>, _: Empty) -> Result<StatusResult, RpcError
         holders,
         live,
         finished: st.reg.terminals.len() - live,
-        installed_by: crate::client::installed_by().map(String::from),
+        installed_by,
         keeps_running_after_logout,
         logout_linger_user,
     })
+}
+
+async fn status_installed_by(
+    probe: impl FnOnce() -> Option<&'static str> + Send + 'static,
+) -> Result<Option<String>, RpcError> {
+    static PROBE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let permit = PROBE.acquire().await.map_err(|e| RpcError::internal(e.to_string()))?;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        // A detached thread keeps a stuck permission check from delaying runtime shutdown.
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = send.send(probe());
+                drop(permit);
+            })
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        receive.await.map(|manager| manager.map(String::from)).map_err(|e| RpcError::internal(e.to_string()))
+    })
+    .await
+    .map_err(|_| RpcError::new("unavailable", "installation permission check timed out", "retry hc server status"))?
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_stalled_install_check_times_out_without_starting_another_probe() {
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let first = tokio::spawn(status_installed_by(move || {
+        started.send(()).unwrap();
+        blocked.recv().unwrap();
+        Some("homebrew")
+    }));
+    entered.await.unwrap();
+    tokio::time::pause();
+
+    let second = status_installed_by(|| panic!("the first probe is still running"));
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(first.unwrap().unwrap_err().kind, "unavailable");
+    assert_eq!(second.unwrap_err().kind, "unavailable");
+
+    release.send(()).unwrap();
+    tokio::time::resume();
+    assert_eq!(status_installed_by(|| Some("homebrew")).await.unwrap().as_deref(), Some("homebrew"));
 }
 
 async fn server_stop(core: Ctx<'_>, _: Empty) -> Result<StopResult, RpcError> {
