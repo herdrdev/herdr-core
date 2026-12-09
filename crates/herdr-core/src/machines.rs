@@ -10,14 +10,6 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-mod home;
-pub(crate) use home::{
-    UNIX_FIND_HC, fetch_home_invite, join_over_ssh, looks_like_windows_shell_error, parse_stderr_json_error,
-    probe_home_ready, redact_invite_secret,
-};
-#[cfg(test)]
-use home::{build_windows_hc_cmd, format_ssh_invite_error, parse_ssh_invite_output, redact_secret};
-
 #[derive(Serialize, Deserialize, JsonSchema, Clone)]
 pub struct Machine {
     /// What this core calls it: `rohan` in `rohan/t7`.
@@ -49,8 +41,8 @@ pub struct Machine {
 }
 
 impl Machine {
-    pub fn is_home(&self) -> bool {
-        !self.via && crate::home::is_target(&self.target)
+    pub fn is_network(&self) -> bool {
+        !self.via && crate::network::is_target(&self.target)
     }
 
     pub fn reach(&self) -> Reach<'_> {
@@ -58,8 +50,8 @@ impl Machine {
     }
 }
 
-pub(crate) fn update_hint(name: &str, home: bool) -> String {
-    if home { "run `hc update` on that machine".into() } else { format!("hc machine update {name}") }
+pub(crate) fn update_hint(name: &str, network: bool) -> String {
+    if network { "run `hc update` on that machine".into() } else { format!("hc machine update {name}") }
 }
 
 /// How hc gets there: `ssh <target> <line>`, or `<target> <line>` (`via`).
@@ -115,7 +107,7 @@ pub fn unknown(machines: &[Machine], name: &str) -> crate::rpc::RpcError {
 }
 
 pub fn save(state: &Path, machines: &[Machine]) {
-    let ssh: Vec<_> = machines.iter().filter(|m| !m.is_home()).collect();
+    let ssh: Vec<_> = machines.iter().filter(|m| !m.is_network()).collect();
     let bytes = serde_json::to_vec_pretty(&ssh).expect("machines serialize");
     if let Err(e) = crate::paths::write_atomic(&state.join("machines.json"), &bytes) {
         let _ = writeln!(io::stderr(), "core: cannot save machines: {e}");
@@ -173,8 +165,8 @@ pub fn check_target(to: Reach) -> Result<(), RpcError> {
         return crate::platform::check_via(target)
             .map_err(|e| RpcError::invalid_params(format!("bad command {target:?}: {e}")));
     }
-    if crate::home::is_target(target) {
-        return Err(RpcError::invalid_params("Home machines are added by invitation"));
+    if crate::network::is_target(target) {
+        return Err(RpcError::invalid_params("network machines are added by invitation"));
     }
     if target.is_empty() || target.starts_with('-') || target.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(RpcError::invalid_params(format!("bad ssh target {target:?}")));
@@ -315,7 +307,7 @@ pub struct Dialed {
     pub stdout: BufReader<Reader>,
     pub stderr: Option<tokio::process::ChildStderr>,
     pub hello: Value,
-    pub(crate) home: Option<crate::home::Peer>,
+    pub(crate) network: Option<crate::network::Peer>,
 }
 
 pub(crate) type Reader = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
@@ -440,7 +432,7 @@ async fn dial_once(
             stdout: lines,
             stderr: Some(stderr),
             hello: reply["result"].clone(),
-            home: None,
+            network: None,
         }),
     }
 }
@@ -705,52 +697,5 @@ mod tests {
                 "cmd /d /c \"if exist {WINDOWS_HC} ({WINDOWS_HC} connect --session s1) else (echo {NOT_HERE} 1>&2 & exit /b 127)\""
             )
         );
-    }
-
-    #[test]
-    fn ssh_invite_parsing_skips_banner_and_distinguishes_ssh_vs_remote_errors() {
-        let token = parse_ssh_invite_output("vps", "Welcome to vps!\n{\"token\":\"herdr-home/0:abc\"}\n").unwrap();
-        assert_eq!(token, "herdr-home/0:abc");
-        assert!(parse_ssh_invite_output("vps", "not json").is_err());
-
-        let ssh_fail =
-            format_ssh_invite_error("vps", Some(255), "ssh: connect to host vps port 22: Connection refused\n");
-        assert!(ssh_fail.contains(
-            "could not fetch an invite from vps over ssh (ssh: connect to host vps port 22: Connection refused)"
-        ));
-        assert!(ssh_fail.contains("run 'hc home invite' on the Home and paste the code into 'hc join'"));
-
-        let remote_hc = format_ssh_invite_error(
-            "vps",
-            Some(1),
-            "{\"error\":{\"kind\":\"home\",\"message\":\"no Home runs here; start one with hc home init\"}}\n",
-        );
-        assert_eq!(remote_hc, "vps: no Home runs here; start one with hc home init");
-
-        let no_hc = format_ssh_invite_error("vps", Some(127), "hc: command not found\n");
-        assert_eq!(no_hc, "vps: hc: command not found");
-
-        assert!(looks_like_windows_shell_error(Some(1), "'sh' is not recognized as an internal or external command\n"));
-        assert!(looks_like_windows_shell_error(
-            Some(1),
-            "sh : The term 'sh' is not recognized (CommandNotFoundException)\n"
-        ));
-        assert!(!looks_like_windows_shell_error(Some(255), "'sh' is not recognized\n"));
-        assert!(!looks_like_windows_shell_error(Some(127), "hc: command not found\n"));
-        assert!(!looks_like_windows_shell_error(Some(1), "{\"error\":{\"message\":\"is not recognized\"}}\n"));
-    }
-
-    #[test]
-    fn windows_join_redacts_invite_secrets() {
-        let win = build_windows_hc_cmd("--json join --name box1");
-        assert_eq!(win.matches('"').count(), 2, "must have only outer quotes for PowerShell compatibility: {win}");
-        assert!(!win.contains("--session"), "hc join has no --session flag: {win}");
-        assert!(win.contains("--json join --name box1"), "{win}");
-
-        let redacted =
-            redact_secret("echoed herdr-home/0:abc and secret123 in stderr", "herdr-home/0:abc", Some("secret123"));
-        assert!(!redacted.contains("herdr-home/0:abc"));
-        assert!(!redacted.contains("secret123"));
-        assert_eq!(redacted, "echoed <redacted-invite> and <redacted-invite> in stderr");
     }
 }

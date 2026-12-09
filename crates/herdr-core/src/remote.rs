@@ -38,7 +38,7 @@ mod route;
 mod run;
 mod viewers;
 pub use peers::Peer;
-pub(crate) use peers::forget_home_peers;
+pub(crate) use peers::forget_network_peers;
 use peers::save_peers;
 pub use route::*;
 use route::{deadline_for, line, line_lost, localize_in, map_addresses};
@@ -230,19 +230,34 @@ pub enum LineState {
 pub struct MachineView {
     #[serde(flatten)]
     pub machine: Machine,
-    /// This machine is enrolled in the Home.
+    /// This machine is a member of your network.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub home: bool,
-    /// connecting, connected, needs_login or unreachable.
+    pub network: bool,
+    /// connecting, connected, needs_login, needs_update, unreachable, blocked or inbound_only.
     pub state: String,
     /// Since when it is not connected (ms since the epoch).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
-    /// When this local SSH entry hides a Home member with the same core id, that member's name.
+    /// When this local SSH entry hides a network member with the same core id, that member's name.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub shadows_home: Option<String>,
+    pub shadows_network: Option<String>,
+    /// Member public key (hex), for network devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Whether this network member is an admin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<bool>,
+    /// Inbound access scope, for network devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound: Option<String>,
+    /// Outbound access scope, for network devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<String>,
+    /// Member expiry (Unix seconds), for temporary network devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 pub fn view(st: &State, m: &Machine) -> MachineView {
@@ -253,11 +268,45 @@ pub fn view(st: &State, m: &Machine) -> MachineView {
         Some(LineState::NeedsUpdate { since_ms }) => ("needs_update", Some(*since_ms), None),
         Some(LineState::Unreachable { since_ms, why }) => ("unreachable", Some(*since_ms), Some(why.clone())),
     };
-    MachineView { machine: m.clone(), home: m.is_home(), state: state.into(), since_ms, why, shadows_home: None }
+    MachineView {
+        machine: m.clone(),
+        network: m.is_network(),
+        state: state.into(),
+        since_ms,
+        why,
+        shadows_network: None,
+        key: None,
+        admin: None,
+        inbound: None,
+        outbound: None,
+        expires_at: None,
+    }
+}
+
+const NETWORK_RECONNECT_MAX: Duration = Duration::from_secs(300);
+const NETWORK_RECONNECT_JITTER_MS: u64 = 60_000;
+const NETWORK_FALLBACK_INTERVAL: u32 = 6;
+
+fn reconnect_max_override() -> Option<Duration> {
+    std::env::var("HC_RECONNECT_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis)
 }
 
 fn reconnect_max() -> Duration {
-    Duration::from_millis(std::env::var("HC_RECONNECT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(30_000))
+    reconnect_max_override().unwrap_or(Duration::from_secs(30))
+}
+
+fn next_network_backoff(current: Duration) -> Duration {
+    if let Some(cap) = reconnect_max_override() {
+        return (current * 2).min(cap);
+    }
+    let next = (current * 4).min(NETWORK_RECONNECT_MAX);
+    if next >= NETWORK_RECONNECT_MAX {
+        let mut b = [0u8; 8];
+        let _ = aws_lc_rs::rand::fill(&mut b);
+        next + Duration::from_millis(u64::from_le_bytes(b) % NETWORK_RECONNECT_JITTER_MS)
+    } else {
+        next
+    }
 }
 
 /// Keeps the line to every added machine up.
@@ -299,11 +348,25 @@ pub fn forget(core: &Core, st: &mut State, id: &str) {
     }
 }
 
-async fn supervise(core: Arc<Core>, id: String) {
+async fn supervise(core: Arc<Core>, mut id: String) {
     let mut backoff = Duration::from_millis(250);
     let mut login_backoff = Duration::ZERO;
+    let mut attempt = 0u32;
+    let mut net_target: Option<String> = None;
     loop {
-        let Some(m) = core.lock().machines.iter().find(|m| m.id == id).cloned() else { return };
+        let Some(mut m) = core
+            .lock()
+            .machines
+            .iter()
+            .find(|m| m.id == id || net_target.as_deref().is_some_and(|t| m.target == t))
+            .cloned()
+        else {
+            return;
+        };
+        id.clone_from(&m.id);
+        if m.is_network() {
+            net_target = Some(m.target.clone());
+        }
         let down = |st: &mut State, why: String| {
             let since_ms = match st.lines.get(&id) {
                 Some(
@@ -313,28 +376,51 @@ async fn supervise(core: Arc<Core>, id: String) {
                 ) => *since_ms,
                 _ => now_ms(),
             };
+            let unchanged = match (st.lines.get(&id), why.as_str()) {
+                (Some(LineState::NeedsLogin { .. }), "needs_login")
+                | (Some(LineState::NeedsUpdate { .. }), "needs_update") => true,
+                (Some(LineState::Unreachable { why: prev, .. }), cur) => prev == cur,
+                _ => false,
+            };
             let state = match why.as_str() {
                 "needs_login" => LineState::NeedsLogin { since_ms },
                 "needs_update" => LineState::NeedsUpdate { since_ms },
                 _ => LineState::Unreachable { since_ms, why },
             };
             st.lines.insert(id.clone(), state);
-            core.changed.notify_waiters();
+            if !unchanged {
+                core.changed.notify_waiters();
+            }
         };
         let hello = json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::FEATURES});
-        let dialed = if m.is_home() {
-            match core.home() {
-                Some(home) => home.dial(&core, &m, hello).await,
-                None => Err(RpcError::new("unavailable", "Home is unavailable", "see core.log")),
+        let network_before_dial = m.is_network().then(|| core.network()).flatten();
+        let wake_token = network_before_dial.as_ref().map_or((None, 0), |n| n.peer_link_token(&m.target));
+        let allow_fallback =
+            attempt == 0 || (backoff >= NETWORK_RECONNECT_MAX && attempt.is_multiple_of(NETWORK_FALLBACK_INTERVAL));
+        let dialed = if m.is_network() {
+            match &network_before_dial {
+                Some(network) => network.dial(&core, &m, hello, allow_fallback).await,
+                None => Err(RpcError::new("unavailable", "network is unavailable", "see core.log")),
             }
         } else {
             crate::machines::dial(&core.paths, m.reach(), m.session.as_deref(), hello).await
         };
         match dialed {
-            Ok(d) if d.hello["core"]["id"] != m.id.as_str() => {
+            Ok(d) if !m.is_network() && d.hello["core"]["id"] != m.id.as_str() => {
                 down(&mut core.lock(), format!("a different core answers there ({})", d.hello["core"]["id"]));
             }
             Ok(d) => {
+                // `network.dial` already verified the peer's QUIC-authenticated EndpointId and migrated `m.id`.
+                if m.is_network()
+                    && let Some(real_id) = d.hello["core"]["id"].as_str()
+                    && real_id != id
+                {
+                    id = real_id.to_string();
+                    m.id = id.clone();
+                    if let Some(host) = d.hello["core"]["name"].as_str() {
+                        m.host = host.to_string();
+                    }
+                }
                 backoff = Duration::from_millis(250);
                 login_backoff = Duration::ZERO;
                 // It may have been updated since it was added.
@@ -343,11 +429,12 @@ async fn supervise(core: Arc<Core>, id: String) {
                     if let Some(saved) = st.machines.iter_mut().find(|x| x.id == id) {
                         saved.version = v.into();
                     }
-                    if d.home.is_none() {
+                    if d.network.is_none() {
                         crate::machines::save(&core.paths.state, &st.machines);
                     }
                 }
                 hold(&core, &m, d).await;
+                attempt = 0;
                 // Dial again at once: most drops are a restart there. Calls meanwhile
                 // wait for that dial instead of failing; only a failed one is "down".
                 core.lock().lines.insert(id.clone(), LineState::Connecting);
@@ -369,18 +456,24 @@ async fn supervise(core: Arc<Core>, id: String) {
             Err(e) if e.kind == "incompatible" => down(&mut core.lock(), "needs_update".into()),
             Err(e) => down(&mut core.lock(), e.message),
         }
-        let home = m.is_home().then(|| core.home()).flatten();
+        let network = m.is_network().then(|| core.network()).flatten();
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {
-                backoff = (backoff * 2).min(reconnect_max());
+                if m.is_network() {
+                    backoff = next_network_backoff(backoff);
+                    attempt = attempt.wrapping_add(1).max(1);
+                } else {
+                    backoff = (backoff * 2).min(reconnect_max());
+                }
             }
             _ = async {
-                match &home {
-                    Some(home) => home.wait_for_peer_link(&m.target).await,
+                match &network {
+                    Some(network) => network.wait_for_peer_link(&m.target, wake_token).await,
                     None => std::future::pending::<()>().await,
                 }
             } => {
                 backoff = Duration::from_millis(250);
+                attempt = 0;
             }
         }
     }
@@ -411,8 +504,8 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     }
     core.changed.notify_waiters();
     tokio::spawn(reattach(core.clone(), m.clone(), line.clone()));
-    let home = d.home.is_some();
-    let refresh = refresh_status(core, m, &line, Duration::from_secs(if home { 300 } else { 3 }));
+    let network = d.network.is_some();
+    let refresh = refresh_status(core, m, &line, Duration::from_secs(if network { 300 } else { 3 }));
     tokio::pin!(refresh);
     // Everything that happens there, to keep its mirror here and tell subscribers.
     let id = line.next.fetch_add(1, Ordering::Relaxed);
@@ -439,7 +532,7 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     let mut stdout = heard.watch(&mut d.stdout);
     let mut inflight = crate::server::Inflight::default();
     let call_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CALLBACK_TASKS));
-    let closed = crate::home::peer_closed(d.home.as_ref());
+    let closed = crate::network::peer_closed(d.network.as_ref());
     tokio::pin!(closed);
     loop {
         let (channel, kind, payload) = tokio::select! {
@@ -450,12 +543,12 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
             },
             () = line.retired.notified() => break,
             () = &mut closed => break,
-            () = heard.silent_for(silence), if !home => {
+            () = heard.silent_for(silence), if !network => {
                 let _ = writeln!(io::stderr(), "core: {} sent nothing for {} s: line given up", m.name, silence.as_secs());
                 break;
             }
         };
-        if d.home.as_ref().is_some_and(|peer| !peer.trusted()) {
+        if d.network.as_ref().is_some_and(|peer| !peer.trusted()) {
             break;
         }
         match (channel, kind) {
@@ -477,15 +570,15 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                         inflight.cancel(Some(&id));
                     }
                     Some(_) => {
-                        let restricted = d.home.as_ref().is_some_and(crate::home::Peer::remote_outbound_off);
-                        let grant = d.home.as_ref().map_or_else(|| m.id.clone(), crate::home::Peer::grant_key);
-                        let peer = d.home.clone();
+                        let restricted = d.network.as_ref().is_some_and(crate::network::Peer::restricted);
+                        let grant = d.network.as_ref().map_or_else(|| m.id.clone(), crate::network::Peer::grant_key);
+                        let peer = d.network.clone();
                         let (core, m, line) = (core.clone(), m.clone(), line.clone());
-                        if home && message["method"] == "notes" {
+                        if network && message["method"] == "notes" {
                             from_machine(core, m, line, message, grant, restricted, peer).await;
                             continue;
                         }
-                        let permit = if !home {
+                        let permit = if !network {
                             None
                         } else if let Ok(permit) = call_slots.clone().try_acquire_owned() {
                             Some(permit)
@@ -498,12 +591,12 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                             }
                             continue;
                         };
-                        let home = d.home.as_ref().map(crate::home::Peer::closed);
+                        let peer_closed = d.network.as_ref().map(crate::network::Peer::closed);
                         inflight.spawn(message, |message| async move {
                             let _permit = permit;
                             let work = from_machine(core, m, line, message, grant, restricted, peer);
-                            if let Some(home) = home {
-                                tokio::select! { biased; () = home => {}, () = work => {} }
+                            if let Some(peer_closed) = peer_closed {
+                                tokio::select! { biased; () = peer_closed => {}, () = work => {} }
                             } else {
                                 work.await;
                             }
@@ -587,7 +680,7 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     if let Some(mut child) = d.child {
         let _ = child.start_kill();
     }
-    if let Some(peer) = &d.home {
+    if let Some(peer) = &d.network {
         peer.finish();
     }
 }
@@ -643,7 +736,7 @@ fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
     let mut fresh = std::collections::BTreeMap::new();
     let mut total_bytes = 0usize;
     for t in terminals {
-        if m.is_home() && fresh.len() >= MAX_MIRROR_TERMINALS {
+        if m.is_network() && fresh.len() >= MAX_MIRROR_TERMINALS {
             break;
         }
         if !t.is_object() {
@@ -658,7 +751,7 @@ fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
         let mut t = localize_in(core, &st, &name, &[], t);
         t["address"] = address.clone().into();
         let entry_bytes = json_bytes(&t);
-        if m.is_home() && total_bytes.saturating_add(entry_bytes) > MAX_MIRROR_TOTAL_BYTES {
+        if m.is_network() && total_bytes.saturating_add(entry_bytes) > MAX_MIRROR_TOTAL_BYTES {
             break;
         }
         total_bytes += entry_bytes;
@@ -704,7 +797,7 @@ pub fn rename_mirror(core: &Core, st: &mut State, id: &str, old: &str, new: &str
 fn mirror_events(core: &Core, m: &Machine, line: &Line, payload: &[u8]) -> bool {
     let lines: Vec<Vec<u8>> = {
         let mut mirror = lock(&line.mirror);
-        if m.is_home() && mirror.2.len().saturating_add(payload.len()) > MAX_MIRROR_LINE_BYTES {
+        if m.is_network() && mirror.2.len().saturating_add(payload.len()) > MAX_MIRROR_LINE_BYTES {
             mirror.2.clear();
             return false;
         }
@@ -756,14 +849,14 @@ fn mirror_event(core: &Core, m: &Machine, p: Value) {
                 if !data.is_object() {
                     return;
                 }
-                if m.is_home() && !mirror.contains_key(&address) && mirror.len() >= MAX_MIRROR_TERMINALS {
+                if m.is_network() && !mirror.contains_key(&address) && mirror.len() >= MAX_MIRROR_TERMINALS {
                     return;
                 }
                 data["address"] = address.clone().into();
                 let prev_bytes = mirror.get(&address).map_or(0, json_bytes);
                 let add_bytes = json_bytes(&data);
                 let next = used_bytes.saturating_sub(prev_bytes).saturating_add(add_bytes);
-                if m.is_home() && next > MAX_MIRROR_TOTAL_BYTES {
+                if m.is_network() && next > MAX_MIRROR_TOTAL_BYTES {
                     return;
                 }
                 mirror.insert(address.clone(), data.clone());
@@ -786,7 +879,7 @@ fn mirror_event(core: &Core, m: &Machine, p: Value) {
                 let mut updated = was.clone();
                 apply(&mut updated, &kind, &data);
                 let next = used_bytes.saturating_sub(prev_bytes).saturating_add(json_bytes(&updated));
-                if m.is_home() && next > MAX_MIRROR_TOTAL_BYTES {
+                if m.is_network() && next > MAX_MIRROR_TOTAL_BYTES {
                     return;
                 }
                 *record = updated.clone();
@@ -832,9 +925,9 @@ const CALLS_BACK: &[&str] = &["terminal.send", "terminal.get", "terminal.read", 
 
 /// A call or a note from a machine we dialed. It reaches only terminals here
 /// that started work there: adding a machine gives it no say over the rest.
-/// When `restricted` (outbound off on a Home member), only `terminal.send` to
-/// its parent terminal (without `--force`) and automatic child `notes` are
-/// allowed; everything else is refused.
+/// When `restricted` (reverse direction not allowed on a network member), only
+/// `terminal.send` to its parent terminal (without `--force`) and automatic
+/// child `notes` are allowed; everything else is refused.
 async fn from_machine(
     core: Arc<Core>,
     m: Machine,
@@ -842,7 +935,7 @@ async fn from_machine(
     message: Value,
     grant: String,
     restricted: bool,
-    peer: Option<crate::home::Peer>,
+    peer: Option<crate::network::Peer>,
 ) {
     let method = message["method"].as_str().unwrap_or_default();
     let mut params = message["params"].clone();
@@ -858,9 +951,10 @@ async fn from_machine(
             if st.reg.terminals.get(&id).is_none_or(|t| !t.afar.contains(&grant)) {
                 return;
             }
-            if m.is_home()
+            if m.is_network()
                 && st.afar_notes.get(&id).is_some_and(|q| {
-                    q.iter().filter(|note| note.grant.starts_with("home:")).count() >= MAX_AFAR_NOTES_PER_PARENT
+                    q.iter().filter(|note| note.grant.starts_with(crate::network::TARGET)).count()
+                        >= MAX_AFAR_NOTES_PER_PARENT
                 })
             {
                 return;
@@ -869,7 +963,7 @@ async fn from_machine(
             let seq = st.next_note_seq;
             st.afar_notes.entry(id).or_default().push(crate::notes::AfarNote {
                 seq,
-                text: if m.is_home() { cap_utf8(text, MAX_AFAR_NOTE_BYTES) } else { text }.to_owned(),
+                text: if m.is_network() { cap_utf8(text, MAX_AFAR_NOTE_BYTES) } else { text }.to_owned(),
                 grant,
                 peer,
             });
@@ -883,7 +977,7 @@ async fn from_machine(
         None => Err(RpcError::new(
             "denied",
             if restricted {
-                format!("{} has outbound off and can only send to its parent terminal", m.name)
+                format!("{} has outbound restricted and can only send to its parent terminal", m.name)
             } else {
                 format!("{} may only reach the terminals here that started its own", m.name)
             },
@@ -891,7 +985,7 @@ async fn from_machine(
         )),
         Some(id) => {
             params["terminal"] = crate::terminals::address(id).into();
-            if m.is_home() && method == "terminal.wait" && !params["children"].is_null() {
+            if m.is_network() && method == "terminal.wait" && !params["children"].is_null() {
                 Err(RpcError::new("denied", "remote callbacks cannot wait on children", ""))
             } else if restricted && method == "terminal.send" && params["force"] == true {
                 Err(RpcError::new("denied", "remote callbacks cannot use --force", ""))
@@ -904,7 +998,7 @@ async fn from_machine(
             }
         }
     };
-    if !peer.as_ref().is_some_and(crate::home::Peer::is_ended)
+    if !peer.as_ref().is_some_and(crate::network::Peer::is_ended)
         && let Some(id) = message.get("id")
     {
         line.message(&crate::rpc::response(id.clone(), result));

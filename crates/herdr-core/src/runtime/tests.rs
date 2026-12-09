@@ -32,8 +32,8 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
         id
     };
     let viewer = Arc::new(crate::wire::Conn::default());
-    let channel = core
-        .attach(
+    let attach = || {
+        core.attach(
             &viewer,
             id,
             AttachRequest {
@@ -46,7 +46,9 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
                 resumed: false,
             },
         )
-        .unwrap();
+        .unwrap()
+    };
+    let channel = attach();
     while frames.try_recv().is_ok() {}
     let runtime = tokio::runtime::Handle::current();
     let baseline = runtime.metrics().num_alive_tasks();
@@ -93,10 +95,10 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
     core.output(&mut core.lock(), id, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
     core.viewer_input(&viewer, channel, b"\x1b_Gi=31;OK\x1b\\", true);
     core.output(&mut core.lock(), id, b"\x1b[c\x1b[6n\x1b[5n");
-    assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"\x1b[1;1R\x1b[0n"));
-    assert!(frames.try_recv().is_err(), "later DA1 cannot overtake a queued answer");
+    assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"\x1b[1;1R"));
+    assert!(frames.try_recv().is_err(), "later DA1 and 0n cannot overtake a queued answer");
     let held = core.lock().gates.get_mut(&id).unwrap().set_busy(false);
-    assert_eq!(held, b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22c");
+    assert_eq!(held, b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22c\x1b[0n");
     core.lock().gates.entry(id).or_default().set_busy(true);
     core.output(&mut core.lock(), id, probe);
     core.viewer_input(&viewer, channel, b"\x1b_Gi=31;OK\x1b\\", true);
@@ -124,6 +126,17 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
     }
     let held = core.lock().gates.get_mut(&id).unwrap().set_busy(false);
     assert_eq!(held, b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22c\x1b[?62;22c");
+
+    let channel = attach();
+    while frames.try_recv().is_ok() {}
+    core.lock().gates.entry(id).or_default().set_busy(true);
+    core.output(&mut core.lock(), id, b"\x1b_Gi=33,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[5n");
+    core.detach(&viewer, Some(channel));
+    while let Ok(frame) = frames.try_recv() {
+        assert_ne!(frame[0], proto::INPUT, "the replies released on detach must stay in order");
+    }
+    let held = core.lock().gates.get_mut(&id).unwrap().set_busy(false);
+    assert_eq!(held, b"\x1b[?62;22c\x1b[0n");
     timer.abort();
     let _ = timer.await;
     drop(core);
@@ -223,6 +236,42 @@ async fn handover_carries_held_replies_and_answers_including_final_holder_output
     );
     assert!(frames.try_recv().is_err(), "carried replies are delivered once");
     drop(successor);
+    remove_root(&root);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plain_status_reply_precedes_the_rest_of_a_key_batch() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let (core, root) = test_core();
+    let (writer, frames) = mpsc::channel();
+    let (bye, _) = mpsc::channel();
+    let id = {
+        let mut st = core.lock();
+        let id =
+            st.reg.create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0).unwrap();
+        st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
+        st.screens.insert(id, Screen::new(80, 24, 1 << 20));
+        st.holders.push(Link { writer, pid: 0, instance: "fake".into(), current: true, bye, bye_rx: None });
+        id
+    };
+    {
+        let names = ["x".into(), "z".into()];
+        let typing = core.keys(id, &names);
+        tokio::pin!(typing);
+        poll_fn(|cx| {
+            assert!(typing.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"x"));
+        core.output(&mut core.lock(), id, b"\x1b[5n");
+        typing.await.unwrap();
+        assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"\x1b[0n"));
+        assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"z"));
+    }
+    drop(core);
     remove_root(&root);
 }
 
