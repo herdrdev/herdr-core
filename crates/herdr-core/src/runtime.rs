@@ -134,6 +134,15 @@ pub struct Link {
     bye_rx: Option<mpsc::Receiver<()>>,
 }
 
+#[cfg(test)]
+impl Link {
+    pub(crate) fn fake(instance: &str) -> (Self, mpsc::Receiver<Vec<u8>>) {
+        let (writer, frames) = mpsc::channel();
+        let (bye, _) = mpsc::channel();
+        (Self { writer, pid: 0, instance: instance.into(), current: true, bye, bye_rx: None }, frames)
+    }
+}
+
 impl State {
     /// The holder that runs terminal `id`.
     pub fn link(&self, id: u32) -> Option<&Link> {

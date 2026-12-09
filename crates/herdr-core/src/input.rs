@@ -332,6 +332,7 @@ pub enum Step {
     Write(Vec<u8>),
     Pause(Duration),
     EndDraft(Vec<u8>),
+    Submit { bytes: Vec<u8>, force: bool, only_if: Option<String> },
 }
 
 pub(crate) fn env_ms(var: &str, default: u64) -> Duration {
@@ -362,6 +363,38 @@ fn working(t: &Terminal) -> bool {
 
 fn state_word(t: &Terminal) -> Option<String> {
     t.status.as_ref().map(|s| s.state.clone())
+}
+
+fn check_send_guard(id: u32, t: &Terminal, force: bool, only_if: Option<&str>, pasted: bool) -> Result<(), RpcError> {
+    let word = state_word(t);
+    let addr = crate::terminals::address(id);
+    if word.as_deref() == Some("blocked") && !force {
+        let kind = t.status.as_ref().and_then(|s| s.kind.as_deref()).unwrap_or("waiting");
+        let (message, hint) = if pasted {
+            (
+                format!("{addr} became blocked ({kind}) before submit"),
+                format!("text was pasted but not submitted; read its screen first (hc read {addr}), or --force"),
+            )
+        } else {
+            (
+                format!("{addr} is blocked ({kind})"),
+                format!("typing would answer its dialog; read its screen first (hc read {addr}), or --force"),
+            )
+        };
+        return Err(RpcError::new("blocked", message, hint));
+    }
+    if let Some(want) = only_if
+        && word.as_deref() != Some(want)
+    {
+        let current = word.as_deref().unwrap_or("silent");
+        let (message, hint) = if pasted {
+            (format!("{addr} became {current}, not {want}, before submit"), "text was pasted but not submitted")
+        } else {
+            (format!("{addr} is {current}, not {want}"), "nothing was typed")
+        };
+        return Err(RpcError::new("status_mismatch", message, hint));
+    }
+    Ok(())
 }
 
 /// A paste the way a terminal sends one: bracketed when the program asked.
@@ -491,6 +524,21 @@ impl Core {
                         link.input(id, &bytes);
                     }
                 }
+                Step::Submit { bytes, force, only_if } => {
+                    let st = self.lock();
+                    let t = st.reg.terminals.get(&id).filter(|t| t.is_live()).ok_or_else(|| {
+                        RpcError::new(
+                            "finished",
+                            format!("{} finished before submit", crate::terminals::address(id)),
+                            format!("text was pasted but not submitted; hc read {}", crate::terminals::address(id)),
+                        )
+                    })?;
+                    t.check_program()?;
+                    check_send_guard(id, t, force, only_if.as_deref(), true)?;
+                    if let Some(link) = st.link(id) {
+                        link.input(id, &bytes);
+                    }
+                }
                 Step::Pause(d) => tokio::time::sleep(d).await,
             }
         }
@@ -522,34 +570,8 @@ impl Core {
         self.settle(id).await?;
         let (status, turn, reported) = self
             .type_in(id, quiet(), true, |st, t| {
+                check_send_guard(id, t, force, only_if, false)?;
                 let word = state_word(t);
-                if word.as_deref() == Some("blocked") && !force {
-                    return Err(RpcError::new(
-                        "blocked",
-                        format!(
-                            "{} is blocked ({})",
-                            crate::terminals::address(id),
-                            t.status.as_ref().and_then(|s| s.kind.as_deref()).unwrap_or("waiting")
-                        ),
-                        format!(
-                            "typing would answer its dialog; read its screen first (hc read {}), or --force",
-                            crate::terminals::address(id)
-                        ),
-                    ));
-                }
-                if let Some(want) = only_if
-                    && word.as_deref() != Some(want)
-                {
-                    return Err(RpcError::new(
-                        "status_mismatch",
-                        format!(
-                            "{} is {}, not {want}",
-                            crate::terminals::address(id),
-                            word.as_deref().unwrap_or("silent")
-                        ),
-                        "nothing was typed",
-                    ));
-                }
                 let screen = st.screens.get(&id).expect("live terminal has a screen");
                 // A template may say how its agent submits (default: Enter after 200 ms).
                 let submit = match &t.submit {
@@ -559,7 +581,11 @@ impl Core {
                 let gap = t.paste_gap_ms.map_or(PASTE_GAP, Duration::from_millis);
                 let bytes = paste(screen.dec_mode(2004), text);
                 let paste = if first_task { Step::FirstTask(bytes) } else { Step::Write(bytes) };
-                let steps = vec![paste, Step::Pause(gap), Step::Write(submit)];
+                let steps = vec![
+                    paste,
+                    Step::Pause(gap),
+                    Step::Submit { bytes: submit, force, only_if: only_if.map(str::to_owned) },
+                ];
                 Ok(((word, t.turn, t.reported), steps))
             })
             .await?;
