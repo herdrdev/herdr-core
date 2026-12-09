@@ -5,6 +5,7 @@
     <key>CFBundleName</key><string>Herdr Core</string>
     <key>CFBundleDisplayName</key><string>Herdr Core</string>
     <key>CFBundleExecutable</key><string>herdr-core</string>
+    <key>CFBundleIconFile</key><string>HerdrCore</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>LSUIElement</key><true/>
     <key>CFBundleVersion</key><string>@VERSION@</string>
