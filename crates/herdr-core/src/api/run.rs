@@ -27,7 +27,7 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
             p.env.insert(pager.into(), "cat".into());
         }
     }
-    let started = start(core, p, template).await?;
+    let (started, removal) = start(core, p, template).await?;
     let id = started.id();
     let first_message = match first.filter(|text| !text.is_empty()) {
         Some(text) => Some(core.first_message(id, quiet_ready, &text, caller.as_deref()).await),
@@ -40,24 +40,32 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
             core.save(&st);
         }
     }
-    let (wait, output) = match timeout {
-        None => (None, None),
+    let waited = match timeout {
+        None => Ok((None, None)),
         Some(timeout) => {
             // A template's task: wait for the turn it started, not the idle before it.
             let after_turn = first_message.as_ref().and_then(|f| f.turn);
-            let r = watch(core, caller.clone(), id, WaitSpec { output: None, timeout, after_turn }).await;
-            let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
-            let read = ReadParams {
-                terminal: crate::terminals::address(id),
-                caller: None,
-                lines: if full_screen { 0 } else { FINISHED_LINES },
-            };
-            let text = tail(terminal_read(core, read).await.map(|r| r.text).unwrap_or_default(), id);
-            has_seen(core, caller.as_deref(), id);
-            (Some(r), Some(text))
+            let spec = WaitSpec { output: None, timeout, after_turn };
+            tokio::select! {
+                biased;
+                () = crate::server::request_cancelled() => Err(crate::server::cancelled()),
+                r = watch(core, caller.clone(), id, spec) => {
+                    let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
+                    let read = ReadParams {
+                        terminal: crate::terminals::address(id),
+                        caller: None,
+                        lines: if full_screen { 0 } else { FINISHED_LINES },
+                    };
+                    let text = tail(terminal_read(core, read).await.map(|r| r.text).unwrap_or_default(), id);
+                    has_seen(core, caller.as_deref(), id);
+                    Ok((Some(r), Some(text)))
+                }
+            }
         }
     };
+    drop(removal);
     core.flush_saved().await?;
+    let (wait, output) = waited?;
     Ok(RunResult { terminal: Public(started), first_message, wait, output })
 }
 
@@ -88,11 +96,26 @@ pub(crate) fn not_stopping(st: &crate::runtime::State) -> Result<(), RpcError> {
     }
 }
 
-pub(super) async fn start(
-    core: &Arc<Core>,
+struct RemoveAfterRun<'a> {
+    core: &'a Core,
+    id: u32,
+}
+
+impl Drop for RemoveAfterRun<'_> {
+    fn drop(&mut self) {
+        let mut st = self.core.lock();
+        st.waited_removals.remove(&self.id);
+        if st.reg.terminals.get(&self.id).is_some_and(|t| !t.is_live()) {
+            self.core.remove(&mut st, self.id);
+        }
+    }
+}
+
+async fn start<'a>(
+    core: &'a Arc<Core>,
     p: RunParams,
     template: Option<crate::templates::Template>,
-) -> Result<Terminal, RpcError> {
+) -> Result<(Terminal, Option<RemoveAfterRun<'a>>), RpcError> {
     not_stopping(&core.lock())?;
     core.ensure_holder().await.map_err(|e| {
         RpcError::new(
@@ -111,13 +134,7 @@ pub(super) async fn start(
     let from_afar = p.caller.as_deref().is_some_and(|c| c.contains('/'));
     let cwd = crate::exec::folder(p.cwd.as_deref(), from_afar);
     let env = child_env(crate::platform::program_env().await, p.env.clone());
-    let identity = format!(
-        "{} {}",
-        env.get("TERM_PROGRAM").map_or("", String::as_str),
-        env.get("TERM_PROGRAM_VERSION").map_or("", String::as_str)
-    )
-    .trim()
-    .to_string();
+    let identity = terminal_identity(&env);
     // Set once, at start: an explicit parent, else the calling terminal.
     let parent = match (&p.parent, &p.caller) {
         (Some(parent), _) => Some(crate::terminals::address(resolve(core, parent)?)),
@@ -175,18 +192,22 @@ pub(super) async fn start(
         terminal.holder = Some(instance);
         let (tx, rx) = tokio::sync::oneshot::channel();
         st.pending.insert(id, tx);
+        if p.wait && p.rm {
+            st.waited_removals.insert(id);
+        }
         let spawn = proto::Spawn { argv: p.argv, env, cwd, cols, rows };
         // Queue the snapshot before spawning; the next start kills any unrecorded spawn.
         core.save(&st);
         st.link(id).expect("assigned holder").send(&proto::json_frame(proto::SPAWN, id, &spawn));
         (id, rx)
     };
+    let removal = if p.wait && p.rm { Some(RemoveAfterRun { core, id }) } else { None };
     let spawn_ms = std::env::var("HC_SPAWN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
     let spawned = tokio::time::timeout(Duration::from_millis(spawn_ms), rx).await;
     let mut st = core.lock();
     match spawned {
         // As it was when it started: with --rm it may already be gone.
-        Ok(Ok(Ok(started))) => Ok(started),
+        Ok(Ok(Ok(started))) => Ok((started, removal)),
         other => {
             st.pending.remove(&id);
             let keep = st.reg.terminals.get(&id).is_some_and(|t| {
@@ -231,18 +252,31 @@ pub(crate) fn terminal_env(
     (env, scope)
 }
 
+pub(crate) fn terminal_identity(env: &BTreeMap<String, String>) -> String {
+    format!(
+        "{} {}",
+        env.get("TERM_PROGRAM").map_or("", String::as_str),
+        env.get("TERM_PROGRAM_VERSION").map_or("", String::as_str)
+    )
+    .trim()
+    .to_string()
+}
+
 /// The core's environment with its own terminal identity and explicit client overrides.
 pub(crate) fn child_env(base: BTreeMap<String, String>, extra: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let identity_key =
+        |key: &str| IDENTITY_VARS.iter().copied().find(|name| crate::platform::environment_key_eq(key.as_ref(), name));
     let mut env: BTreeMap<String, String> = base
         .into_iter()
         .filter(|(k, _)| {
-            !IDENTITY_VARS.contains(&k.as_str())
+            identity_key(k).is_none()
                 && !["HC_TERMINAL_ID", crate::sweep::VAR, crate::sweep::RUNTIME].contains(&k.as_str())
         })
         .collect();
     env.insert("TERM".into(), "xterm-256color".into());
     env.insert("COLORTERM".into(), "truecolor".into());
     env.insert("TERM_PROGRAM".into(), "ghostty".into());
+    let extra = extra.into_iter().map(|(key, value)| (identity_key(&key).map_or(key, str::to_owned), value)).collect();
     crate::platform::merge_env(&mut env, extra);
     env.retain(|key, _| !crate::platform::resume_env(key.as_ref()));
     if let Ok(session) = std::env::var("HC_SESSION") {
@@ -255,11 +289,29 @@ pub(crate) fn child_env(base: BTreeMap<String, String>, extra: BTreeMap<String, 
         env.insert("TERM_PROGRAM".into(), "ghostty".into());
         env.remove("TERM_PROGRAM_VERSION"); // the version belonged to whatever we replaced
     }
+    if env.get("TERM_PROGRAM").is_some_and(|p| p == "ghostty") {
+        env.entry("TERM_PROGRAM_VERSION".into()).or_insert_with(|| ghostty_vt::VERSION.into());
+    }
     env
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn child_env_replaces_herdr_and_preserves_an_explicit_empty_ghostty_version() {
+        let (program, version) = if cfg!(windows) {
+            ("term_program", "term_program_version")
+        } else {
+            ("TERM_PROGRAM", "TERM_PROGRAM_VERSION")
+        };
+        for (name, requested, expected) in [("herdr", "0.9.3", ghostty_vt::VERSION), ("ghostty", "", "")] {
+            let overrides = [(program.into(), name.into()), (version.into(), requested.into())].into();
+            let env = super::child_env(Default::default(), overrides);
+            assert_eq!(env["TERM_PROGRAM"], "ghostty");
+            assert_eq!(env["TERM_PROGRAM_VERSION"], expected);
+        }
+    }
+
     #[test]
     fn client_environment_cannot_override_the_resume_token() {
         let mut overrides = std::collections::BTreeMap::from([(crate::resume::TOKEN.into(), "client".into())]);

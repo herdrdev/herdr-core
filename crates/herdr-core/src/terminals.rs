@@ -213,6 +213,9 @@ pub struct Registry {
     pub next_id: u32,
     /// The holder these terminals run under.
     pub holder: Option<String>,
+    /// Last observed holder PIDs, retained for startup loss diagnostics.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub holder_pids: BTreeMap<String, u32>,
     pub terminals: BTreeMap<u32, Terminal>,
     /// Viewer drafts saved only for planned handover; older cores ignore this field.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

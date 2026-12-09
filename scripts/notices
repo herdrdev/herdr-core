@@ -6,7 +6,7 @@ out=crates/herdr-core/THIRD-PARTY-NOTICES
 work=$(mktemp -d "${TMPDIR:-/var/tmp}/hc-notices.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 cargo metadata --format-version 1 --locked >"$work/metadata"
-jq -r '.packages[] | select(.source != null) | "\(.name) \(.version)\t\(.license)\t\(.manifest_path)"' "$work/metadata" | sort >"$work/crates"
+jq -r '.packages[] | select(.source != null) | "\(.name) \(.version)\t\(.license)\t\(.manifest_path)"' "$work/metadata" | LC_ALL=C sort >"$work/crates"
 {
     echo "hc (herdr-core) is Apache-2.0. It includes the software below."
     echo "Not all components are used on every platform. See distribution/notices/README.md in the source."
@@ -23,12 +23,16 @@ jq -r '.packages[] | select(.source != null) | "\(.name) \(.version)\t\(.license
         printf '\n==== %s (%s)\n\n' "$crate" "$license"
         find "$dir" -maxdepth 1 -type f \( -iname 'license*' -o -iname 'notice*' -o -iname 'copying*' \) | LC_ALL=C sort >"$work/licenses"
         if [ ! -s "$work/licenses" ]; then
-            echo "error: $crate has no license text; add an explicit notice before shipping" >&2
-            exit 1
+            fallback="distribution/notices/registry/$crate.txt"
+            if [ ! -s "$fallback" ]; then
+                echo "error: $crate has no license text; add an explicit notice before shipping" >&2
+                exit 1
+            fi
+            printf '%s\n' "$fallback" >"$work/licenses"
         fi
         while IFS= read -r file; do
             printf '\n--- %s\n\n' "$(basename "$file")"
-            tr -d '\r' <"$file"
+            sed 's/[[:space:]]*$//' "$file"
         done <"$work/licenses"
     done <"$work/crates"
 } >"$work/notices"

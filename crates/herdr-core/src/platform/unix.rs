@@ -8,6 +8,30 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 
+pub(super) fn account() -> Option<(std::ffi::OsString, std::ffi::OsString)> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    // getpwuid_r keeps status requests from sharing libc's buffer.
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer = vec![0u8; 16384];
+    let mut result = std::ptr::null_mut();
+    let error = unsafe {
+        libc::getpwuid_r(libc::getuid(), entry.as_mut_ptr(), buffer.as_mut_ptr().cast(), buffer.len(), &mut result)
+    };
+    if error != 0 || result.is_null() {
+        return None;
+    }
+    let entry = unsafe { entry.assume_init() };
+    let field = |pointer: *const libc::c_char| {
+        if pointer.is_null() {
+            OsString::new()
+        } else {
+            OsString::from_vec(unsafe { std::ffi::CStr::from_ptr(pointer) }.to_bytes().to_vec())
+        }
+    };
+    Some((field(entry.pw_name), field(entry.pw_shell)))
+}
+
 pub fn check_via(_target: &str) -> io::Result<()> {
     Ok(())
 }
@@ -22,11 +46,15 @@ pub fn via_command(target: &str, line: &str) -> io::Result<Command> {
     Ok(cmd)
 }
 
-// --- Connections -----------------------------------------------------------
+#[path = "unix_ipc.rs"]
+mod ipc;
+#[path = "unix_tcp.rs"]
+mod tcp;
 
-/// A connection to a core or a holder (blocking).
-pub type Stream = std::os::unix::net::UnixStream;
-pub type Listener = std::os::unix::net::UnixListener;
+pub use ipc::{
+    AsyncListener, AsyncRead, AsyncWrite, BoundListener, Listener, Stream, connect, listen, read_connect_reply,
+    remove_endpoint, reply_closed,
+};
 
 /// Replacing a binary needs write and search permission on its folder, not
 /// write permission on the binary itself.
@@ -36,55 +64,6 @@ pub fn can_replace(path: &Path) -> bool {
         return false;
     };
     unsafe { libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
-}
-
-pub fn connect(path: &Path) -> io::Result<Stream> {
-    Stream::connect(path)
-}
-
-/// Stdin EOF can still owe replies; a lost stdout reader cannot receive them.
-pub fn read_connect_reply(mut stream: &Stream, output: &File, buf: &mut [u8]) -> io::Result<usize> {
-    if buf.is_empty() {
-        return Ok(0);
-    }
-    let mut fds = [
-        libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-        // Darwin needs these events explicitly to report a pipe's closed reader.
-        libc::pollfd { fd: output.as_raw_fd(), events: libc::POLLHUP | libc::POLLERR, revents: 0 },
-    ];
-    let mut half_closed = false;
-    loop {
-        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, if half_closed { 25 } else { -1 }) } < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        if half_closed || fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-            // A socket HUP on Darwin can be only SHUT_WR: the caller still reads.
-            if unsafe { libc::send(output.as_raw_fd(), std::ptr::null(), 0, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) }
-                < 0
-            {
-                let error = io::Error::last_os_error();
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::ENOTSOCK | libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN | libc::EBADF)
-                ) {
-                    return Ok(0);
-                }
-                if !matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
-                    return Err(error);
-                }
-            }
-            // Do not spin on a persistent HUP; probe the reply side as reply_closed does.
-            half_closed = true;
-            fds[1].fd = -1;
-        }
-        if fds[0].revents != 0 {
-            return stream.read(buf);
-        }
-    }
 }
 
 pub fn may_autostart(_explicit: bool) -> Result<(), crate::rpc::RpcError> {
@@ -106,62 +85,11 @@ pub fn merge_env(
     env.extend(extra);
 }
 
-pub fn listen(path: &Path) -> io::Result<Listener> {
-    Listener::bind(path)
-}
-
-pub type AsyncRead = tokio::net::unix::OwnedReadHalf;
-pub type AsyncWrite = tokio::net::unix::OwnedWriteHalf;
-
-/// Read EOF can be a caller's SHUT_WR: probe the reply side without sending bytes.
-pub async fn reply_closed(read: &AsyncRead) {
-    loop {
-        let result = unsafe {
-            libc::send(read.as_ref().as_raw_fd(), std::ptr::null(), 0, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
-        };
-        if result < 0
-            && matches!(
-                io::Error::last_os_error().raw_os_error(),
-                Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN)
-            )
-        {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-}
-
-/// The core's socket for clients.
-pub struct AsyncListener(tokio::net::UnixListener);
-
-impl AsyncListener {
-    /// Bind before the runtime runs (the core binds, then adopts, then serves).
-    pub fn bind(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
-        let _ = std::fs::remove_file(path);
-        let listener = std::os::unix::net::UnixListener::bind(path)?;
-        listener.set_nonblocking(true)?;
-        Ok(listener)
-    }
-
-    pub fn serve(bound: std::os::unix::net::UnixListener) -> io::Result<AsyncListener> {
-        Ok(AsyncListener(tokio::net::UnixListener::from_std(bound)?))
-    }
-
-    pub async fn accept(&mut self) -> io::Result<(AsyncRead, AsyncWrite)> {
-        let (stream, _) = self.0.accept().await?;
-        Ok(stream.into_split())
-    }
-}
-
-pub fn remove_endpoint(path: &Path) {
-    let _ = std::fs::remove_file(path);
-}
-
 // --- Files -----------------------------------------------------------------
 
 /// Default homes for state and config (XDG_STATE_HOME / XDG_CONFIG_HOME win).
 pub fn data_dirs() -> (PathBuf, PathBuf) {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+    let home = std::env::home_dir().unwrap_or_else(|| "/".into());
     (home.join(".local/state"), home.join(".config"))
 }
 
@@ -182,10 +110,33 @@ pub fn endpoints(state: &Path) -> (PathBuf, String) {
     (run.map_or_else(|| state.to_path_buf(), |run| run.join("herdr-core")), String::new())
 }
 
-/// A directory only this user can enter.
+pub(crate) fn open_secret_temp(path: &Path) -> io::Result<File> {
+    open_state_temp(path)
+}
+
+/// A directory only this user can enter (creates with 0700 without altering an existing dir's mode).
 pub fn private_dir(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+/// A directory only this user can enter, tightening an existing directory back to 0700 and refusing symlinks.
+pub fn tighten_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink state directory"));
+    }
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a directory"));
+    }
+    if meta.mode() & 0o7777 != 0o700 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// A new file only this user can read or write, even in an existing directory.
@@ -299,12 +250,35 @@ mod nofile_tests {
         assert_eq!(nofile_soft_limit(16384, 32768), 16384);
         assert_eq!(nofile_soft_limit(256, 256), 256);
     }
+
+    #[test]
+    fn tighten_private_dir_tightens_existing_dir_and_refuses_symlink() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("herdr-private-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let loose = root.join("state");
+        std::fs::create_dir_all(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        tighten_private_dir(&loose).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&loose).unwrap().mode() & 0o7777, 0o700);
+
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&loose, &link).unwrap();
+        assert!(tighten_private_dir(&link).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 /// Starts `cmd` in its own session (ending the terminal it was started from
 /// won't end it), stdin/stdout to /dev/null, stderr to `log`.
-pub fn spawn_detached(mut cmd: Command, log: std::fs::File) -> io::Result<()> {
+pub fn spawn_detached(mut cmd: Command, log: std::fs::File, clean: bool) -> io::Result<()> {
     use std::process::Stdio;
+    if clean {
+        // Retain explicit unsets until the service adapters have had their chance.
+        let vars: Vec<_> =
+            cmd.get_envs().filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned()))).collect();
+        cmd.env_clear().envs(vars);
+    }
     #[cfg(target_os = "macos")]
     cmd.env_remove("XPC_FLAGS");
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
@@ -480,7 +454,7 @@ mod tests {
     #[test]
     fn a_display_whose_server_is_gone_is_not_handed_out() {
         let sockets = dir("x11");
-        let listener = Listener::bind(sockets.join("X1")).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(sockets.join("X1")).unwrap();
         assert!(display_is_live(":1", &sockets));
         assert!(display_is_live(":1.0", &sockets));
         assert!(display_is_live("unix:1", &sockets));
@@ -508,7 +482,7 @@ mod tests {
         let sockets = dir("abstract-x11");
         let path = sockets.join("X1");
         let address = std::os::unix::net::SocketAddr::from_abstract_name(path.as_os_str().as_bytes()).unwrap();
-        let listener = Listener::bind_addr(&address).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind_addr(&address).unwrap();
         assert!(!path.exists());
         assert!(display_is_live(":1", &sockets));
         assert!(display_is_live("unix:1.0", &sockets));
@@ -522,9 +496,9 @@ mod tests {
     fn a_full_listener_backlog_does_not_block_or_remove_a_display() {
         let runtime = dir("full-backlog");
         let path = runtime.join("wayland-0");
-        let listener = Listener::bind(&path).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
-        let _queued = Stream::connect(&path).unwrap();
+        let _queued = std::os::unix::net::UnixStream::connect(&path).unwrap();
         assert!(socket_is_live(&path, false));
         assert!(wayland_is_live("wayland-0", Some(&runtime)));
         std::fs::remove_dir_all(&runtime).unwrap();
@@ -554,8 +528,8 @@ mod tests {
         use std::os::fd::AsRawFd;
         let runtime = dir("forked-wayland");
         let path = runtime.join("wayland-0");
-        let listener = Listener::bind(&path).unwrap();
-        let (release, wait) = Stream::pair().unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (release, wait) = std::os::unix::net::UnixStream::pair().unwrap();
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
@@ -582,7 +556,7 @@ mod tests {
         let runtime = dir("wayland");
         let path = runtime.join("wayland-0");
         assert!(!wayland_is_live("wayland-0", Some(&runtime)));
-        let listener = Listener::bind(&path).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         assert!(wayland_is_live("wayland-0", Some(&runtime)));
         assert!(wayland_is_live(path.to_str().unwrap(), None));
         assert!(wayland_is_live(path.to_str().unwrap(), Some(Path::new("/nonexistent"))));
@@ -716,13 +690,39 @@ pub fn boot_id() -> io::Result<Option<String>> {
     }
 }
 
+/// The executable path of a running process, when the OS can report it.
+pub fn process_exe(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut buf = [0u8; 4096];
+        let len = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if len <= 0 {
+            return None;
+        }
+        let len = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+    }
+}
+
+/// Default user-level install locations (never PATH).
+pub fn default_install_candidates() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME") else { return Vec::new() };
+    let dir = PathBuf::from(home).join(".local/bin");
+    vec![dir.join("herdr-core"), dir.join("hc")]
+}
+
 // --- Terminals -------------------------------------------------------------
 
 /// A program on its own terminal.
 pub struct Pty {
     master: File,
-    stop: Stream,
-    _stop_sender: Stream,
+    stop: std::os::unix::net::UnixStream,
+    _stop_sender: std::os::unix::net::UnixStream,
     signaled_foreground: AtomicI32,
 }
 
@@ -730,7 +730,7 @@ pub struct Pty {
 /// detached program keeps its slave open.
 pub struct PtyIo {
     master: File,
-    stop: Stream,
+    stop: std::os::unix::net::UnixStream,
 }
 
 impl PtyIo {
@@ -809,7 +809,7 @@ pub fn spawn_pty(
     if flags < 0 || unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    let (stop, stop_sender) = Stream::pair()?;
+    let (stop, stop_sender) = std::os::unix::net::UnixStream::pair()?;
     let mut cmd = Command::new(program);
     cmd.args(&argv[1..])
         .env_clear()

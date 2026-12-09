@@ -17,6 +17,10 @@
             "description": "True only when the entire path sends RESIZE before replacement paints.\nFalse or absent means the observer must track size changes separately.",
             "type": "boolean"
           },
+          "size_control": {
+            "description": "The entire attach path supports ordered SIZE_CONTROL (kind 7).",
+            "type": "boolean"
+          },
           "terminal": {
             "$ref": "#/components/schemas/Terminal"
           }
@@ -25,7 +29,8 @@
           "channel",
           "terminal",
           "resize_notifications",
-          "automatic_input"
+          "automatic_input",
+          "size_control"
         ],
         "type": "object"
       },
@@ -481,7 +486,7 @@
             "type": "array"
           },
           "terminals": {
-            "description": "This machine's terminals, then each connected machine's (`machine/t7`).",
+            "description": "The requested machine's terminals (`machine/t7`), or this machine's\nterminals followed by each connected machine's.",
             "items": {
               "$ref": "#/components/schemas/Terminal"
             },
@@ -604,6 +609,22 @@
       "MachineView": {
         "description": "A machine as `machine ls` and `ls` show it: its profile and its line now.",
         "properties": {
+          "admin": {
+            "description": "Whether this network member is an admin.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "description": "Member expiry (Unix seconds), for temporary network devices.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "host": {
             "description": "What that core calls itself (its hostname).",
             "type": "string"
@@ -612,11 +633,25 @@
             "description": "The other core's permanent id.",
             "type": "string"
           },
+          "inbound": {
+            "description": "Inbound access scope, for network devices.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "keeps_running_after_logout": {
             "default": null,
             "description": "Last observed systemd logout protection; null for old or unsupported cores.",
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "key": {
+            "description": "Member public key (hex), for network devices.",
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -632,8 +667,26 @@
             "description": "What this core calls it: `rohan` in `rohan/t7`.",
             "type": "string"
           },
+          "network": {
+            "description": "This machine is a member of your network.",
+            "type": "boolean"
+          },
+          "outbound": {
+            "description": "Outbound access scope, for network devices.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "session": {
             "description": "The hc session there (null: its default).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shadows_network": {
+            "description": "When this local SSH entry hides a network member with the same core id, that member's name.",
             "type": [
               "string",
               "null"
@@ -649,7 +702,7 @@
             ]
           },
           "state": {
-            "description": "connecting, connected, needs_login or unreachable.",
+            "description": "connecting, connected, needs_login, needs_update, unreachable, blocked or inbound_only.",
             "type": "string"
           },
           "target": {
@@ -684,6 +737,404 @@
           "host",
           "version",
           "state"
+        ],
+        "type": "object"
+      },
+      "NetworkAccessResult": {
+        "properties": {
+          "admin": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "inbound": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "outbound": {
+            "type": "string"
+          },
+          "rev": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "key",
+          "name",
+          "admin",
+          "inbound",
+          "outbound",
+          "rev"
+        ],
+        "type": "object"
+      },
+      "NetworkBlockResult": {
+        "properties": {
+          "blocked": {
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "blocked"
+        ],
+        "type": "object"
+      },
+      "NetworkBlockedMember": {
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "NetworkInviteCancelResult": {
+        "properties": {
+          "cancelled": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "cancelled"
+        ],
+        "type": "object"
+      },
+      "NetworkInviteListResult": {
+        "properties": {
+          "invites": {
+            "items": {
+              "$ref": "#/components/schemas/PendingInviteSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "invites"
+        ],
+        "type": "object"
+      },
+      "NetworkInviteResult": {
+        "properties": {
+          "admin": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "os_warning": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "token",
+          "admin",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "NetworkLeaveResult": {
+        "properties": {
+          "left": {
+            "type": "boolean"
+          },
+          "network_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "own_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "left"
+        ],
+        "type": "object"
+      },
+      "NetworkMemberView": {
+        "properties": {
+          "admin": {
+            "type": "boolean"
+          },
+          "blocked": {
+            "type": "boolean"
+          },
+          "core_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "inbound": {
+            "type": "string"
+          },
+          "is_self": {
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "outbound": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "fingerprint",
+          "name",
+          "admin",
+          "is_self",
+          "blocked",
+          "inbound",
+          "outbound"
+        ],
+        "type": "object"
+      },
+      "NetworkRelaysResult": {
+        "properties": {
+          "relays": {
+            "items": {
+              "$ref": "#/components/schemas/RelayEndpointView"
+            },
+            "type": "array"
+          },
+          "rev": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "relays",
+          "rev"
+        ],
+        "type": "object"
+      },
+      "NetworkShadowedMember": {
+        "properties": {
+          "machine": {
+            "type": "string"
+          },
+          "member": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "member",
+          "machine"
+        ],
+        "type": "object"
+      },
+      "NetworkStatusResult": {
+        "properties": {
+          "admin": {
+            "default": false,
+            "type": "boolean"
+          },
+          "blocked": {
+            "items": {
+              "$ref": "#/components/schemas/NetworkBlockedMember"
+            },
+            "type": "array"
+          },
+          "cloud_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "equivocated": {
+            "default": false,
+            "type": "boolean"
+          },
+          "fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "joined": {
+            "type": "boolean"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/NetworkMemberView"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "network_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "own_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "own_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "relays": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rev": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "shadowed": {
+            "items": {
+              "$ref": "#/components/schemas/NetworkShadowedMember"
+            },
+            "type": "array"
+          },
+          "sync_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sync_state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ticket_exp": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "joined"
+        ],
+        "type": "object"
+      },
+      "PendingInviteSummary": {
+        "properties": {
+          "admin": {
+            "type": "boolean"
+          },
+          "expires_at_policy": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "inbound": {
+            "type": "string"
+          },
+          "invite_expires_at": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "outbound": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "admin",
+          "inbound",
+          "outbound",
+          "invite_expires_at"
         ],
         "type": "object"
       },
@@ -745,7 +1196,7 @@
             "type": "string"
           },
           "why": {
-            "description": "Why only the screen: \"working\", \"blocked\" or \"error\" (a full-screen app\nis not scrolled in these states).",
+            "description": "Why it is incomplete. Only the screen: \"working\", \"blocked\" or \"error\"\n(a full-screen app is not scrolled in these states). Stitched: \"gap\" (it\nscrolled past blank rows taller than the screen, like a picture; text on\nboth sides is there, rows in between may be missing) or \"unaligned\" (it\nlost its place; what it read before that is there).",
             "type": [
               "string",
               "null"
@@ -756,6 +1207,32 @@
           "text",
           "complete",
           "how"
+        ],
+        "type": "object"
+      },
+      "RelayEndpointView": {
+        "properties": {
+          "ca_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "qad_port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
         ],
         "type": "object"
       },
@@ -1560,7 +2037,7 @@
       "name": "Apache-2.0"
     },
     "title": "herdr-core",
-    "version": "0.1.22"
+    "version": "0.1.23"
   },
   "methods": [
     {
@@ -1572,6 +2049,13 @@
             "kind": "unsupported_generation"
           },
           "message": "unsupported_generation"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "hello",
@@ -1714,6 +2198,303 @@
       }
     },
     {
+      "description": "This core's network membership, relays, sync state, members, and local blocks.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "network.status",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetworkStatusResult"
+        }
+      }
+    },
+    {
+      "description": "Forget this core's local network credentials and disconnect network peers. Local terminals keep running.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "network.leave",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetworkLeaveResult"
+        }
+      }
+    },
+    {
+      "description": "Create a 10-minute single-use invitation for another device to join this network.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "conflict"
+          },
+          "message": "conflict"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "network.invite.create",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "admin",
+          "required": false,
+          "schema": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "name": "hidden",
+          "required": false,
+          "schema": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "inbound",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "name": "outbound",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "name": "ttl",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetworkInviteResult"
+        }
+      }
+    },
+    {
+      "description": "List active pending invitations held by this admin core.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "network.invite.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetworkInviteListResult"
+        }
+      }
+    },
+    {
+      "description": "Cancel one pending invitation by id prefix, or all pending invitations.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "network.invite.cancel",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Pending invite id or prefix; omit to cancel all pending invites.",
+          "name": "id",
+          "required": false,
+          "schema": {
+            "description": "Pending invite id or prefix; omit to cancel all pending invites.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetworkInviteCancelResult"
+        }
+      }
+    },
+    {
+      "description": "Update the self-hosted relay endpoint for this network.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "network.relays",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Optional one-time claim token when migrating to a newly provisioned self-hosted relay.",
+          "name": "claim_token",
+          "required": false,
+          "schema": {
+            "description": "Optional one-time claim token when migrating to a newly provisioned self-hosted relay.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "New self-hosted relay endpoint list.",
+          "name": "relays",
+          "required": true,
+          "schema": {
+            "description": "New self-hosted relay endpoint list.",
+            "items": {
+              "$ref": "#/components/schemas/RelayEndpointView"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetworkRelaysResult"
+        }
+      }
+    },
+    {
       "description": "Start a program in a new terminal; or, when argv[0] names a template, start its command and send its body plus the rest of argv as the first message once the agent is ready. Returns once it runs (and the first message is sent or not).",
       "errors": [
         {
@@ -1771,6 +2552,13 @@
             "kind": "config"
           },
           "message": "config"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.run",
@@ -2024,8 +2812,44 @@
       }
     },
     {
-      "description": "Live terminals (all with `all`), optionally filtered by labels.",
-      "errors": [],
+      "description": "Live terminals (all with `all`), optionally filtered by labels or scoped to one machine.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
       "name": "terminal.list",
       "paramStructure": "by-name",
       "params": [
@@ -2050,6 +2874,18 @@
             "default": {},
             "description": "Only terminals carrying all of these labels (repeatable).",
             "type": "object"
+          }
+        },
+        {
+          "description": "List terminals on another machine (see `hc machine ls`).",
+          "name": "on",
+          "required": false,
+          "schema": {
+            "description": "List terminals on another machine (see `hc machine ls`).",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       ],
@@ -2076,6 +2912,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.get",
@@ -2133,6 +2976,13 @@
             "kind": "unavailable"
           },
           "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.kill",
@@ -2197,6 +3047,13 @@
             "kind": "unavailable"
           },
           "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.rm",
@@ -2254,6 +3111,13 @@
             "kind": "unavailable"
           },
           "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.keep",
@@ -2315,6 +3179,13 @@
             "kind": "unavailable"
           },
           "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.label",
@@ -2365,6 +3236,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.read",
@@ -2446,6 +3324,13 @@
             "kind": "needs_framed"
           },
           "message": "needs_framed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.attach",
@@ -2544,6 +3429,16 @@
           }
         },
         {
+          "description": "Understands ordered SIZE_CONTROL before paint and for live updates.",
+          "name": "size_control",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Understands ordered SIZE_CONTROL before paint and for live updates.",
+            "type": "boolean"
+          }
+        },
+        {
           "description": "The terminal: `t7`, a name, or `machine/t7`.",
           "name": "terminal",
           "required": true,
@@ -2625,6 +3520,13 @@
             "kind": "cancelled"
           },
           "message": "cancelled"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.send",
@@ -2761,6 +3663,13 @@
             "kind": "unavailable"
           },
           "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.wait",
@@ -2779,7 +3688,7 @@
           }
         },
         {
-          "description": "Wait on children instead: all = until none is working, any = next news or a message to you.\n\n`all`: until none of the children is working (one that hasn't reported\nyet counts as working). `any`: the parent's unseen news (a turn ended, it\nblocked, it hit an error, it exited), else the next child to stop working; for the parent\nitself, also a message typed into it while it worked (reason `message`).\nA child with a sent launch task counts as working until its turn advances\npast delivery, or it reports done, blocked, error, or exits. Startup idle\ndoes not complete that task in either mode. Without a launch task, idle\nstill counts as stopped.",
+          "description": "Wait on children. Use all until none is working, or any for news or a message to you.\n\n`all`: until none of the children is working (one that hasn't reported\nyet counts as working). `any`: the parent's unseen news (a turn ended, it\nblocked, it hit an error, it exited), else the next child to stop working.\nFor the parent itself, a message typed into it while it worked also ends the wait\n(reason `message`). With no news, message, or working child, `any` returns immediately.\nA child with a sent launch task counts as working until its turn advances\npast delivery, or it reports done, blocked, error, or exits. Startup idle\ndoes not complete that task in either mode. Without a launch task, idle\nstill counts as stopped.",
           "name": "children",
           "required": false,
           "schema": {
@@ -2791,7 +3700,7 @@
                 "type": "null"
               }
             ],
-            "description": "Wait on children instead: all = until none is working, any = next news or a message to you.\n\n`all`: until none of the children is working (one that hasn't reported\nyet counts as working). `any`: the parent's unseen news (a turn ended, it\nblocked, it hit an error, it exited), else the next child to stop working; for the parent\nitself, also a message typed into it while it worked (reason `message`).\nA child with a sent launch task counts as working until its turn advances\npast delivery, or it reports done, blocked, error, or exits. Startup idle\ndoes not complete that task in either mode. Without a launch task, idle\nstill counts as stopped."
+            "description": "Wait on children. Use all until none is working, or any for news or a message to you.\n\n`all`: until none of the children is working (one that hasn't reported\nyet counts as working). `any`: the parent's unseen news (a turn ended, it\nblocked, it hit an error, it exited), else the next child to stop working.\nFor the parent itself, a message typed into it while it worked also ends the wait\n(reason `message`). With no news, message, or working child, `any` returns immediately.\nA child with a sent launch task counts as working until its turn advances\npast delivery, or it reports done, blocked, error, or exits. Startup idle\ndoes not complete that task in either mode. Without a launch task, idle\nstill counts as stopped."
           }
         },
         {
@@ -2876,6 +3785,13 @@
             "kind": "invalid_params"
           },
           "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.keys",
@@ -2957,6 +3873,13 @@
             "kind": "invalid_params"
           },
           "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.interrupt",
@@ -3036,6 +3959,13 @@
             "kind": "internal"
           },
           "message": "internal"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "terminal.put",
@@ -3385,6 +4315,13 @@
             "kind": "needs_update"
           },
           "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "machine.exec",
@@ -3535,6 +4472,13 @@
             "kind": "needs_update"
           },
           "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "file.read",
@@ -3646,6 +4590,13 @@
             "kind": "needs_update"
           },
           "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "file.write",
@@ -3759,6 +4710,13 @@
             "kind": "needs_update"
           },
           "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "file.edit",
@@ -3847,6 +4805,13 @@
             "kind": "needs_update"
           },
           "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "doc.get",
@@ -3925,6 +4890,13 @@
             "kind": "needs_update"
           },
           "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "doc.set",
@@ -4097,6 +5069,13 @@
             "kind": "incompatible"
           },
           "message": "incompatible"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "machine.add",
@@ -4139,12 +5118,12 @@
           }
         },
         {
-          "description": "Mark it short-lived (a sandbox for a task), so clients can show it apart\nfrom machines that stay. hc treats it like any other; remove it with\n`hc machine rm`.",
+          "description": "Hide from interactive pickers and client sidebars (e.g. short-lived\nsandboxes). hc treats it like any other machine; remove it with\n`hc machine rm`.",
           "name": "temporary",
           "required": false,
           "schema": {
             "default": false,
-            "description": "Mark it short-lived (a sandbox for a task), so clients can show it apart\nfrom machines that stay. hc treats it like any other; remove it with\n`hc machine rm`.",
+            "description": "Hide from interactive pickers and client sidebars (e.g. short-lived\nsandboxes). hc treats it like any other machine; remove it with\n`hc machine rm`.",
             "type": "boolean"
           }
         },
@@ -4170,7 +5149,15 @@
     },
     {
       "description": "The machines this core has added.",
-      "errors": [],
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
       "name": "machine.list",
       "paramStructure": "by-name",
       "params": [],
@@ -4190,6 +5177,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "machine.connect",
@@ -4235,6 +5229,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
         }
       ],
       "name": "machine.rename",
@@ -4267,7 +5268,7 @@
       }
     },
     {
-      "description": "Forget a machine. Its terminals keep running there.",
+      "description": "Forget an SSH machine or revoke a network device (admins only). Its terminals keep running there.",
       "errors": [
         {
           "code": -32000,
@@ -4275,6 +5276,27 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
         }
       ],
       "name": "machine.rm",
@@ -4294,6 +5316,178 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/RemoveResult"
+        }
+      }
+    },
+    {
+      "description": "Update a network device's inbound/outbound scope, admin role, or expiry (admins only).",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "machine.access",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Promote or demote admin privileges (on|off).",
+          "name": "admin",
+          "required": false,
+          "schema": {
+            "description": "Promote or demote admin privileges (on|off).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Set a new expiry duration from now (e.g. 2h, 7d).",
+          "name": "extend",
+          "required": false,
+          "schema": {
+            "description": "Set a new expiry duration from now (e.g. 2h, 7d).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Who may connect to this device: everyone, nobody, or comma-separated names/keys.",
+          "name": "inbound",
+          "required": false,
+          "schema": {
+            "description": "Who may connect to this device: everyone, nobody, or comma-separated names/keys.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Network device name or key prefix.",
+          "name": "machine",
+          "required": true,
+          "schema": {
+            "description": "Network device name or key prefix.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Remove expiry so the device does not expire.",
+          "name": "no_expiry",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Remove expiry so the device does not expire.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Who this device may connect to: everyone, off, or comma-separated names/keys.",
+          "name": "outbound",
+          "required": false,
+          "schema": {
+            "description": "Who this device may connect to: everyone, off, or comma-separated names/keys.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetworkAccessResult"
+        }
+      }
+    },
+    {
+      "description": "Block or unblock a network device locally on this core.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "machine.block",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Network device name or key prefix.",
+          "name": "machine",
+          "required": true,
+          "schema": {
+            "description": "Network device name or key prefix.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Allow this device again under the network's access rules.",
+          "name": "off",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Allow this device again under the network's access rules.",
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetworkBlockResult"
         }
       }
     },

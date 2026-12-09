@@ -66,6 +66,34 @@ fn a_full_screen_agent_is_read_whole_and_left_where_it_was() {
 }
 
 #[test]
+fn a_picture_taller_than_the_screen_is_crossed_and_marked_as_a_gap() {
+    let s = session();
+    let t = app(&s, &["--lines", "40", "--picture", "30"]);
+    let r = read(&s, &t);
+    assert_eq!(
+        (r["how"].as_str(), r["complete"].as_bool(), r["why"].as_str()),
+        (Some("stitched"), Some(false), Some("gap"))
+    );
+    assert!(whole(r["text"].as_str().unwrap(), 40), "{}", r["text"]);
+    wait_until("view restored", || screen(&s, &t).contains("line 040"));
+    // Below the picture, nothing is missing.
+    let near = s.json(&["read", &t, "--lines", "5"]);
+    assert_eq!((near["complete"].as_bool(), near["why"].as_str()), (Some(true), None), "{near}");
+
+    // A half-drawn frame mid-picture, and a picture the read starts inside of.
+    for flags in [&["--loading"][..], &["--after", "0", "--scrollbar", "--still-status"]] {
+        let mut all = vec!["--lines", "20", "--picture", "30"];
+        all.extend_from_slice(flags);
+        let t = app(&s, &all);
+        let r = read(&s, &t);
+        assert_eq!((r["complete"].as_bool(), r["why"].as_str()), (Some(false), Some("gap")), "{flags:?}: {r}");
+        let text = r["text"].as_str().unwrap().lines().map(|l| l.trim_end_matches(['│', '┃'])).collect::<Vec<_>>();
+        assert!(whole(&text.join("\n"), 20), "{flags:?}: {}", r["text"]);
+        assert!(!r["text"].as_str().unwrap().contains("loading"), "{flags:?}: {}", r["text"]);
+    }
+}
+
+#[test]
 fn after_a_full_screen_agent_exits_its_history_is_never_called_complete() {
     let s = session();
     let t = app(&s, &["--lines", "50"]);

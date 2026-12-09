@@ -47,6 +47,31 @@ pub(super) fn up_to_date(paths: &Paths, release: &str, human: String) -> Result<
     Ok(out)
 }
 
+/// Finds a working installed `hc` when `--from` is the running binary itself:
+/// first the binary running this session's core, then the default user install
+/// directory (never grabbing unrelated binaries from PATH).
+fn find_installed_other_than(paths: &Paths, exclude: &std::path::Path) -> Option<(std::path::PathBuf, String)> {
+    let mut candidates = Vec::new();
+    if let Some(stream) = client::connect_existing(paths)
+        && let Ok(status) = client::call(&stream, "server.status", json!({}))
+        && let Some(pid) = status["pid"].as_u64().and_then(|p| u32::try_from(p).ok())
+        && let Some(exe) = crate::platform::process_exe(pid)
+    {
+        candidates.push(exe);
+    }
+    candidates.extend(crate::platform::default_install_candidates());
+    for candidate in candidates {
+        if let Ok(canon) = candidate.canonicalize()
+            && canon.is_file()
+            && canon != exclude
+            && let Some(version) = version_of(&canon)
+        {
+            return Some((canon, version));
+        }
+    }
+    None
+}
+
 /// Swaps the binary this hc runs from for `from`, then restarts the core
 /// the planned way: every terminal keeps running. One swap path, for people
 /// and for apps that bundle hc.
@@ -54,9 +79,21 @@ pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Resu
     let source = crate::platform::update_source(from);
     let from = source.as_path();
     let refused = |why: String, hint: &str| RpcError::new("refused", why, hint);
-    let dest = std::env::current_exe().and_then(|e| e.canonicalize()).map_err(|e| RpcError::internal(e.to_string()))?;
+    let exe = std::env::current_exe().and_then(|e| e.canonicalize()).map_err(|e| RpcError::internal(e.to_string()))?;
+    let from_canon = from.canonicalize().ok();
+    let (dest, dest_version) = if from_canon.as_deref() == Some(exe.as_path()) {
+        let (path, version) = find_installed_other_than(paths, &exe).ok_or_else(|| {
+            refused(
+                format!("{} is the --from source itself; refusing to replace it in place", exe.display()),
+                &format!("run your installed hc instead: hc update --from {}", from.display()),
+            )
+        })?;
+        (path, Some(version))
+    } else {
+        (exe.clone(), None)
+    };
     let shown = dest.display().to_string();
-    if let Some(manager) = client::installed_by() {
+    if let Some(manager) = client::installed_by_path(&dest) {
         let how = match manager {
             "homebrew" => "brew upgrade herdr-core",
             "nix" => "update it in your Nix configuration",
@@ -70,7 +107,7 @@ pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Resu
         };
         return Err(refused(format!("{shown} belongs to {manager}"), how));
     }
-    let was = format!("hc {}", env!("CARGO_PKG_VERSION"));
+    let was = dest_version.unwrap_or_else(|| format!("hc {}", env!("CARGO_PKG_VERSION")));
     let now = version_of(from).ok_or_else(|| refused(format!("{} is not a working hc", from.display()), ""))?;
     if older(&now, &was) && !force {
         return Err(refused(format!("{now} is older than this {was}"), "--force to go back anyway"));
@@ -91,14 +128,24 @@ pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Resu
         }
         None => false,
     };
-    let status = call(paths, "server.status", json!({}))?;
+    let status = if dest != exe {
+        let out = std::process::Command::new(&dest)
+            .args(["--json", "server", "restart"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        if !out.status.success() {
+            return Err(RpcError::internal(String::from_utf8_lossy(&out.stderr).trim().to_string()));
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| RpcError::internal(e.to_string()))?
+    } else {
+        call(paths, "server.status", json!({}))?
+    };
     let human = format!(
         "{shown}: {was} -> {now}; core running again (pid {}), terminals kept{}",
         status["pid"],
         crate::platform::privacy_upgrade_notice(&dest)
     );
-    Ok(Out {
-        json: json!({"path": shown, "was": was, "now": now, "restarted": restarted, "pid": status["pid"]}),
-        human,
-    })
+    let json = json!({"path": shown, "was": was, "now": now, "restarted": restarted, "pid": status["pid"]});
+    Ok(Out { json, human })
 }
