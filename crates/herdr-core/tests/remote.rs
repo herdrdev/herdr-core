@@ -4,6 +4,7 @@ mod common;
 
 use common::framed::Viewer;
 use common::*;
+use herdr_core::wire;
 use serde_json::{Value, json};
 
 /// A local core with `rohan` added (reconnects within 200 ms in tests).
@@ -715,17 +716,17 @@ fn attaching_to_a_terminal_on_another_machine() {
     let (rohan, s) = with_rohan();
     let t = run(&s, &["--on", "rohan", "sh", "-c", "echo ready; read l; echo got-$l; read l"]);
     let size = |s: &Session, t: &str| (get(s, t)["cols"].as_u64(), get(s, t)["rows"].as_u64());
-    let headless = size(&rohan, "t1");
 
     let mut v = Viewer::attach(&s, &t, 100, 30, json!({}));
     v.shows("ready");
     assert_eq!(size(&rohan, "t1"), (Some(100), Some(30)), "the viewer's size reaches the program there");
     v.typed(b"hi\r");
     v.shows("got-hi");
-    drop(v);
-    wait_until("rohan's viewer gone", || size(&rohan, "t1") == headless);
-
-    let mut v = Viewer::attach(&s, &t, 80, 24, json!({}));
+    v.conn.send(v.channel, wire::CLOSE, b"");
+    v.until("the relay closed", |v| v.closed.is_some());
+    let mut v = Viewer::attach(&s, &t, 80, 24, json!({"size_control": true, "resumed": true}));
+    v.shows("got-hi");
+    assert_eq!((v.leads, v.screen.size()), (Some(false), (100, 30)));
     v.typed(b"bye\r");
     v.until("the end", |v| v.closed.is_some());
 }
@@ -876,7 +877,7 @@ fn a_viewer_back_after_a_dropped_line_does_not_take_the_size() {
     std::fs::write(s.root.join("down"), "").unwrap();
     rohan.hc(&["server", "restart"]);
     wait_until("rohan unreachable", || s.json(&["machine", "ls"])["machines"][0]["state"] == "unreachable");
-    let here = Viewer::attach(&rohan, "t1", 80, 24, json!({}));
+    let mut here = Viewer::attach(&rohan, "t1", 80, 24, json!({}));
     assert_eq!(size("t1"), (80, 24));
     std::fs::remove_file(s.root.join("down")).unwrap();
     wait_until("rohan back", || s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
@@ -884,8 +885,11 @@ fn a_viewer_back_after_a_dropped_line_does_not_take_the_size() {
     away.shows("MARK-back"); // reattached there
     assert_eq!(size("t1"), (80, 24), "coming back is not activity");
 
-    drop(here);
-    wait_until("the one left leads, at its latest size", || size("t1") == (120, 40));
+    here.conn.send(here.channel, wire::CLOSE, b"");
+    here.until("the far-end viewer detached", |v| v.closed.is_some());
+    assert_eq!(size("t1"), (80, 24), "leaving keeps the last grid");
+    away.conn.send(away.channel, wire::FOCUS, &[1]);
+    wait_until("focus claims the preferred grid", || size("t1") == (120, 40));
 }
 
 #[test]

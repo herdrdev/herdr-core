@@ -482,9 +482,6 @@ fn plist(cmd: &Command, log: &Path, label: &str, socket: &Path, mask: libc::mode
     for arg in [cmd.get_program(), OsStr::new(SENTINEL)] {
         result.push_str(&format!("<string>{}</string>", xml(arg)?));
     }
-    if cmd.get_args().eq(["home", "serve"]) {
-        result.push_str("<string>home</string>");
-    }
     result.push_str("</array><key>EnvironmentVariables</key><dict>");
     result.push_str(&pair(DETACH, socket.as_os_str())?);
     result.push_str("</dict>");

@@ -2,9 +2,6 @@
 //! surface: connections, terminals, process trees, the console, files.
 //! Everything above it is shared.
 
-mod home_service;
-pub(crate) use home_service::{disable_home_service, home_logout_linger, install_home_service};
-
 mod session;
 pub use session::{LoginSession, holder_current};
 
@@ -61,18 +58,6 @@ pub mod systemd;
 #[cfg(unix)]
 mod unix_login;
 
-// noq opens IPv6 QAD sockets in dual mode. Winsock rejects IPv4 socket
-// options on that socket when it is bound to an IPv6 loopback address.
-pub(crate) const QAD_IPV6_LOOPBACK: bool = !cfg!(windows);
-
-pub(crate) fn address_family_unavailable(err: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    const ADDRESS_FAMILY_UNAVAILABLE: i32 = libc::EAFNOSUPPORT;
-    #[cfg(windows)]
-    const ADDRESS_FAMILY_UNAVAILABLE: i32 = 10047; // WSAEAFNOSUPPORT
-    err.raw_os_error() == Some(ADDRESS_FAMILY_UNAVAILABLE)
-}
-
 const SESSION_PATHS: &[&str] = &[
     "HOME",
     "USERPROFILE",
@@ -111,6 +96,14 @@ const CORE_INPUTS: &[&str] = &[
     "HC_SSH",
     "HC_STARTED_MS",
     "HC_STITCH_MS",
+    "HC_TRANSPORT",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
 ];
 
 pub(crate) fn capturing_login() -> bool {
@@ -343,7 +336,7 @@ pub fn verify_release_bundle(path: &std::path::Path) -> std::io::Result<()> {
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 pub fn spawn_core_job(cmd: &mut std::process::Command, log: &std::path::Path, clean: bool) -> bool {
     #[cfg(target_os = "macos")]
-    if cmd.get_args().eq(["serve"]) || cmd.get_args().eq(["home", "serve"]) {
+    if cmd.get_args().eq(["serve"]) {
         return macos_launchd::spawn(cmd, log, clean);
     }
     false
