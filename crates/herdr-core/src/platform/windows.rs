@@ -323,6 +323,16 @@ pub fn merge_env(env: &mut BTreeMap<String, String>, extra: BTreeMap<String, Str
     env.extend(extra);
 }
 
+/// Windows shells (`pwsh`, `powershell.exe`, `cmd.exe`) never update `$env:PWD` on `cd`,
+/// so injecting it leaves a stale launch folder for tools that read `PWD` (such as `yazi`).
+pub(crate) fn set_cwd_env(_env: &mut BTreeMap<String, String>, _cwd: &str) {}
+
+/// Drops an ambient `PWD` inherited from the core's launcher (for example Git Bash);
+/// explicit `--env PWD=...` overrides are merged afterwards.
+pub(crate) fn drop_inherited_pwd(env: &mut BTreeMap<String, String>) {
+    env.retain(|key, _| !key.eq_ignore_ascii_case("PWD"));
+}
+
 pub fn listen(path: &Path) -> io::Result<Listener> {
     let name = wide(path.as_os_str());
     let first = new_instance(&name, true)?;
