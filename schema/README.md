@@ -132,8 +132,10 @@ behavior: no additional resize paints or RESIZE frames.
 
 Flow control: a stream starts with 256 KiB of credit. The viewer sends
 CREDIT for the bytes it has written out. A viewer that falls more than
-4 MiB behind gets a fresh repaint instead of the backlog. A stalled stream
-never blocks channel 0 or other streams.
+4 MiB behind gets a fresh repaint instead of the backlog. A kitty image
+whose first bytes it already has still arrives whole before that repaint,
+while the backlog stays under 64 MiB. A stalled stream never blocks
+channel 0 or other streams.
 
 A viewer detaches by sending CLOSE. The core discards queued output and
 answers with an empty CLOSE, including on relayed streams.
