@@ -13,8 +13,14 @@ pub const GENESIS_DOMAIN: &[u8] = b"herdr-net/1 genesis\0";
 pub const JOIN_POP_DOMAIN: &[u8] = b"herdr-net/1 join-pop\0";
 pub const BOOTSTRAP_DOMAIN: &[u8] = b"herdr-net/1 bootstrap\0";
 
-pub const INVITE_PREFIX: &str = "herdr-invite/1:";
+pub const INVITE_PREFIX: &str = "herdr-invite/2:";
 pub const VERSION_MISMATCH: &str = "this needs a newer Herdr, run hc update";
+
+const INVITE_FLAG_SELF_HOSTED: u8 = 0x01;
+const INVITE_FLAG_CUSTOM_CLOUD: u8 = 0x02;
+const INVITE_FLAG_CA_PIN: u8 = 0x04;
+const INVITE_FLAG_QAD_PORT: u8 = 0x08;
+const MAX_INVITE_URL_BYTES: usize = 1024;
 
 pub const MAX_CHAIN_ENTRIES: usize = 10_000;
 pub const MAX_CHAIN_BYTES: usize = 4 * 1024 * 1024;
@@ -582,11 +588,11 @@ pub struct Invite {
 
 impl Invite {
     pub fn validate(&self) -> io::Result<()> {
-        if self.v > 1 {
+        if self.v > 2 {
             return Err(invalid_data(VERSION_MISMATCH));
         }
-        if self.v != 1 {
-            return Err(invalid_data(format!("unsupported invite version {}", self.v)));
+        if self.v == 0 {
+            return Err(invalid_data("unsupported invite version 0"));
         }
         hex_decode_32(&self.network_id).map_err(|_| invalid_data("invite network_id must be 64 hex characters"))?;
         hex_decode_32(&self.join_token).map_err(|_| invalid_data("invite join_token must be 64 hex characters"))?;
@@ -605,21 +611,88 @@ impl Invite {
         hex_decode_32(&self.network_id)
     }
 
+    /// Encodes a compact binary `herdr-invite/2:` invite suitable for small terminal QR codes.
     pub fn encode(&self) -> io::Result<String> {
-        Ok(format!("{INVITE_PREFIX}{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?)))
+        self.validate()?;
+        let network_id = hex_decode_32(&self.network_id)?;
+        let join_token = hex_decode_32(&self.join_token)?;
+        let mut out = Vec::with_capacity(256);
+        match self.mode {
+            InviteMode::Hosted => {
+                let secret_hex = self
+                    .bootstrap_secret
+                    .as_deref()
+                    .ok_or_else(|| invalid_data("hosted invite missing bootstrap_secret"))?;
+                let bootstrap_secret = hex_decode_32(secret_hex)
+                    .map_err(|_| invalid_data("hosted invite bootstrap_secret must be 64 hex characters"))?;
+                let custom_cloud = self
+                    .cloud_url
+                    .as_deref()
+                    .map(|u| u.trim_end_matches('/'))
+                    .filter(|u| !u.is_empty() && *u != super::DEFAULT_CLOUD_URL);
+                let flags = if custom_cloud.is_some() { INVITE_FLAG_CUSTOM_CLOUD } else { 0 };
+                out.push(flags);
+                out.extend_from_slice(&network_id);
+                out.extend_from_slice(self.admin_key.as_bytes());
+                out.extend_from_slice(&join_token);
+                out.extend_from_slice(&bootstrap_secret);
+                if let Some(url) = custom_cloud {
+                    write_invite_str(&mut out, url)?;
+                }
+            }
+            InviteMode::SelfHosted => {
+                let [primary] = self.relays.as_slice() else {
+                    return Err(invalid_data("self-hosted invite must contain exactly one relay"));
+                };
+                let raw_ticket = self
+                    .admin_bootstrap
+                    .as_deref()
+                    .ok_or_else(|| invalid_data("self-hosted invite missing admin_bootstrap"))?;
+                let ticket = AdminBootstrapTicket::decode(raw_ticket)?;
+                if ticket.network_id != network_id || ticket.admin_key != self.admin_key {
+                    return Err(invalid_data("self-hosted bootstrap ticket does not match invite"));
+                }
+                let ca_pin = primary.ca_sha256.as_deref().map(hex_decode_32).transpose()?;
+                let mut flags = INVITE_FLAG_SELF_HOSTED;
+                if ca_pin.is_some() {
+                    flags |= INVITE_FLAG_CA_PIN;
+                }
+                if primary.qad_port.is_some() {
+                    flags |= INVITE_FLAG_QAD_PORT;
+                }
+                out.push(flags);
+                out.extend_from_slice(&network_id);
+                out.extend_from_slice(self.admin_key.as_bytes());
+                out.extend_from_slice(&join_token);
+                out.extend_from_slice(&ticket.exp.to_be_bytes());
+                out.extend_from_slice(&ticket.nonce);
+                out.extend_from_slice(&ticket.signature.to_bytes());
+                write_invite_str(&mut out, &primary.url)?;
+                if let Some(pin) = ca_pin {
+                    out.extend_from_slice(&pin);
+                }
+                if let Some(port) = primary.qad_port {
+                    out.extend_from_slice(&port.to_be_bytes());
+                }
+            }
+        }
+        Ok(format!("{INVITE_PREFIX}{}", URL_SAFE_NO_PAD.encode(&out)))
     }
 
     pub fn decode(raw: &str) -> io::Result<Self> {
+        let (ver, data) = extract_invite_token(raw)?;
+        match ver {
+            "2" => Self::decode_v2(&data),
+            "1" => Self::decode_v1(&data),
+            _ => Err(invalid_data(VERSION_MISMATCH)),
+        }
+    }
+
+    fn decode_v1(data: &str) -> io::Result<Self> {
         #[derive(Deserialize)]
         struct Header {
             v: u8,
         }
-        let clean: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-        let data = match clean.strip_prefix(INVITE_PREFIX) {
-            Some(data) => data,
-            None if clean.starts_with("herdr-invite/") => return Err(invalid_data(VERSION_MISMATCH)),
-            None => return Err(invalid_data("expected a herdr-invite/1 invitation")),
-        };
         let bytes = URL_SAFE_NO_PAD.decode(data).map_err(|e| invalid_data(format!("invalid invite base64: {e}")))?;
         if let Ok(header) = serde_json::from_slice::<Header>(&bytes)
             && header.v > 1
@@ -630,6 +703,126 @@ impl Invite {
         invite.validate()?;
         Ok(invite)
     }
+
+    fn decode_v2(data: &str) -> io::Result<Self> {
+        let bytes = URL_SAFE_NO_PAD.decode(data).map_err(|e| invalid_data(format!("invalid invite base64: {e}")))?;
+        let mut cursor = bytes.as_slice();
+        let flags = take_array::<1>(&mut cursor)?[0];
+        let self_hosted = flags & INVITE_FLAG_SELF_HOSTED != 0;
+        let allowed = if self_hosted {
+            INVITE_FLAG_SELF_HOSTED | INVITE_FLAG_CA_PIN | INVITE_FLAG_QAD_PORT
+        } else {
+            INVITE_FLAG_CUSTOM_CLOUD
+        };
+        if flags & !allowed != 0 {
+            return Err(invalid_data(VERSION_MISMATCH));
+        }
+        let network_id = take_array::<32>(&mut cursor)?;
+        let admin_bytes = take_array::<32>(&mut cursor)?;
+        let admin_key = EndpointId::from_bytes(&admin_bytes).map_err(|_| invalid_data("invalid invite admin_key"))?;
+        let join_token = take_array::<32>(&mut cursor)?;
+
+        let invite = if !self_hosted {
+            let bootstrap_secret = take_array::<32>(&mut cursor)?;
+            let cloud_url = if flags & INVITE_FLAG_CUSTOM_CLOUD != 0 {
+                Some(take_invite_str(&mut cursor)?)
+            } else {
+                Some(super::DEFAULT_CLOUD_URL.to_string())
+            };
+            Self {
+                v: 2,
+                network_id: hex_encode(&network_id),
+                mode: InviteMode::Hosted,
+                cloud_url,
+                relays: Vec::new(),
+                admin_key,
+                admin_hints: Vec::new(),
+                join_token: hex_encode(&join_token),
+                bootstrap_secret: Some(hex_encode(&bootstrap_secret)),
+                admin_bootstrap: None,
+            }
+        } else {
+            let exp = u64::from_be_bytes(take_array::<8>(&mut cursor)?);
+            let nonce = take_array::<16>(&mut cursor)?;
+            let signature = Signature::from_bytes(&take_array::<64>(&mut cursor)?);
+            let relay_url = take_invite_str(&mut cursor)?;
+            let ca_sha256 =
+                if flags & INVITE_FLAG_CA_PIN != 0 { Some(hex_encode(&take_array::<32>(&mut cursor)?)) } else { None };
+            let qad_port = if flags & INVITE_FLAG_QAD_PORT != 0 {
+                Some(u16::from_be_bytes(take_array::<2>(&mut cursor)?))
+            } else {
+                None
+            };
+            let ticket = AdminBootstrapTicket { network_id, admin_key, exp, nonce, signature };
+            Self {
+                v: 2,
+                network_id: hex_encode(&network_id),
+                mode: InviteMode::SelfHosted,
+                cloud_url: None,
+                relays: vec![RelayEndpoint { url: relay_url, qad_port, ca_sha256 }],
+                admin_key,
+                admin_hints: Vec::new(),
+                join_token: hex_encode(&join_token),
+                bootstrap_secret: None,
+                admin_bootstrap: Some(ticket.encode()?),
+            }
+        };
+        if !cursor.is_empty() {
+            return Err(invalid_data("unexpected trailing bytes in invite"));
+        }
+        invite.validate()?;
+        Ok(invite)
+    }
+}
+
+fn is_base64url_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+fn extract_invite_token(raw: &str) -> io::Result<(&str, String)> {
+    let err = || invalid_data("expected a herdr-invite invitation");
+    let idx = raw.find("herdr-invite/").ok_or_else(err)?;
+    let after = &raw[idx + "herdr-invite/".len()..];
+    let ver_len = after.bytes().take_while(u8::is_ascii_digit).count();
+    let payload = (ver_len > 0).then(|| after[ver_len..].strip_prefix(':')).flatten().ok_or_else(err)?;
+    let mut lines = payload.lines();
+    let first = lines.next().unwrap_or_default();
+    let mut out: String = first.chars().take_while(|&c| is_base64url_char(c)).collect();
+    if out.len() == first.len() {
+        for line in lines {
+            if line.is_empty() || !line.chars().all(is_base64url_char) {
+                break;
+            }
+            out.push_str(line);
+        }
+    }
+    Ok((&after[..ver_len], out))
+}
+
+fn write_invite_str(out: &mut Vec<u8>, s: &str) -> io::Result<()> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_INVITE_URL_BYTES {
+        return Err(invalid_data("invite URL must be 1..=1024 bytes"));
+    }
+    out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn take_array<const N: usize>(cursor: &mut &[u8]) -> io::Result<[u8; N]> {
+    let (head, rest) = cursor.split_first_chunk::<N>().ok_or_else(|| invalid_data("truncated invite"))?;
+    *cursor = rest;
+    Ok(*head)
+}
+
+fn take_invite_str(cursor: &mut &[u8]) -> io::Result<String> {
+    let len = u16::from_be_bytes(take_array::<2>(cursor)?) as usize;
+    if len == 0 || len > MAX_INVITE_URL_BYTES || cursor.len() < len {
+        return Err(invalid_data("invalid invite URL length"));
+    }
+    let (head, rest) = cursor.split_at(len);
+    *cursor = rest;
+    std::str::from_utf8(head).map(str::to_string).map_err(|_| invalid_data("invite URL is not valid UTF-8"))
 }
 
 pub fn clock() -> u64 {

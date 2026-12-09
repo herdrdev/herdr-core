@@ -50,7 +50,7 @@ pub(super) struct InviteArgs {
 
 #[derive(clap::Args)]
 pub(super) struct JoinArgs {
-    /// Invitation code (`herdr-invite/1:...`). Omit to read from stdin or a prompt.
+    /// Invitation code (`herdr-invite/2:...`). Omit to read from stdin or a prompt.
     pub code: Option<String>,
     /// Name for this device in the network.
     #[arg(long)]

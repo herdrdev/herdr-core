@@ -182,7 +182,11 @@ impl Network {
             let os_warning = reaches_admin.then(|| {
                 "warning: this non-admin device can reach an admin machine; if they share an OS user account, shell access there can read that machine's admin key".to_string()
             });
-            let relays = prioritize_active_relays(self.relay_endpoints(&view), &active_relays);
+            let relays = if matches!(view.local.mode, store::NetworkMode::SelfHosted { .. }) {
+                prioritize_active_relays(self.relay_endpoints(&view), &active_relays)
+            } else {
+                Vec::new()
+            };
             let mirror = self.mirror_client(&view).map_err(|e| RpcError::internal(e.to_string()))?;
             (now, inbound, outbound, member_expires_at, admin, os_warning, view.local.mode.clone(), relays, mirror)
         };
@@ -199,16 +203,15 @@ impl Network {
             .map_err(append_rpc_error)?;
 
         let net_hex = self.id_hex();
-        let admin_hints = self.own_hints(relays.iter().all(|r| net::is_loopback_url(&r.url)));
         let mut expires_at = pending.invite_expires_at;
         let mut invite = chain::Invite {
-            v: 1,
+            v: 2,
             network_id: net_hex.clone(),
             mode: chain::InviteMode::Hosted,
             cloud_url: None,
-            relays,
+            relays: Vec::new(),
             admin_key: me,
-            admin_hints,
+            admin_hints: Vec::new(),
             join_token: pending.join_token,
             bootstrap_secret: None,
             admin_bootstrap: None,
@@ -250,6 +253,7 @@ impl Network {
                     }
                 };
                 invite.mode = chain::InviteMode::SelfHosted;
+                invite.relays = relays.into_iter().take(1).collect();
                 invite.admin_bootstrap = Some(ticket);
             }
         }
