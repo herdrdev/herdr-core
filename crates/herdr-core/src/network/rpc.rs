@@ -53,15 +53,30 @@ fn prioritize_active_relays(
 async fn replay_entries_to_mirror(
     client: &client::HttpClient,
     key: &SecretKey,
+    network_id: [u8; 32],
     net_hex: &str,
     entries: &[chain::ChainEntry],
     after_rev: u64,
 ) -> Result<(), RpcError> {
     for entry in entries.iter().filter(|e| e.rev > after_rev) {
         let prev_hex = chain::hex_encode(&entry.prev_hash);
+        let entry_hex = chain::hex_encode(&entry.entry_hash());
         match client.append(key, net_hex, &prev_hex, entry).await {
             Ok(client::AppendOutcome::Committed { .. }) => {}
-            Ok(client::AppendOutcome::Conflict { head_rev, .. }) if head_rev >= entry.rev => {}
+            Ok(client::AppendOutcome::Conflict { head_rev, head_hash, .. })
+                if head_rev == entry.rev && head_hash == entry_hex => {}
+            Ok(client::AppendOutcome::Conflict { head_rev, .. }) if head_rev > entry.rev => {
+                let page = client.chain_page(key, network_id, entry.rev, 1).await.map_err(client_rpc_error)?;
+                let matches =
+                    page.entries.first().is_some_and(|e| e.rev == entry.rev && e.entry_hash() == entry.entry_hash());
+                if !matches {
+                    return Err(RpcError::new(
+                        "conflict",
+                        format!("new relay chain diverged at rev {} (mirror head rev {head_rev})", entry.rev),
+                        "",
+                    ));
+                }
+            }
             Ok(client::AppendOutcome::Conflict { head_rev, .. }) => {
                 return Err(RpcError::new(
                     "conflict",
@@ -79,10 +94,27 @@ async fn probe_matching_genesis_head(
     client: &client::HttpClient,
     key: &SecretKey,
     network_id: [u8; 32],
-    genesis: &chain::ChainEntry,
+    entries: &[chain::ChainEntry],
 ) -> Result<Option<u64>, client::ClientError> {
+    let Some(genesis) = entries.first() else {
+        return Ok(None);
+    };
     let page = client.chain_page(key, network_id, 0, 1).await?;
-    Ok(page.entries.first().is_some_and(|e| e.entry_hash() == genesis.entry_hash()).then_some(page.head_rev))
+    if !page.entries.first().is_some_and(|e| e.rev == 0 && e.entry_hash() == genesis.entry_hash()) {
+        return Ok(None);
+    }
+    if page.head_rev == 0 {
+        return Ok(Some(0));
+    }
+    let Some(local_at_head) = entries.iter().find(|e| e.rev == page.head_rev) else {
+        return Ok(None);
+    };
+    let head_page = client.chain_page(key, network_id, page.head_rev, 1).await?;
+    let head_matches = head_page
+        .entries
+        .first()
+        .is_some_and(|e| e.rev == page.head_rev && e.entry_hash() == local_at_head.entry_hash());
+    Ok(head_matches.then_some(page.head_rev))
 }
 
 impl Network {
@@ -467,7 +499,13 @@ impl Network {
                 match new_client.self_hosted_claim(token, genesis).await {
                     Ok(_) => 0,
                     Err(err @ client::ClientError::Conflict(_)) => {
-                        match probe_matching_genesis_head(&new_client, &self.secret_key, self.network_id, genesis).await
+                        match probe_matching_genesis_head(
+                            &new_client,
+                            &self.secret_key,
+                            self.network_id,
+                            &current_entries,
+                        )
+                        .await
                         {
                             Ok(Some(head_rev)) => head_rev,
                             _ => return Err(client_rpc_error(err)),
@@ -476,7 +514,9 @@ impl Network {
                     Err(err) => return Err(client_rpc_error(err)),
                 }
             } else {
-                match probe_matching_genesis_head(&new_client, &self.secret_key, self.network_id, genesis).await {
+                match probe_matching_genesis_head(&new_client, &self.secret_key, self.network_id, &current_entries)
+                    .await
+                {
                     Ok(Some(head_rev)) => head_rev,
                     Err(client::ClientError::Transport(msg)) => {
                         return Err(RpcError::new(
@@ -487,14 +527,21 @@ impl Network {
                     }
                     _ => {
                         return Err(RpcError::invalid_params(
-                            "moving to a new self-hosted relay requires --claim <token> from the new relay",
+                            "moving to a new self-hosted relay requires --claim <token> from the new relay (or the destination mirror has a divergent chain)",
                         ));
                     }
                 }
             };
 
-            replay_entries_to_mirror(&new_client, &self.secret_key, &net_hex, &current_entries, remote_head_rev)
-                .await?;
+            replay_entries_to_mirror(
+                &new_client,
+                &self.secret_key,
+                self.network_id,
+                &net_hex,
+                &current_entries,
+                remote_head_rev,
+            )
+            .await?;
             let seeded_rev = current_entries.last().map(|e| e.rev).unwrap_or(0).max(remote_head_rev);
             Some((new_client, seeded_rev))
         } else {
@@ -507,12 +554,26 @@ impl Network {
         let mut sync_err = None;
         if let Some((new_client, seeded_rev)) = migration_client {
             let all_entries = self.lock_view().local.entries.clone();
-            if let Err(first_err) =
-                replay_entries_to_mirror(&new_client, &self.secret_key, &net_hex, &all_entries, seeded_rev).await
+            if let Err(first_err) = replay_entries_to_mirror(
+                &new_client,
+                &self.secret_key,
+                self.network_id,
+                &net_hex,
+                &all_entries,
+                seeded_rev,
+            )
+            .await
             {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                if let Err(err) =
-                    replay_entries_to_mirror(&new_client, &self.secret_key, &net_hex, &all_entries, seeded_rev).await
+                if let Err(err) = replay_entries_to_mirror(
+                    &new_client,
+                    &self.secret_key,
+                    self.network_id,
+                    &net_hex,
+                    &all_entries,
+                    seeded_rev,
+                )
+                .await
                 {
                     eprintln!(
                         "core: warning: failed to append committed SetRelays entry to new mirror: {} (retry: {})",
