@@ -32,6 +32,7 @@ pub struct Core {
     /// Set by `server.restart`: on stop, hand over instead of ending programs.
     pub restart: std::sync::atomic::AtomicBool,
     pub paths: Paths,
+    pub(crate) config: crate::config::Reader,
     pub state: Mutex<State>,
     /// Woken on every lifecycle change; waiters re-check what they need.
     pub changed: Notify,
@@ -248,6 +249,7 @@ impl Core {
             stop: Notify::new(),
             restart: Default::default(),
             registry_writer: RegistryWriter::new(paths.state.join("terminals.json"))?,
+            config: crate::config::Reader::new(paths.config.clone())?,
             paths,
             state: Mutex::new(State { reg, docs, machines, peers, ..Default::default() }),
             changed: Notify::new(),
@@ -263,10 +265,9 @@ impl Core {
         Ok(core)
     }
 
-    /// Settings from config.toml, read fresh (a broken file means defaults here;
-    /// `run` reports it).
+    /// Latest completed configuration read. Invalid settings use defaults here.
     pub fn settings(&self) -> crate::config::Config {
-        crate::config::load(&self.paths.config).unwrap_or_default()
+        self.config.cached().unwrap_or_default()
     }
 
     pub fn history_bytes(&self) -> usize {

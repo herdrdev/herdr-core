@@ -314,12 +314,16 @@ async fn keys_pressed_during_a_paste_follow_its_submit() {
     {
         let sending = core.send(id, "abc", false, None);
         tokio::pin!(sending);
-        poll_fn(|cx| {
+        let frame = poll_fn(|cx| {
             assert!(sending.as_mut().poll(cx).is_pending(), "the paste must pause before submit");
-            Poll::Ready(())
+            match frames.try_recv() {
+                Ok(frame) => Poll::Ready(frame),
+                Err(mpsc::TryRecvError::Empty) => Poll::Pending,
+                Err(mpsc::TryRecvError::Disconnected) => panic!("holder disconnected during paste"),
+            }
         })
         .await;
-        assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"abc"));
+        assert_eq!(frame, proto::frame(proto::INPUT, id, b"abc"));
         assert!(frames.try_recv().is_err());
         core.viewer_input(&person, channel, b"Z", false);
         assert!(frames.try_recv().is_err(), "the person's keys must stay held");

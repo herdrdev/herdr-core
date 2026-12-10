@@ -288,7 +288,7 @@ impl Core {
 
     /// Types notes into `parent` whenever it can take them, until there are none.
     fn notes_on(&self) -> bool {
-        crate::config::load(&self.paths.config).map(|c| c.notes.unwrap_or(true)).unwrap_or(true)
+        self.settings().notes.unwrap_or(true)
     }
 
     async fn deliver_notes(self: Arc<Self>, parent: u32) {
@@ -318,7 +318,7 @@ impl Core {
     /// Keeps pending remote notes in `State.afar_notes` until delivered so the per-parent
     /// cap covers in-flight retries, and drops notes whose sender peer has ended.
     async fn type_note(&self, parent: u32) -> Result<bool, RpcError> {
-        let quiet = crate::config::delivery(&self.paths.config).notes_quiet.unwrap_or_else(crate::input::quiet);
+        let quiet = crate::config::delivery(self.config.fresh().await).notes_quiet.unwrap_or_else(crate::input::quiet);
         let typed = self
             .type_in(parent, quiet, true, |st, t| {
                 if !can_take_note(t) {

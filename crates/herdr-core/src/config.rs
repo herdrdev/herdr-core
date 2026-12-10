@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 pub struct Config {
     /// Executable and arguments for new shells (default: this machine's shell).
     pub shell: Option<Vec<String>>,
@@ -99,14 +99,94 @@ pub fn load(path: &Path) -> Result<Config, RpcError> {
 }
 
 /// Delivery must keep running even while the config is being fixed.
-pub fn delivery(path: &Path) -> Config {
-    load(path).unwrap_or_else(|error| {
+pub(crate) fn delivery(result: Result<Config, RpcError>) -> Config {
+    result.unwrap_or_else(|error| {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
-            let _ = writeln!(io::stderr(), "core: {}; using delivery defaults", error.message);
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = writeln!(io::stderr(), "core: {}; using delivery defaults", error.message);
+            });
         });
         Config::default()
     })
+}
+
+/// A single detached reader. Blocking path lookup never holds up the Core
+/// or its shutdown, and slow reads do not create more worker threads.
+pub(crate) struct Reader {
+    pending: std::sync::mpsc::SyncSender<()>,
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    latest: tokio::sync::watch::Receiver<(u64, Result<Config, RpcError>)>,
+}
+
+impl Reader {
+    pub(crate) fn new(path: std::path::PathBuf) -> io::Result<Self> {
+        Self::start(move || load(&path))
+    }
+
+    fn start(mut read: impl FnMut() -> Result<Config, RpcError> + Send + 'static) -> io::Result<Self> {
+        use std::sync::atomic::Ordering;
+        let (pending, requests) = std::sync::mpsc::sync_channel(1);
+        let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let requested = generation.clone();
+        let (send, latest) = tokio::sync::watch::channel((0, Ok(Config::default())));
+        std::thread::Builder::new().name("config-reader".into()).spawn(move || {
+            while requests.recv().is_ok() {
+                let version = requested.load(Ordering::SeqCst);
+                if send.send((version, read())).is_err() {
+                    break;
+                }
+            }
+        })?;
+        let reader = Self { pending, generation, latest };
+        reader.request();
+        Ok(reader)
+    }
+
+    fn request(&self) -> u64 {
+        let version = self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let _ = self.pending.try_send(());
+        version
+    }
+
+    pub(crate) fn cached(&self) -> Result<Config, RpcError> {
+        self.request();
+        self.latest.borrow().1.clone()
+    }
+
+    pub(crate) async fn fresh(&self) -> Result<Config, RpcError> {
+        let version = self.request();
+        let mut latest = self.latest.clone();
+        let _ = tokio::time::timeout(Duration::from_millis(250), latest.wait_for(|(seen, _)| *seen >= version)).await;
+        let value = latest.borrow().1.clone();
+        value
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_blocked_config_read_keeps_the_last_snapshot() {
+    let (started, entering) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let mut calls = 0;
+    let mut started = Some(started);
+    let reader = Reader::start(move || {
+        calls += 1;
+        if calls == 2 {
+            started.take().unwrap().send(()).unwrap();
+            blocked.recv().unwrap();
+        }
+        Ok(Config { history_mb: Some(calls as f64), ..Default::default() })
+    })
+    .unwrap();
+    let mut latest = reader.latest.clone();
+    let _ = latest.wait_for(|(generation, _)| *generation > 0).await.unwrap();
+    let _ = reader.cached();
+    entering.await.unwrap();
+    assert_eq!(reader.fresh().await.unwrap().history_mb, Some(1.0));
+    assert_eq!(reader.cached().unwrap().history_mb, Some(1.0));
+    release.send(()).unwrap();
+    assert!(reader.fresh().await.unwrap().history_mb.unwrap() >= 2.0);
 }
 
 /// A detach chord: the control byte it sends, and its key code for the
