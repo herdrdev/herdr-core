@@ -158,8 +158,7 @@ impl Reader {
         let version = self.request();
         let mut latest = self.latest.clone();
         let _ = tokio::time::timeout(Duration::from_millis(250), latest.wait_for(|(seen, _)| *seen >= version)).await;
-        let value = latest.borrow().1.clone();
-        value
+        latest.borrow().1.clone()
     }
 }
 
