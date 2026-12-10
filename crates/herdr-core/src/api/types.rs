@@ -811,6 +811,10 @@ pub struct FileReadParams {
     #[command(flatten)]
     #[serde(flatten)]
     pub at: FileAt,
+    /// Read raw bytes, up to 8 MB (JSON: base64 in `data`). No line options.
+    #[arg(long, conflicts_with_all = ["offset", "limit"])]
+    #[serde(default)]
+    pub binary: bool,
     /// The first line to give, from 1.
     #[arg(long)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -823,12 +827,15 @@ pub struct FileReadParams {
 
 #[derive(Serialize, JsonSchema)]
 pub struct FileReadResult {
-    /// The lines as they are in the file, line ends kept.
+    /// Raw bytes as base64, only when `binary` was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    /// The lines as they are in the file, line ends kept (empty for binary).
     pub text: String,
-    /// The first and last line given (last < first: none).
+    /// The first and last line given (last < first: none, including binary).
     pub first: usize,
     pub last: usize,
-    /// Lines in the file.
+    /// Lines in the file (zero for binary).
     pub lines: usize,
 }
 

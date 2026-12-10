@@ -141,11 +141,19 @@ Use file for remote reads and exact edits:
 
 ```sh
 hc file read --on box /srv/app/src/main.rs --offset 1 --limit 100
+hc file read --binary --on box /srv/app/image.png > image.png
 hc file edit --on box /srv/app/config.txt --old 'port=3000' --new 'port=4000'
 hc file write --on box /srv/app/note.txt < note.txt
 ```
 
 Write replaces the whole file and creates parent folders.
+Read defaults to UTF-8 text; a PNG or another non-text file returns `not_text`
+on stderr with a nonzero exit code and no stdout. Use `--binary` for exact bytes,
+up to 8 MB; larger files are rejected instead of truncated. Binary reads have no
+`--offset` or `--limit`. With `--json`, the bytes are base64 in `data`.
+Binary reads need a supporting core on the file's machine. On older cores,
+`hc exec --on box cat /srv/app/image.png > image.png` also preserves bytes;
+check its exit code and stderr (exec warns if stdout exceeds its 8 MB cap).
 Edit requires the old text exactly once. Add context if it is missing or repeated.
 Repeat old/new pairs for several edits; all succeed or none do.
 `hc put box/build ./report.txt` sends a local file beside that terminal and prints where it landed.
