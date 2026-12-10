@@ -290,7 +290,7 @@
             "type": "array"
           },
           "cwd": {
-            "description": "Its working directory now (resolved by the OS).",
+            "description": "Its working directory now (resolved by the OS). On Linux, when it hides\nthat (a non-dumpable process), its nearest readable ancestor's in the\nsame session: the shell that started it.",
             "type": "string"
           },
           "name": {
