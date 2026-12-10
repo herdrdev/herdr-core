@@ -509,7 +509,7 @@ async fn a_prepared_restart_survives_sigterm_and_rejects_stop() {
     let core = Core::start(paths, CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
     let call = crate::api::Call { core: &core, conn: None, peer: None, plain: None, can_wait: true };
     crate::api::dispatch(&call, "server.restart", serde_json::json!({})).await.unwrap();
-    crate::restart::on_sigterm(&core);
+    crate::restart::on_sigterm(&core).await;
     assert!(core.paths.state.join("restart-env.json").exists(), "SIGTERM keeps the explicit restart's note");
     let error = crate::api::dispatch(&call, "server.stop", serde_json::json!({})).await.unwrap_err();
     assert_eq!(error.kind, "unavailable");
@@ -517,7 +517,7 @@ async fn a_prepared_restart_survives_sigterm_and_rejects_stop() {
     crate::restart::discard(&core.paths);
     core.restart.store(false, std::sync::atomic::Ordering::SeqCst);
     crate::api::dispatch(&call, "server.stop", serde_json::json!({})).await.unwrap();
-    assert!(crate::restart::prepare(&core, None).is_err(), "a stop already in progress wins");
+    assert!(crate::restart::prepare(&core, None).await.is_err(), "a stop already in progress wins");
     drop(core);
     std::fs::remove_dir_all(root).unwrap();
 }

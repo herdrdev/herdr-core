@@ -291,7 +291,7 @@ async fn server_stop(core: Ctx<'_>, _: Empty) -> Result<StopResult, RpcError> {
 }
 
 async fn server_restart(core: Ctx<'_>, p: RestartParams) -> Result<StopResult, RpcError> {
-    crate::restart::prepare(core, p.environment).map_err(|e| {
+    crate::restart::prepare(core, p.environment).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::InvalidInput {
             RpcError::invalid_params(e.to_string())
         } else {

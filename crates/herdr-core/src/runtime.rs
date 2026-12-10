@@ -31,6 +31,7 @@ pub struct Core {
     pub stop: Notify,
     /// Set by `server.restart`: on stop, hand over instead of ending programs.
     pub restart: std::sync::atomic::AtomicBool,
+    pub(crate) restart_deadline: std::sync::OnceLock<tokio::time::Instant>,
     pub paths: Paths,
     pub state: Mutex<State>,
     /// Woken on every lifecycle change; waiters re-check what they need.
@@ -247,6 +248,7 @@ impl Core {
             started: Instant::now(),
             stop: Notify::new(),
             restart: Default::default(),
+            restart_deadline: Default::default(),
             registry_writer: RegistryWriter::new(paths.state.join("terminals.json"))?,
             paths,
             state: Mutex::new(State { reg, docs, machines, peers, ..Default::default() }),
@@ -585,11 +587,24 @@ impl Core {
     }
 
     /// Planned restart: the holder keeps programs; we save every screen exactly.
-    pub async fn handover(&self) -> io::Result<()> {
-        self.wait_for_sweeps();
-        self.goodbye(Goodbye::Handover);
-        self.wait_for_sweeps(); // a holder that died during goodbye left one
-        {
+    pub async fn handover(self: &Arc<Self>) -> io::Result<()> {
+        let until = crate::restart::deadline(self);
+        let result = self.handover_until(until).await;
+        if result.is_err() {
+            self.registry_writer.abandon();
+        }
+        result
+    }
+
+    async fn handover_until(self: &Arc<Self>, until: tokio::time::Instant) -> io::Result<()> {
+        let core = self.clone();
+        crate::restart::bounded(until, move || {
+            core.wait_for_sweeps();
+            core.goodbye(Goodbye::Handover);
+            core.wait_for_sweeps();
+        })
+        .await?;
+        let snapshots = {
             let mut st = self.lock();
             st.holders.clear();
             // Goodbye has consumed all output before the holder's cutoff. Carry
@@ -608,18 +623,33 @@ impl Core {
                 .filter(|(id, _)| st.reg.terminals.get(*id).is_some_and(|t| t.is_live()))
                 .filter_map(|(id, gate)| Some((*id, gate.snapshot()?)))
                 .collect();
+            let mut snapshots = Vec::new();
             let State { screens, relays, .. } = &mut *st;
             for (id, screen) in screens.iter_mut() {
                 if let Some(relay) = relays.get_mut(id) {
                     relay.flush(screen);
                 }
                 if let Some(snapshot) = screen.snapshot() {
-                    let _ = write_atomic(&self.snapshot_path(*id), &snapshot);
+                    snapshots.push((self.snapshot_path(*id), snapshot));
                 }
             }
-            self.save(&st);
+            snapshots
+        };
+        if !snapshots.is_empty() {
+            crate::restart::bounded(until, move || {
+                for (path, snapshot) in snapshots {
+                    if tokio::time::Instant::now() >= until {
+                        break;
+                    }
+                    let _ = write_atomic(&path, &snapshot);
+                }
+            })
+            .await?;
         }
-        self.registry_writer.flush().await
+        self.save(&self.lock());
+        tokio::time::timeout_at(until, self.registry_writer.flush())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "restart registry flush timed out"))?
     }
 
     /// Server stop: end every program, then let the holder exit.
