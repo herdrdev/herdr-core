@@ -1,5 +1,6 @@
 #![cfg(unix)] // Windows: tests/windows.rs
 
+mod app_plumbing;
 mod cloud;
 #[path = "../common/mod.rs"]
 mod common;
@@ -223,6 +224,12 @@ fn hosted_login_invite_join_remote_run_access_narrowing_and_p2p_revoke_while_mir
     let inv = a.json(&["invite", "--no-admin"]);
     let invite_code = inv["token"].as_str().unwrap().to_string();
     let parsed_invite = Invite::decode(&invite_code).unwrap();
+    let qr = inv["qr_svg"].as_str().expect("invite QR");
+    assert!(qr.starts_with("<svg ") && qr.ends_with("</svg>"), "{qr}");
+    let code = qrcode::QrCode::with_error_correction_level(invite_code.as_bytes(), qrcode::EcLevel::L).unwrap();
+    let size = code.width() + 8;
+    assert!(qr.contains(&format!("viewBox=\"0 0 {size} {size}\"")), "{qr}");
+    assert!(qr.contains("fill=\"white\"") && qr.contains("fill=\"black\""), "{qr}");
     assert!(!cloud.saw_substring(&parsed_invite.join_token), "join_token must never be sent to herdr-cloud");
     assert!(!cloud.saw_substring(&invite_code), "raw invite token must never be sent to herdr-cloud");
     let expected_hash = sha256_hex(parsed_invite.bootstrap_secret.as_deref().unwrap().as_bytes());
@@ -265,6 +272,14 @@ fn hosted_login_invite_join_remote_run_access_narrowing_and_p2p_revoke_while_mir
     // 6. Access narrowing: `--inbound nobody` immediately cuts A -> B and rejects new exec.
     let narrowed = a.json(&["machine", "access", "worker", "--inbound", "nobody"]);
     assert_eq!(narrowed["inbound"], "nobody");
+    let machines = a.json(&["machine", "ls"]);
+    let worker = machines["machines"].as_array().unwrap().iter().find(|m| m["name"] == "worker").unwrap();
+    assert_eq!(worker["temporary"], true, "{worker}");
+    let from_worker = b.json(&["machine", "ls"]);
+    let admin = from_worker["machines"].as_array().unwrap().iter().find(|m| m["name"] == "admin").unwrap();
+    assert_eq!(admin["temporary"], false, "{admin}");
+    let status = a.json(&["network", "status"]);
+    assert!(status["members"].as_array().unwrap().iter().any(|m| m["name"] == "worker" && m["inbound"] == "nobody"));
     assert!(machine_state(&a, "worker").as_deref() != Some("connected"));
     let _ = a.err(&["--json", "exec", "--on", "worker", "--", "echo", "blocked-by-policy"]);
 

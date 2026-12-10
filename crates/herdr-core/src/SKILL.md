@@ -25,7 +25,8 @@ of them and take over. Exact flags: `hc <command> --help`.
   message to you, a program exiting, or a line you're waiting for. Never use
   sleep or polling loops.
 - **Machines.** Another computer you reach over SSH (`hc machine add`).
-  The same commands work there with `--on <machine>`.
+  The same commands work there with `--on <machine>`. If an SSH entry and a
+  herd device share a name, use `hc machine rm --ssh <name>` to remove the SSH entry.
 
 ## Delegate work and collect it
 

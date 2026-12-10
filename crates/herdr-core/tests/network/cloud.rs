@@ -153,6 +153,9 @@ struct CloudState {
     ticket_names: BTreeMap<EndpointId, String>,
     head_and_chain_503: bool,
     force_403_not_live: bool,
+    cut_relay: bool,
+    hold_login: bool,
+    login_conflict: bool,
     synthetic_head_rev_bump: u64,
 }
 
@@ -187,6 +190,9 @@ impl MockCloud {
             ticket_names: BTreeMap::new(),
             head_and_chain_503: false,
             force_403_not_live: false,
+            cut_relay: false,
+            hold_login: false,
+            login_conflict: false,
             synthetic_head_rev_bump: 0,
         }));
         let st_clone = state.clone();
@@ -228,6 +234,18 @@ impl MockCloud {
 
     pub(super) fn set_refresh_ticket_ttl(&self, ttl: u64) {
         self.state.lock().unwrap().refresh_ticket_ttl = ttl;
+    }
+
+    pub(super) fn cut_relay(&self, cut: bool) {
+        self.state.lock().unwrap().cut_relay = cut;
+    }
+
+    pub(super) fn hold_login(&self, hold: bool) {
+        self.state.lock().unwrap().hold_login = hold;
+    }
+
+    pub(super) fn set_login_conflict(&self) {
+        self.state.lock().unwrap().login_conflict = true;
     }
 
     pub(super) fn ticket_refresh_calls(&self) -> usize {
@@ -330,6 +348,12 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
         (&Method::POST, "/api/v1/login/poll") => {
             let v: Value = serde_json::from_slice(&body).unwrap();
             let mut st = state.lock().unwrap();
+            if st.login_conflict {
+                return err_resp(StatusCode::CONFLICT, "account already has a network");
+            }
+            if st.hold_login {
+                return json_resp(StatusCode::OK, &json!({ "status": "pending" }));
+            }
             let Some(pending) = st.pending_logins.remove(v["device_code"].as_str().unwrap_or_default()) else {
                 return json_resp(StatusCode::OK, &json!({ "status": "expired" }));
             };
@@ -406,6 +430,9 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
             let net_id = hex_decode_32(v["network_id"].as_str().unwrap_or_default()).unwrap();
             let mut st = state.lock().unwrap();
             st.ticket_refresh_calls += 1;
+            if st.cut_relay {
+                return err_resp(StatusCode::FORBIDDEN, "relay access cut by account owner");
+            }
             if let Some(name) = v.get("name").and_then(Value::as_str) {
                 st.ticket_names.insert(caller, name.to_string());
             }

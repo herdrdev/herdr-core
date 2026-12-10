@@ -22,7 +22,8 @@ pub struct Empty {}
 
 pub use crate::network::{
     NetworkAccessResult, NetworkBlockResult, NetworkInviteCancelResult, NetworkInviteCreateParams, NetworkInviteResult,
-    NetworkLeaveResult, NetworkRelaysResult, NetworkStatusResult, PendingInviteSummary, RelayEndpointView,
+    NetworkLeaveResult, NetworkLoginCancelResult, NetworkLoginStartParams, NetworkLoginStartResult,
+    NetworkLoginWaitResult, NetworkRelaysResult, NetworkStatusResult, PendingInviteSummary, RelayEndpointView,
 };
 
 #[derive(Serialize, JsonSchema)]
@@ -916,6 +917,16 @@ pub struct MachineAddParams {
 pub struct MachineParams {
     /// The machine's name.
     pub machine: String,
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct MachineRmParams {
+    /// The machine's name.
+    pub machine: String,
+    /// Remove only the SSH entry, even when a network device has the same name.
+    #[arg(long = "ssh")]
+    #[serde(default)]
+    pub ssh_only: bool,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]

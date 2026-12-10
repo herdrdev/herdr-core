@@ -93,6 +93,15 @@ methods! { Ctx<'_>;
     "network.leave" => network_leave, Empty => NetworkLeaveResult,
         "Forget this core's local network credentials and disconnect network peers. Local terminals keep running.",
         errors ["denied", "unavailable", "internal"];
+    "network.login.start" => network_login_start, NetworkLoginStartParams => NetworkLoginStartResult,
+        "Start a hosted login and return the browser approval URL and code. Local only.",
+        errors ["denied", "invalid_params", "config", "conflict", "unavailable", "cancelled"];
+    "network.login.wait" => network_login_wait, Empty => NetworkLoginWaitResult,
+        "Wait for hosted login approval and enroll this device. Local only.",
+        errors ["denied", "not_found", "conflict", "unavailable", "cancelled", "internal"];
+    "network.login.cancel" => network_login_cancel, Empty => NetworkLoginCancelResult,
+        "Cancel this core's pending hosted login. Local only.",
+        errors ["denied"];
     "network.invite.create" => network_invite_create, NetworkInviteCreateParams => NetworkInviteResult,
         "Create a 10-minute single-use invitation for another device to join this network.",
         errors ["denied", "invalid_params", "conflict", "unavailable", "internal"];
@@ -194,7 +203,7 @@ methods! { Ctx<'_>;
     "machine.rename" => machine_rename, MachineRenameParams => crate::machines::Machine,
         "Give a machine a new name here. Only this core's name for it changes.",
         errors ["invalid_params", "name_taken", "machine_unknown", "denied"];
-    "machine.rm" => machine_rm, MachineParams => RemoveResult,
+    "machine.rm" => machine_rm, MachineRmParams => RemoveResult,
         "Forget an SSH machine or revoke a network device (admins only). Its terminals keep running there.",
         errors ["machine_unknown", "invalid_params", "denied", "unavailable"];
     "machine.access" => machine_access, MachineAccessParams => NetworkAccessResult,
@@ -777,7 +786,33 @@ async fn network_leave(core: Ctx<'_>, _: Empty) -> Result<NetworkLeaveResult, Rp
     if from_afar(core) {
         return Err(RpcError::new("denied", "leave a network from this core's console", ""));
     }
+    core.network_login.cancel();
     crate::network::leave(core.core).await
+}
+
+fn require_local_login(core: Ctx<'_>) -> Result<(), RpcError> {
+    if from_afar(core) {
+        return Err(RpcError::new("denied", "manage login from this core's console", ""));
+    }
+    Ok(())
+}
+
+async fn network_login_start(
+    core: Ctx<'_>,
+    params: NetworkLoginStartParams,
+) -> Result<NetworkLoginStartResult, RpcError> {
+    require_local_login(core)?;
+    core.network_login.start(core, params).await
+}
+
+async fn network_login_wait(core: Ctx<'_>, _: Empty) -> Result<NetworkLoginWaitResult, RpcError> {
+    require_local_login(core)?;
+    core.network_login.wait(core).await
+}
+
+async fn network_login_cancel(core: Ctx<'_>, _: Empty) -> Result<NetworkLoginCancelResult, RpcError> {
+    require_local_login(core)?;
+    Ok(core.network_login.cancel())
 }
 
 async fn network_invite_create(core: Ctx<'_>, p: NetworkInviteCreateParams) -> Result<NetworkInviteResult, RpcError> {
@@ -863,9 +898,9 @@ async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::
     Ok(st.machines[i].clone())
 }
 
-async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, RpcError> {
+async fn machine_rm(core: Ctx<'_>, p: MachineRmParams) -> Result<RemoveResult, RpcError> {
     let net = core.network();
-    let net_member = match &net {
+    let net_member = match net.as_ref().filter(|_| !p.ssh_only) {
         Some(net) => match net.match_member(&p.machine) {
             Ok(found) => found,
             Err(msg) => return Err(RpcError::invalid_params(msg).with_hint("see `hc machine ls`")),
@@ -879,7 +914,7 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
         let net_machine_key = st
             .machines
             .iter()
-            .find(|m| m.is_network() && m.name == p.machine)
+            .find(|m| !p.ssh_only && m.is_network() && m.name == p.machine)
             .and_then(|m| m.target.strip_prefix(crate::network::TARGET).map(str::to_string));
         (ssh_match, net_machine_key)
     };
@@ -890,7 +925,9 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
             "{:?} matches both an SSH machine and a network device",
             p.machine
         ))
-        .with_hint("pass a key prefix to revoke the network device, or rename the SSH machine first"));
+        .with_hint(
+            "pass a key prefix to revoke the network device, or use `hc machine rm --ssh` to remove the SSH entry",
+        ));
     }
 
     if ssh_match {

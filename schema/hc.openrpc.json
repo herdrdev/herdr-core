@@ -865,6 +865,12 @@
               "null"
             ]
           },
+          "qr_svg": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "token": {
             "type": "string"
           }
@@ -903,6 +909,57 @@
         },
         "required": [
           "left"
+        ],
+        "type": "object"
+      },
+      "NetworkLoginCancelResult": {
+        "properties": {
+          "cancelled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cancelled"
+        ],
+        "type": "object"
+      },
+      "NetworkLoginStartResult": {
+        "properties": {
+          "expires_in_secs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          },
+          "user_code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "user_code",
+          "expires_in_secs"
+        ],
+        "type": "object"
+      },
+      "NetworkLoginWaitResult": {
+        "properties": {
+          "cloud_url": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "network_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "network_id",
+          "name",
+          "cloud_url"
         ],
         "type": "object"
       },
@@ -1050,6 +1107,13 @@
             ]
           },
           "own_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "relay_state": {
+            "description": "Hosted relay ticket state: ok, cut, expired, or unreachable.",
             "type": [
               "string",
               "null"
@@ -2263,6 +2327,160 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/NetworkLeaveResult"
+        }
+      }
+    },
+    {
+      "description": "Start a hosted login and return the browser approval URL and code. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "config"
+          },
+          "message": "config"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "conflict"
+          },
+          "message": "conflict"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "cancelled"
+          },
+          "message": "cancelled"
+        }
+      ],
+      "name": "network.login.start",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "cloud_url",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "name": "name",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetworkLoginStartResult"
+        }
+      }
+    },
+    {
+      "description": "Wait for hosted login approval and enroll this device. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "conflict"
+          },
+          "message": "conflict"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "cancelled"
+          },
+          "message": "cancelled"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "network.login.wait",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetworkLoginWaitResult"
+        }
+      }
+    },
+    {
+      "description": "Cancel this core's pending hosted login. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "network.login.cancel",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetworkLoginCancelResult"
         }
       }
     },
@@ -5315,6 +5533,16 @@
           "schema": {
             "description": "The machine's name.",
             "type": "string"
+          }
+        },
+        {
+          "description": "Remove only the SSH entry, even when a network device has the same name.",
+          "name": "ssh_only",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Remove only the SSH entry, even when a network device has the same name.",
+            "type": "boolean"
           }
         }
       ],

@@ -7,6 +7,7 @@ mod invites;
 mod join;
 mod links;
 mod login;
+mod login_rpc;
 pub(crate) mod net;
 mod proxy;
 mod rpc;
@@ -17,6 +18,10 @@ pub(crate) mod sync;
 pub(crate) use join::join_network;
 pub(crate) use links::Peer;
 pub(crate) use login::{create_self_hosted_network, login_hosted};
+pub(crate) use login_rpc::LoginFlow;
+pub use login_rpc::{
+    NetworkLoginCancelResult, NetworkLoginStartParams, NetworkLoginStartResult, NetworkLoginWaitResult,
+};
 pub(crate) use rpc::{leave, leave_offline, status, status_offline};
 pub(crate) use supervisor::reload;
 pub use sync::PendingInviteSummary;
@@ -205,6 +210,9 @@ pub struct NetworkStatusResult {
     pub sync_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket_exp: Option<u64>,
+    /// Hosted relay ticket state: ok, cut, expired, or unreachable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_state: Option<String>,
     #[serde(default)]
     pub equivocated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -254,6 +262,8 @@ pub struct NetworkInviteResult {
     pub expires_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_svg: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

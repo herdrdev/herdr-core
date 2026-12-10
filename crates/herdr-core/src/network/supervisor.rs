@@ -309,6 +309,7 @@ async fn run(
                 Ok(resp) => {
                     let mut candidate = local.clone();
                     candidate.ticket = Some(CachedTicket { token: resp.ticket, exp: resp.exp });
+                    candidate.relay_cut = false;
                     if let NetworkMode::Hosted { relays, .. } = &mut candidate.mode
                         && !resp.relays.is_empty()
                     {
@@ -326,7 +327,9 @@ async fn run(
                 }
                 Err(ClientError::Cut(msg)) => {
                     eprintln!("core: hosted relay access cut (starting endpoint for direct P2P): {msg}");
-                    if local.ticket.take().is_some() {
+                    if !local.relay_cut || local.ticket.is_some() {
+                        local.relay_cut = true;
+                        local.ticket = None;
                         let _ = store::save_matching_network(&core.paths, &local);
                     }
                 }
@@ -1006,6 +1009,7 @@ async fn ticket_refresh_inner(
                 }
                 let mut candidate = network.lock_view().local.clone();
                 candidate.ticket = Some(CachedTicket { token: resp.ticket, exp: resp.exp });
+                candidate.relay_cut = false;
                 if let NetworkMode::Hosted { relays, .. } = &mut candidate.mode
                     && !resp.relays.is_empty()
                 {
@@ -1016,6 +1020,7 @@ async fn ticket_refresh_inner(
                     Ok(true) => {
                         let mut view = network.lock_view();
                         view.local.ticket = candidate.ticket;
+                        view.local.relay_cut = false;
                         view.local.mode = candidate.mode;
                         // Reload so iroh spawns fresh ActiveRelayActors with the new auth_token
                         // (iroh 1.5 caches connection_opts.auth_token when each relay actor starts).
@@ -1037,7 +1042,10 @@ async fn ticket_refresh_inner(
                 eprintln!("core: hosted relay access cut during ticket refresh (parking relays): {msg}");
                 let snapshot = {
                     let mut view = network.lock_view();
-                    view.local.ticket.take().map(|_| view.local.clone())
+                    let changed = !view.local.relay_cut || view.local.ticket.is_some();
+                    view.local.relay_cut = true;
+                    view.local.ticket = None;
+                    changed.then(|| view.local.clone())
                 };
                 if let Some(snapshot) = snapshot {
                     let _ = store::save_matching_network(&core.paths, &snapshot);

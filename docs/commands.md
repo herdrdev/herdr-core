@@ -419,6 +419,7 @@ Arguments:
 
 Options:
       --json  JSON output even in a terminal
+      --ssh   Remove only the SSH entry, even when a network device has the same name
   -h, --help  Print help
 ```
 

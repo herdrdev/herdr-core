@@ -74,6 +74,7 @@ fn select_hello_peers_skips_offline_in_hosted_connected_and_rotates_when_offline
         hidden: BTreeSet::new(),
         names: BTreeMap::new(),
         ticket: None,
+        relay_cut: false,
         equivocation: None,
         self_name: None,
     };
@@ -176,6 +177,7 @@ fn build_relay_specs_parks_hosted_without_valid_ticket() {
         hidden: BTreeSet::new(),
         names: BTreeMap::new(),
         ticket: None,
+        relay_cut: false,
         equivocation: None,
         self_name: None,
     };

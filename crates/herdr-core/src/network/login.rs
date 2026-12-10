@@ -36,6 +36,32 @@ pub(crate) async fn login_hosted(
     name: Option<String>,
     on_code: impl FnOnce(&LoginStartResponse),
 ) -> io::Result<LoginResult> {
+    let login = start_hosted(paths, cloud_url.to_string(), name, true).await?;
+    on_code(&login.start);
+    let (result, _) = finish_hosted(login, paths, || Ok(())).await?;
+    let _ = notify_core(paths);
+    Ok(result)
+}
+
+pub(super) struct HostedLogin {
+    pub(super) start: LoginStartResponse,
+    deadline: tokio::time::Instant,
+    client: HttpClient,
+    key: SecretKey,
+    expected_net_id: [u8; 32],
+    genesis: Option<ChainEntry>,
+    is_reattach: bool,
+    binding_secret: String,
+    pub(super) cloud_url: String,
+    name: Option<String>,
+}
+
+pub(super) async fn start_hosted(
+    paths: &Paths,
+    cloud_url: String,
+    name: Option<String>,
+    allow_reattach: bool,
+) -> io::Result<HostedLogin> {
     if let Some(n) = &name {
         crate::addr::check_name(n).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
     }
@@ -51,8 +77,11 @@ pub(crate) async fn login_hosted(
             .as_ref()
             .filter(|local| local.replay().is_ok_and(|state| state.is_live_member(local.public_key(), now)));
         if let Some(live) = existing_live {
+            if !allow_reattach {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "this session is already enrolled in a herd"));
+            }
             match &live.mode {
-                NetworkMode::Hosted { cloud_url: current_url, .. } if current_url == cloud_url => {}
+                NetworkMode::Hosted { cloud_url: current_url, .. } if current_url == &cloud_url => {}
                 _ => {
                     return Err(error(
                         "this session is already enrolled in another network; run `hc network leave` first",
@@ -94,8 +123,8 @@ pub(crate) async fn login_hosted(
         }
     };
 
-    let client = HttpClient::cloud(cloud_url).map_err(io::Error::from)?;
-    let challenge = client.login_challenge().await.map_err(io::Error::from)?;
+    let client = HttpClient::cloud(&cloud_url)?;
+    let challenge = client.login_challenge().await?;
 
     let binding_secret = hex_encode(&random_bytes::<32>());
     let binding_hash = super::client::sha256_hex(binding_secret.as_bytes());
@@ -124,37 +153,67 @@ pub(crate) async fn login_hosted(
         genesis: genesis_for_start.clone(),
         network_id: Some(expected_net_hex),
     };
-    let start = client.login_start(&start_req).await.map_err(io::Error::from)?;
-    on_code(&start);
+    let start = client.login_start(&start_req).await?;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_secs(start.expires_in))
+        .ok_or_else(|| error("invalid login expiry from cloud"))?;
+    Ok(HostedLogin {
+        start,
+        deadline,
+        client,
+        key,
+        expected_net_id,
+        genesis: genesis_for_start,
+        is_reattach,
+        binding_secret,
+        cloud_url,
+        name,
+    })
+}
 
-    let poll_interval = Duration::from_secs(start.interval.max(1));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(start.expires_in.max(10));
-    let (approved_net_hex, relays, ticket, exp) = loop {
-        if tokio::time::Instant::now() >= deadline {
+pub(super) async fn finish_hosted<G>(
+    login: HostedLogin,
+    paths: &Paths,
+    before_save: impl FnOnce() -> io::Result<G>,
+) -> io::Result<(LoginResult, String)> {
+    let HostedLogin {
+        start,
+        deadline,
+        client,
+        key,
+        expected_net_id,
+        genesis,
+        is_reattach,
+        binding_secret,
+        cloud_url,
+        name,
+    } = login;
+    let pending_login_path = store::pending_login_path(paths);
+    let poll_interval = Duration::from_secs(start.interval.clamp(1, start.expires_in.max(1)));
+    let response = tokio::time::timeout_at(deadline, async {
+        loop {
+            tokio::time::sleep(poll_interval).await;
+            match client.login_poll(&start.device_code, &binding_secret).await? {
+                LoginPollResponse::Pending => continue,
+                result => return Ok::<_, ClientError>(result),
+            }
+        }
+    })
+    .await;
+    let (approved_net_hex, relays, ticket, exp) = match response {
+        Ok(Ok(LoginPollResponse::Approved { network_id, relays, ticket, exp })) => (network_id, relays, ticket, exp),
+        Ok(Err(err)) => return Err(err.into()),
+        Ok(Ok(LoginPollResponse::Pending)) => unreachable!("poll continues while pending"),
+        rejected => {
+            let _guard = before_save()?;
             if !is_reattach {
                 let _ = store::remove_if_exists(&pending_login_path);
             }
-            return Err(error("login code expired; run `hc login` again"));
-        }
-        tokio::time::sleep(poll_interval).await;
-        match client.login_poll(&start.device_code, &binding_secret).await {
-            Ok(LoginPollResponse::Pending) => continue,
-            Ok(LoginPollResponse::Denied) => {
-                if !is_reattach {
-                    let _ = store::remove_if_exists(&pending_login_path);
-                }
-                return Err(error("login denied in browser"));
-            }
-            Ok(LoginPollResponse::Expired) => {
-                if !is_reattach {
-                    let _ = store::remove_if_exists(&pending_login_path);
-                }
-                return Err(error("login code expired; run `hc login` again"));
-            }
-            Ok(LoginPollResponse::Approved { network_id, relays, ticket, exp }) => {
-                break (network_id, relays, ticket, exp);
-            }
-            Err(err) => return Err(err.into()),
+            let reason = match rejected {
+                Ok(Ok(LoginPollResponse::Denied)) => "login denied in browser",
+                _ => "login code expired; run `hc login` again",
+            };
+            return Err(error(reason));
         }
     };
 
@@ -167,7 +226,7 @@ pub(crate) async fn login_hosted(
     }
     let mut entries = super::join::fetch_full_chain(&client, &key, approved_net_id).await?;
     if entries.is_empty()
-        && let Some(genesis) = genesis_for_start
+        && let Some(genesis) = genesis
         && approved_net_id == genesis.network_id
     {
         entries.push(genesis);
@@ -182,7 +241,8 @@ pub(crate) async fn login_hosted(
     }
 
     // Re-acquire lock and re-read fresh network.json so entries appended while polling are preserved.
-    let lock = store::acquire_lock(paths).await?;
+    let _lock = store::acquire_lock(paths).await?;
+    let _guard = before_save()?;
     let fresh_existing = store::load_network(paths)?;
     let mut local = match fresh_existing {
         Some(mut prev) if prev.network_id == approved_net_id && prev.key == key.to_bytes() => {
@@ -191,6 +251,7 @@ pub(crate) async fn login_hosted(
             }
             prev.mode = NetworkMode::Hosted { cloud_url: cloud_url.to_string(), relays: relays.clone() };
             prev.ticket = Some(CachedTicket { token: ticket, exp });
+            prev.relay_cut = false;
             if let Some(n) = name {
                 prev.self_name = Some(n);
             }
@@ -219,17 +280,17 @@ pub(crate) async fn login_hosted(
     if !is_reattach {
         let _ = store::remove_if_exists(&pending_login_path);
     }
-    drop(lock);
-    let _ = notify_core(paths);
-
-    Ok(LoginResult {
-        network_id: approved_net_hex,
-        own_key: own_pub.to_string(),
-        fingerprint: fingerprint(own_pub),
-        relays,
-        ticket_exp: exp,
-        admin: state.is_live_admin(own_pub, clock()),
-    })
+    Ok((
+        LoginResult {
+            network_id: approved_net_hex,
+            own_key: own_pub.to_string(),
+            fingerprint: fingerprint(own_pub),
+            relays,
+            ticket_exp: exp,
+            admin: state.is_live_admin(own_pub, clock()),
+        },
+        own_label,
+    ))
 }
 
 pub(crate) async fn create_self_hosted_network(

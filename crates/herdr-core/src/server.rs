@@ -228,7 +228,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
                 handled = handling => handled,
                 () = closed(&mut read, &mut ahead) => return Ok(()),
             },
-            Some("terminal.put" | "terminal.wait") => tokio::select! {
+            Some("terminal.put" | "terminal.wait" | "network.login.start" | "network.login.wait") => tokio::select! {
                 biased;
                 () = disconnected(&mut read, &mut ahead) => return Ok(()),
                 handled = handling => handled,
@@ -303,10 +303,10 @@ pub(crate) async fn serve_network_peer(
             let err = crate::rpc::RpcError::new(
                 "denied",
                 format!(
-                    "network member shares a core with SSH machine {ssh_name} on {}; run `hc machine rm {ssh_name}` on {} to switch",
+                    "network member shares a core with SSH machine {ssh_name} on {}; run `hc machine rm --ssh {ssh_name}` on {} to switch",
                     core.info.name, core.info.name
                 ),
-                format!("hc machine rm {ssh_name}"),
+                format!("hc machine rm --ssh {ssh_name}"),
             );
             let reply = serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "error": err.to_json()});
             let _ = tx.write_all(format!("{reply}\n").as_bytes()).await;
@@ -584,7 +584,10 @@ impl Inflight {
             let pending = Pending::Cooperative(Arc::downgrade(&cancelled));
             tokio::spawn(CANCEL_ON_DISCONNECT.scope(cancelled, call(request)));
             (id, pending)
-        } else if matches!(request["method"].as_str(), Some("machine.exec" | "terminal.put" | "terminal.wait")) {
+        } else if matches!(
+            request["method"].as_str(),
+            Some("machine.exec" | "terminal.put" | "terminal.wait" | "network.login.start" | "network.login.wait")
+        ) {
             let id = request["id"].to_string();
             (id, Pending::Abort(tokio::spawn(call(request)).abort_handle()))
         } else {
