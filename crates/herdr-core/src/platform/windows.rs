@@ -295,12 +295,12 @@ pub struct Listener {
 
 /// Discover only the legacy holder and the generations belonging to this session.
 pub(crate) fn holder_endpoints(legacy: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
-    let dir = legacy.parent().expect("holder pipe has a parent");
+    let dir = legacy.parent().expect("holder socket has a parent");
     let pattern = format!("{prefix}*.sock");
     let legacy_name = legacy.as_os_str();
     let mut sockets = Vec::new();
     for query in [legacy_name, OsStr::new(&pattern)] {
-        let names = matching_pipes(query).map_err(|error| {
+        let names = find_names(query).map_err(|error| {
             io::Error::new(error.kind(), format!("cannot discover holders for {}: {error}", legacy.display()))
         })?;
         for name in names {
@@ -316,7 +316,23 @@ pub(crate) fn holder_endpoints(legacy: &Path, prefix: &str) -> io::Result<Vec<Pa
     Ok(sockets)
 }
 
-fn matching_pipes(pattern: &OsStr) -> io::Result<Vec<OsString>> {
+/// Holders are found by name, and a search cannot look below `\\.\pipe\`:
+/// refuse a pipe name with another `\` in it rather than lose its holders.
+pub fn check_socket(socket: &Path) -> Result<(), crate::rpc::RpcError> {
+    let name = socket.to_string_lossy().replace('/', r"\").to_ascii_lowercase();
+    let rest = name.strip_prefix(r"\\.\pipe\").or_else(|| name.strip_prefix(r"\\?\pipe\"));
+    if !rest.is_some_and(|rest| rest.contains('\\')) {
+        return Ok(());
+    }
+    Err(crate::rpc::RpcError::new(
+        "usage",
+        format!("the pipe name {} has a folder in it, so core could not find its holders", socket.display()),
+        r"use a pipe name with no other \ after \\.\pipe\ (HC_SOCKET or socket in the config)",
+    ))
+}
+
+/// The names a `FindFirstFileW` pattern matches: pipes under `\\.\pipe\`, files elsewhere.
+fn find_names(pattern: &OsStr) -> io::Result<Vec<OsString>> {
     let pattern = wide(pattern);
     let mut data: WIN32_FIND_DATAW = unsafe { zeroed() };
     let handle = unsafe { FindFirstFileW(pattern.as_ptr(), &mut data) };
@@ -936,11 +952,20 @@ mod holder_discovery_tests {
         assert!(holder_endpoints(&legacy, &prefix)?.is_empty());
         let _listeners =
             [listen(&legacy)?, listen(&current)?, listen(&older)?, listen(&other_session)?, listen(&wrong_suffix)?];
-        let mut found = holder_endpoints(&legacy, &prefix)?;
-        found.sort();
+        let found = holder_endpoints(&legacy, &prefix)?;
         let mut expected = vec![legacy, current, older];
         expected.sort();
         assert_eq!(found, expected);
         Ok(())
+    }
+
+    #[test]
+    fn a_pipe_name_with_a_folder_is_refused() {
+        for good in [r"\\.\pipe\herdr-core-me-default.sock", r"C:\Users\me\run\core.sock"] {
+            assert!(check_socket(Path::new(good)).is_ok(), "{good}");
+        }
+        for bad in [r"\\.\pipe\team\core.sock", r"\\.\PIPE\a\b", "//./pipe/a/b", r"\\?\pipe\a\b"] {
+            assert!(check_socket(Path::new(bad)).is_err(), "{bad}");
+        }
     }
 }
