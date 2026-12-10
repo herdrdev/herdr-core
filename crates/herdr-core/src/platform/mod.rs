@@ -87,6 +87,8 @@ const CORE_INPUTS: &[&str] = &[
     "HC_HEARTBEAT_MS",
     "HC_HOLDER_GRACE_MS",
     "HC_IMAGE_ANSWER_MS",
+    // Stable WSL identity; unlike WSL_INTEROP, it remains valid for a long-lived core.
+    "WSL_DISTRO_NAME",
     "HC_QUIET_MS",
     "HC_READY_MS",
     "HC_RECONNECT_MS",
@@ -122,6 +124,8 @@ pub(crate) fn dump_login_environment() -> Option<i32> {
 
 /// Build the new core's environment. Return whether it replaces the launcher's environment.
 pub(crate) fn core_environment(cmd: &mut std::process::Command, state: &std::path::Path, implicit: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    cmd.env_remove("WSL_INTEROP");
     #[cfg(unix)]
     if let Some(env) = unix_login::environment(cmd.get_program(), state, implicit) {
         if !implicit {
@@ -479,6 +483,7 @@ pub(crate) fn restored_environment(
             "_HC_RESPONSIBLE_PID",
             LOGIN_CAPTURE,
             crate::resume::TOKEN,
+            "WSL_INTEROP",
         ]
         .iter()
         .any(|name| named(key, name))
@@ -501,6 +506,7 @@ pub async fn program_env() -> std::collections::BTreeMap<String, String> {
     let mut env: std::collections::BTreeMap<String, String> = utf8_vars().collect();
     #[cfg(target_os = "linux")]
     {
+        env.remove("WSL_INTEROP");
         env.retain(|k, _| !systemd::SERVICE.contains(&k.as_str()));
         if let Ok(Some(manager)) = tokio::task::spawn_blocking(systemd::manager_env).await {
             systemd::apply_session(&mut env, &manager);

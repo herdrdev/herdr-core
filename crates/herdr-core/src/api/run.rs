@@ -314,6 +314,13 @@ mod tests {
     }
 
     #[test]
+    fn terminal_environment_keeps_the_stable_wsl_distro_identity() {
+        let base = std::collections::BTreeMap::from([("WSL_DISTRO_NAME".into(), "Ubuntu".into())]);
+        let env = super::child_env(base, Default::default());
+        assert_eq!(env.get("WSL_DISTRO_NAME").map(String::as_str), Some("Ubuntu"));
+    }
+
+    #[test]
     fn client_environment_cannot_override_the_resume_token() {
         let mut overrides = std::collections::BTreeMap::from([(crate::resume::TOKEN.into(), "client".into())]);
         if cfg!(windows) {
