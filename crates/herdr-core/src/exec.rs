@@ -321,16 +321,6 @@ impl Tree {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn exec_environment_keeps_the_stable_wsl_distro_identity() {
-        let base = std::collections::BTreeMap::from([("WSL_DISTRO_NAME".into(), "Ubuntu".into())]);
-        let env = super::env(base, Default::default(), "token", "/work");
-        assert_eq!(env.get("WSL_DISTRO_NAME").map(String::as_str), Some("Ubuntu"));
-    }
-}
-
 impl Drop for Tree {
     /// Its caller went away: end it all without waiting here.
     fn drop(&mut self) {
@@ -339,5 +329,15 @@ impl Drop for Tree {
             self.group.end();
             std::thread::spawn(ender);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn exec_environment_keeps_the_stable_wsl_distro_identity() {
+        let base = std::collections::BTreeMap::from([("WSL_DISTRO_NAME".into(), "Ubuntu".into())]);
+        let env = super::env(base, Default::default(), "token", "/work");
+        assert_eq!(env.get("WSL_DISTRO_NAME").map(String::as_str), Some("Ubuntu"));
     }
 }
