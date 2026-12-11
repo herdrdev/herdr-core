@@ -174,6 +174,7 @@ async fn start<'a>(
             cwd: cwd.clone(),
             cols,
             rows,
+            sized: p.size.is_some(),
             identity: identity.clone(),
         };
         let id = st.reg.create(new, now_ms())?;

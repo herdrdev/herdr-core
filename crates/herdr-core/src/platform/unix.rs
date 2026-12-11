@@ -46,11 +46,15 @@ pub fn via_command(target: &str, line: &str) -> io::Result<Command> {
     Ok(cmd)
 }
 
-// --- Connections -----------------------------------------------------------
+#[path = "unix_ipc.rs"]
+mod ipc;
+#[path = "unix_tcp.rs"]
+mod tcp;
 
-/// A connection to a core or a holder (blocking).
-pub type Stream = std::os::unix::net::UnixStream;
-pub type Listener = std::os::unix::net::UnixListener;
+pub use ipc::{
+    AsyncListener, AsyncRead, AsyncWrite, BoundListener, Listener, Stream, connect, listen, remove_endpoint,
+    reply_closed,
+};
 
 /// Replacing a binary needs write and search permission on its folder, not
 /// write permission on the binary itself.
@@ -62,8 +66,28 @@ pub fn can_replace(path: &Path) -> bool {
     unsafe { libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
-pub fn connect(path: &Path) -> io::Result<Stream> {
-    Stream::connect(path)
+/// The legacy holder and this session's generations (`<prefix><id>.sock`) in
+/// the holder's dir, sorted.
+pub(crate) fn holder_endpoints(legacy: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
+    let dir = legacy.parent().expect("socket has a dir");
+    let legacy = legacy.display().to_string();
+    let mut sockets: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let p = p.display().to_string();
+            p == legacy || (p.starts_with(prefix) && p.ends_with(".sock"))
+        })
+        .collect();
+    sockets.sort();
+    Ok(sockets)
+}
+
+/// Any socket path that fits can keep its holders beside it.
+pub fn check_socket(_socket: &Path) -> Result<(), crate::rpc::RpcError> {
+    Ok(())
 }
 
 pub fn may_autostart(_explicit: bool) -> Result<(), crate::rpc::RpcError> {
@@ -83,57 +107,6 @@ pub fn merge_env(
     extra: std::collections::BTreeMap<String, String>,
 ) {
     env.extend(extra);
-}
-
-pub fn listen(path: &Path) -> io::Result<Listener> {
-    Listener::bind(path)
-}
-
-pub type AsyncRead = tokio::net::unix::OwnedReadHalf;
-pub type AsyncWrite = tokio::net::unix::OwnedWriteHalf;
-
-/// Read EOF can be a caller's SHUT_WR: probe the reply side without sending bytes.
-pub async fn reply_closed(read: &AsyncRead) {
-    loop {
-        let result = unsafe {
-            libc::send(read.as_ref().as_raw_fd(), std::ptr::null(), 0, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
-        };
-        if result < 0
-            && matches!(
-                io::Error::last_os_error().raw_os_error(),
-                Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN)
-            )
-        {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-}
-
-/// The core's socket for clients.
-pub struct AsyncListener(tokio::net::UnixListener);
-
-impl AsyncListener {
-    /// Bind before the runtime runs (the core binds, then adopts, then serves).
-    pub fn bind(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
-        let _ = std::fs::remove_file(path);
-        let listener = std::os::unix::net::UnixListener::bind(path)?;
-        listener.set_nonblocking(true)?;
-        Ok(listener)
-    }
-
-    pub fn serve(bound: std::os::unix::net::UnixListener) -> io::Result<AsyncListener> {
-        Ok(AsyncListener(tokio::net::UnixListener::from_std(bound)?))
-    }
-
-    pub async fn accept(&mut self) -> io::Result<(AsyncRead, AsyncWrite)> {
-        let (stream, _) = self.0.accept().await?;
-        Ok(stream.into_split())
-    }
-}
-
-pub fn remove_endpoint(path: &Path) {
-    let _ = std::fs::remove_file(path);
 }
 
 // --- Files -----------------------------------------------------------------
@@ -159,11 +132,6 @@ pub fn endpoints(state: &Path) -> (PathBuf, String) {
         // Logins without XDG_RUNTIME_DIR (some ssh setups) must still find the core.
         .or_else(|| Some(PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }))).filter(|p| p.is_dir()));
     (run.map_or_else(|| state.to_path_buf(), |run| run.join("herdr-core")), String::new())
-}
-
-pub(crate) fn home_endpoint(state: &Path, session: &str) -> PathBuf {
-    let (run, _) = endpoints(state);
-    run.join("home").join(format!("{session}.sock"))
 }
 
 pub(crate) fn open_secret_temp(path: &Path) -> io::Result<File> {
@@ -510,7 +478,7 @@ mod tests {
     #[test]
     fn a_display_whose_server_is_gone_is_not_handed_out() {
         let sockets = dir("x11");
-        let listener = Listener::bind(sockets.join("X1")).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(sockets.join("X1")).unwrap();
         assert!(display_is_live(":1", &sockets));
         assert!(display_is_live(":1.0", &sockets));
         assert!(display_is_live("unix:1", &sockets));
@@ -538,7 +506,7 @@ mod tests {
         let sockets = dir("abstract-x11");
         let path = sockets.join("X1");
         let address = std::os::unix::net::SocketAddr::from_abstract_name(path.as_os_str().as_bytes()).unwrap();
-        let listener = Listener::bind_addr(&address).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind_addr(&address).unwrap();
         assert!(!path.exists());
         assert!(display_is_live(":1", &sockets));
         assert!(display_is_live("unix:1.0", &sockets));
@@ -552,9 +520,9 @@ mod tests {
     fn a_full_listener_backlog_does_not_block_or_remove_a_display() {
         let runtime = dir("full-backlog");
         let path = runtime.join("wayland-0");
-        let listener = Listener::bind(&path).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
-        let _queued = Stream::connect(&path).unwrap();
+        let _queued = std::os::unix::net::UnixStream::connect(&path).unwrap();
         assert!(socket_is_live(&path, false));
         assert!(wayland_is_live("wayland-0", Some(&runtime)));
         std::fs::remove_dir_all(&runtime).unwrap();
@@ -584,8 +552,8 @@ mod tests {
         use std::os::fd::AsRawFd;
         let runtime = dir("forked-wayland");
         let path = runtime.join("wayland-0");
-        let listener = Listener::bind(&path).unwrap();
-        let (release, wait) = Stream::pair().unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (release, wait) = std::os::unix::net::UnixStream::pair().unwrap();
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
@@ -612,7 +580,7 @@ mod tests {
         let runtime = dir("wayland");
         let path = runtime.join("wayland-0");
         assert!(!wayland_is_live("wayland-0", Some(&runtime)));
-        let listener = Listener::bind(&path).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         assert!(wayland_is_live("wayland-0", Some(&runtime)));
         assert!(wayland_is_live(path.to_str().unwrap(), None));
         assert!(wayland_is_live(path.to_str().unwrap(), Some(Path::new("/nonexistent"))));
@@ -777,8 +745,8 @@ pub fn default_install_candidates() -> Vec<PathBuf> {
 /// A program on its own terminal.
 pub struct Pty {
     master: File,
-    stop: Stream,
-    _stop_sender: Stream,
+    stop: std::os::unix::net::UnixStream,
+    _stop_sender: std::os::unix::net::UnixStream,
     signaled_foreground: AtomicI32,
 }
 
@@ -786,7 +754,7 @@ pub struct Pty {
 /// detached program keeps its slave open.
 pub struct PtyIo {
     master: File,
-    stop: Stream,
+    stop: std::os::unix::net::UnixStream,
 }
 
 impl PtyIo {
@@ -865,7 +833,7 @@ pub fn spawn_pty(
     if flags < 0 || unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    let (stop, stop_sender) = Stream::pair()?;
+    let (stop, stop_sender) = std::os::unix::net::UnixStream::pair()?;
     let mut cmd = Command::new(program);
     cmd.args(&argv[1..])
         .env_clear()

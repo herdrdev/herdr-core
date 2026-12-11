@@ -335,20 +335,6 @@ pub fn start_logout_linger() {
     }
 }
 
-pub(super) async fn ensure_and_observe_linger() -> (Option<bool>, Option<String>) {
-    if manager().is_err() {
-        return (None, None);
-    }
-    if let Some(user) = login_user()
-        && linger_enabled(Path::new("/var/lib/systemd/linger"), &user) == Some(false)
-    {
-        let mut cmd = tokio::process::Command::new("loginctl");
-        cmd.args(["--no-ask-password", "enable-linger", "--", &user]);
-        let _ = stop_delay_command(cmd).await;
-    }
-    observe_logout_linger().await
-}
-
 async fn observe_logout_linger() -> (Option<bool>, Option<String>) {
     if manager().is_err() {
         return (None, None);
