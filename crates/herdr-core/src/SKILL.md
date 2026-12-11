@@ -12,6 +12,9 @@ of them and take over. Exact flags: `hc <command> --help`.
   when you stop watching. `$HC_TERMINAL_ID` is your own address. In `hc ls`,
   the `where` field shows the app space/tab name (e.g. `app / tab`) when a
   terminal has no explicit `name`.
+  In `hc get` JSON, `cwd` is the launch folder and `foreground.cwd` is the
+  current folder when known. On Linux, a local OSC 7 shell report can supply
+  the current folder when the OS denies the lookup.
 - **Sub-agent.** An agent you start is your child. Give it one clear job and
   a clear scope. Children end when you end.
 - **Talking.** You type into a terminal with `hc send`. A child answers you
