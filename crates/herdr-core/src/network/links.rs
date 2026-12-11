@@ -177,7 +177,11 @@ impl Peer {
         self.ended.send_replace(true);
     }
 
-    pub(crate) fn verify_incoming_core(&self, core: &Core, peer_info: &crate::api::CoreInfo) -> Result<(), String> {
+    pub(crate) fn verify_incoming_core(
+        &self,
+        core: &Arc<Core>,
+        peer_info: &crate::api::CoreInfo,
+    ) -> Result<(), String> {
         self.network.bind_peer_core(core, self.conn.remote_id(), peer_info).map(|_| ())
     }
 }
@@ -281,7 +285,7 @@ pub(super) fn close_reason_text(conn: &Connection) -> Option<String> {
 impl Network {
     pub(super) fn bind_peer_core(
         &self,
-        core: &Core,
+        core: &Arc<Core>,
         peer_key: EndpointId,
         info: &crate::api::CoreInfo,
     ) -> Result<bool, String> {
@@ -302,13 +306,21 @@ impl Network {
         if view.peer_cores.iter().any(|(&k, existing)| k != peer_key && existing.id == info.id) {
             return Err("network core identity already claimed by another member".into());
         }
+        let changed = view.peer_cores.get(&peer_key) != Some(info);
         let mut st = core.lock();
         if let Some(ssh) = st.machines.iter().find(|m| !super::is_network_machine(m) && m.id == info.id) {
             let member_name = view.local.display_name_for(&view.state, peer_key);
-            return Err(format!(
+            let reason = format!(
                 "network member {member_name} shares a core with SSH machine {}; run `hc machine rm --ssh {}` to switch",
                 ssh.name, ssh.name
-            ));
+            );
+            if changed {
+                // Keep the verified identity so reconciliation can hide the herd row while SSH owns the route.
+                view.peer_cores.insert(peer_key, info.clone());
+                drop(st);
+                self.reconcile(core, view);
+            }
+            return Err(reason);
         }
         if crate::remote::ssh_peer_claims(&st, &info.id) {
             return Err("network core identity collides with an SSH peer".into());
@@ -317,7 +329,6 @@ impl Network {
         if st.machines.iter().any(|m| m.target != target && m.id == info.id) {
             return Err("network core identity already claimed by another machine".into());
         }
-        let changed = view.peer_cores.get(&peer_key) != Some(info);
         if changed {
             view.peer_cores.insert(peer_key, info.clone());
         }

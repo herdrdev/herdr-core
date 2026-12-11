@@ -1,4 +1,4 @@
-use super::{HostedRelay, MockCloud, TestRuntime, join_via_stdin};
+use super::{HostedRelay, MockCloud, TestRuntime, exec_stdout, join_via_stdin, wait_connected};
 use crate::common::{Session, fake_ssh, framed::Framed, wait_until};
 use herdr_core::wire;
 use iroh::SecretKey;
@@ -135,7 +135,9 @@ fn ssh_only_removal_leaves_the_shadowed_herd_member_available() {
     let worker = Session::new();
     let mut admin = Session::new();
     admin.env.push(fake_ssh(&admin, &[("dev-vps", &worker)]));
-    admin.json(&["machine", "add", "dev-vps", "--session", "test"]);
+    let ssh = admin.json(&["machine", "add", "dev-vps", "--session", "test"]);
+    let ssh_id = &ssh["id"];
+    assert!(ssh_id.is_string());
     admin.json(&["login", "--cloud", &cloud.url]);
     wait_until("admin connected to the mirror", || admin.json(&["network", "status"])["sync_state"] == "connected");
     let invite = admin.json(&["invite", "--no-admin"]);
@@ -148,6 +150,13 @@ fn ssh_only_removal_leaves_the_shadowed_herd_member_available() {
             .iter()
             .any(|member| member["key"] == joined["key"] && member["name"] == "dev-vps")
     });
+    let machines = admin.json(&["machine", "ls"]);
+    let views = machines["machines"].as_array().unwrap();
+    assert_eq!(views.len(), 1, "{views:?}");
+    assert_eq!(&views[0]["id"], ssh_id);
+    assert_ne!(views[0]["network"], true);
+    assert_eq!(views[0]["shadows_network"], "dev-vps");
+
     let (_, err) = admin.err(&["--json", "machine", "rm", "dev-vps"]);
     assert_eq!(err["error"]["kind"], "invalid_params", "{err}");
     let removed = admin.json(&["machine", "rm", "--ssh", "dev-vps"]);
@@ -158,6 +167,10 @@ fn ssh_only_removal_leaves_the_shadowed_herd_member_available() {
     assert!(status["members"].as_array().unwrap().iter().any(|m| m["key"] == joined["key"]), "{status}");
     let machines = admin.json(&["machine", "ls"]);
     let views = machines["machines"].as_array().unwrap();
-    assert!(views.iter().any(|m| m["key"] == joined["key"] && m["network"] == true), "{views:?}");
-    assert!(!views.iter().any(|m| m["network"] == false), "{views:?}");
+    assert_eq!(views.len(), 1, "{views:?}");
+    assert_eq!(views[0]["key"], joined["key"]);
+    assert_eq!(&views[0]["id"], ssh_id);
+    assert_eq!(views[0]["network"], true);
+    wait_connected(&admin, "dev-vps");
+    assert_eq!(exec_stdout(&admin, "dev-vps", &["echo", "via-herd"]).trim(), "via-herd");
 }
