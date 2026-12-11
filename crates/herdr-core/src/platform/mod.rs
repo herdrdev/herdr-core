@@ -215,6 +215,13 @@ pub fn foreground_tracks_jobs() -> bool {
     cfg!(unix)
 }
 
+/// Whether a program's terminal can be this size. Windows' ConPTY cannot
+/// reflow a two-column glyph into a one-column row: it spins for hours holding
+/// the console lock (microsoft/terminal#19996), so one column is no size there.
+pub fn valid_size(cols: u16, rows: u16) -> bool {
+    cols > 0 && rows > 0 && (!cfg!(windows) || cols > 1)
+}
+
 /// Run before threads or runtime setup: a launchd launcher forks the core here.
 pub fn daemon_startup() -> bool {
     #[cfg(target_os = "macos")]
