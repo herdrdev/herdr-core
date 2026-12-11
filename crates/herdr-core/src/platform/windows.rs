@@ -293,6 +293,19 @@ pub struct Listener {
     next: std::sync::Mutex<Option<Pipe>>,
 }
 
+pub(crate) fn holder_socket(socket: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let name = socket.file_name().unwrap_or(socket.as_os_str()).to_ascii_lowercase();
+    // A separate namespace from the old .holder.sock names, independent of the socket length.
+    socket.with_file_name(format!("hc-holder-{:x}.sock", Sha256::digest(name.as_encoded_bytes())))
+}
+
+pub(crate) fn holder_peer_pid(stream: &Stream) -> io::Result<u32> {
+    let mut pid = 0;
+    check(unsafe { GetNamedPipeServerProcessId(stream.0.raw(), &mut pid) })?;
+    Ok(pid)
+}
+
 /// Discover only the legacy holder and the generations belonging to this session.
 pub(crate) fn holder_endpoints(legacy: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
     let dir = legacy.parent().expect("holder socket has a parent");

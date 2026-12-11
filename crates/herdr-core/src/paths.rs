@@ -34,10 +34,8 @@ impl Paths {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| crate::config::load(&config).ok()?.socket.map(PathBuf::from));
-        let (socket, holder_socket) = match chosen {
-            Some(socket) => (socket.clone(), socket.with_extension("holder.sock")),
-            None => (run.join(format!("{prefix}{session}.sock")), run.join(format!("{prefix}{session}.holder.sock"))),
-        };
+        let socket = chosen.unwrap_or_else(|| run.join(format!("{prefix}{session}.sock")));
+        let holder_socket = crate::platform::holder_socket(&socket);
         // Holders listen on `<holder_socket minus .sock>.<id>.sock`: the longest path.
         let longest = holder_socket.as_os_str().len() + 1 + HOLDER_ID;
         let max = crate::platform::MAX_SOCKET_PATH;

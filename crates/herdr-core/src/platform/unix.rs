@@ -85,6 +85,14 @@ pub(crate) fn holder_endpoints(legacy: &Path, prefix: &str) -> io::Result<Vec<Pa
     Ok(sockets)
 }
 
+pub(crate) fn holder_socket(socket: &Path) -> PathBuf {
+    socket.with_extension("holder.sock")
+}
+
+pub(crate) fn holder_peer_pid(_stream: &Stream) -> io::Result<u32> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Any socket path that fits can keep its holders beside it.
 pub fn check_socket(_socket: &Path) -> Result<(), crate::rpc::RpcError> {
     Ok(())
