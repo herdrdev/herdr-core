@@ -1,10 +1,11 @@
 //! Windows: named pipes, ConPTY, job objects, the console API.
 
 use std::collections::BTreeMap;
-use std::ffi::c_void;
+use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -290,6 +291,74 @@ fn new_instance(name: &[u16], first: bool) -> io::Result<Pipe> {
 pub struct Listener {
     name: Vec<u16>,
     next: std::sync::Mutex<Option<Pipe>>,
+}
+
+/// Discover only the legacy holder and the generations belonging to this session.
+pub(crate) fn holder_endpoints(legacy: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
+    let dir = legacy.parent().expect("holder socket has a parent");
+    let pattern = format!("{prefix}*.sock");
+    let legacy_name = legacy.as_os_str();
+    let mut sockets = Vec::new();
+    for query in [legacy_name, OsStr::new(&pattern)] {
+        let names = find_names(query).map_err(|error| {
+            io::Error::new(error.kind(), format!("cannot discover holders for {}: {error}", legacy.display()))
+        })?;
+        for name in names {
+            let path = dir.join(name);
+            let text = path.to_string_lossy();
+            let generation = text.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(".sock"));
+            if path == legacy
+                || generation.is_some_and(|id| {
+                    matches!(id.len(), crate::paths::HOLDER_ID | 32) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            {
+                sockets.push(path);
+            }
+        }
+    }
+    sockets.sort();
+    sockets.dedup();
+    Ok(sockets)
+}
+
+/// Holders are found by name, and a search cannot look below `\\.\pipe\`:
+/// refuse a pipe name with another `\` in it rather than lose its holders.
+pub fn check_socket(socket: &Path) -> Result<(), crate::rpc::RpcError> {
+    let name = socket.to_string_lossy().replace('/', r"\").to_ascii_lowercase();
+    let rest = name.strip_prefix(r"\\.\pipe\").or_else(|| name.strip_prefix(r"\\?\pipe\"));
+    if !rest.is_some_and(|rest| rest.contains('\\')) {
+        return Ok(());
+    }
+    Err(crate::rpc::RpcError::new(
+        "usage",
+        format!("the pipe name {} has a folder in it, so core could not find its holders", socket.display()),
+        r"use a pipe name with no other \ after \\.\pipe\ (HC_SOCKET or socket in the config)",
+    ))
+}
+
+/// The names a `FindFirstFileW` pattern matches: pipes under `\\.\pipe\`, files elsewhere.
+fn find_names(pattern: &OsStr) -> io::Result<Vec<OsString>> {
+    let pattern = wide(pattern);
+    let mut data: WIN32_FIND_DATAW = unsafe { zeroed() };
+    let handle = unsafe { FindFirstFileW(pattern.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_FILE_NOT_FOUND | ERROR_NO_MORE_FILES) => Ok(Vec::new()),
+            _ => Err(error),
+        };
+    }
+
+    let mut names = Vec::new();
+    let error = loop {
+        let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
+        names.push(OsString::from_wide(&data.cFileName[..len]));
+        if unsafe { FindNextFileW(handle, &mut data) } == 0 {
+            break io::Error::last_os_error();
+        }
+    };
+    unsafe { FindClose(handle) };
+    if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) { Ok(names) } else { Err(error) }
 }
 
 pub fn may_autostart(explicit: bool) -> Result<(), crate::rpc::RpcError> {
@@ -869,4 +938,48 @@ pub fn machine_id() -> Option<String> {
 /// Windows has no SIGTERM handoff; a requested restart is bounded by its expiry.
 pub fn boot_id() -> io::Result<Option<String>> {
     Ok(None)
+}
+
+#[cfg(test)]
+mod holder_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn discovers_only_the_named_sessions_legacy_and_current_holders() -> io::Result<()> {
+        let stem = format!(r"\\.\pipe\herdr-test-{}", crate::platform::random_hex());
+        let legacy = PathBuf::from(format!("{stem}.holder.sock"));
+        let prefix = format!("{stem}.holder.");
+        let current = PathBuf::from(format!("{prefix}01234567.sock"));
+        let older = PathBuf::from(format!("{prefix}0123456789abcdef0123456789abcdef.sock"));
+        let other_session = PathBuf::from(format!("{stem}-other.holder.01234567.sock"));
+        let overlapping_session = PathBuf::from(format!("{prefix}dev.holder.01234567.sock"));
+        let non_hex_generation = PathBuf::from(format!("{prefix}not-hex0.sock"));
+        let wrong_suffix = PathBuf::from(format!("{prefix}01234567.other"));
+
+        assert!(holder_endpoints(&legacy, &prefix)?.is_empty());
+        let _listeners = [
+            listen(&legacy)?,
+            listen(&current)?,
+            listen(&older)?,
+            listen(&other_session)?,
+            listen(&overlapping_session)?,
+            listen(&non_hex_generation)?,
+            listen(&wrong_suffix)?,
+        ];
+        let found = holder_endpoints(&legacy, &prefix)?;
+        let mut expected = vec![legacy, current, older];
+        expected.sort();
+        assert_eq!(found, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pipe_name_with_a_folder_is_refused() {
+        for good in [r"\\.\pipe\herdr-core-me-default.sock", r"C:\Users\me\run\core.sock"] {
+            assert!(check_socket(Path::new(good)).is_ok(), "{good}");
+        }
+        for bad in [r"\\.\pipe\team\core.sock", r"\\.\PIPE\a\b", "//./pipe/a/b", r"\\?\pipe\a\b"] {
+            assert!(check_socket(Path::new(bad)).is_err(), "{bad}");
+        }
+    }
 }
