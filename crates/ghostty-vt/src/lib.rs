@@ -895,3 +895,6 @@ fn alloc_call(f: impl FnOnce(*mut *mut u8, *mut usize) -> i32) -> Option<Vec<u8>
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "../zig_args.rs"]
+mod zig_args;

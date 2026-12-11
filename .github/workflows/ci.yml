@@ -128,6 +128,24 @@ jobs:
           fi
           cargo test --locked --no-fail-fast --target ${{ matrix.target }} "${only[@]}" -- --test-threads ${{ matrix.threads }}
 
+  armv7:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: armv7-unknown-linux-musleabihf
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+          use-cache: false
+      - run: sh scripts/check-armv7
+
   upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -173,9 +191,13 @@ jobs:
 
   # Keep the required check name stable; every platform and upgrade must pass.
   ci-ok:
-    needs: [lint, test, upgrade]
+    needs: [lint, test, armv7, upgrade]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: '[ "${{ needs.lint.result }}" = success ] && [ "${{ needs.test.result }}" = success ] && [ "${{ needs.upgrade.result }}" = success ]'
+      - run: >-
+          [ "${{ needs.lint.result }}" = success ] &&
+          [ "${{ needs.test.result }}" = success ] &&
+          [ "${{ needs.armv7.result }}" = success ] &&
+          [ "${{ needs.upgrade.result }}" = success ]
