@@ -711,6 +711,42 @@ async fn handle(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn startup_skips_core_sockets_with_holder_names() -> io::Result<()> {
+        let id = platform::random_hex();
+        let root = std::env::temp_dir().join(format!("hc-holder-alias-{id}"));
+        let stem = format!(r"\\.\pipe\hc-holder-alias-{id}");
+        let paths = |suffix: &str| Paths {
+            socket: format!("{stem}{suffix}.sock").into(),
+            holder_socket: format!("{stem}{suffix}.holder.sock").into(),
+            state: root.join(format!("core{suffix}")),
+            config: root.join("config.toml"),
+        };
+        let mut servers = Vec::new();
+        for suffix in [".holder", ".holder.01234567"] {
+            let alias = paths(suffix);
+            alias.create_dirs()?;
+            let mut listener = AsyncListener::serve(alias.socket.clone())?;
+            let core = Core::start(alias, api::CoreInfo { id: id.clone(), name: suffix.into() })?;
+            servers.push(tokio::spawn(async move {
+                let (read, write) = listener.accept().await?;
+                connection(core, read, write).await
+            }));
+        }
+        let own = paths("");
+        own.create_dirs()?;
+        let starter = tokio::task::spawn_blocking(move || Core::start(own, api::CoreInfo { id, name: "test".into() }));
+        let started = tokio::time::timeout(std::time::Duration::from_secs(5), starter).await;
+        for server in servers {
+            server.abort(); // Release the client read before reporting a timeout.
+            let _ = server.await;
+        }
+        drop(started.expect("a core endpoint must not hold up holder discovery").unwrap()?);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
     #[test]
     fn a_disk_under_another_machine_id_is_a_new_machine_without_the_old_ones_life() {
         let dir = std::env::temp_dir().join(format!("hc-identity-{}", platform::random_hex()));

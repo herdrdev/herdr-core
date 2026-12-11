@@ -306,7 +306,12 @@ pub(crate) fn holder_endpoints(legacy: &Path, prefix: &str) -> io::Result<Vec<Pa
         for name in names {
             let path = dir.join(name);
             let text = path.to_string_lossy();
-            if path == legacy || (text.starts_with(prefix) && text.ends_with(".sock")) {
+            let generation = text.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(".sock"));
+            if path == legacy
+                || generation.is_some_and(|id| {
+                    matches!(id.len(), crate::paths::HOLDER_ID | 32) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            {
                 sockets.push(path);
             }
         }
@@ -947,11 +952,20 @@ mod holder_discovery_tests {
         let current = PathBuf::from(format!("{prefix}01234567.sock"));
         let older = PathBuf::from(format!("{prefix}0123456789abcdef0123456789abcdef.sock"));
         let other_session = PathBuf::from(format!("{stem}-other.holder.01234567.sock"));
+        let overlapping_session = PathBuf::from(format!("{prefix}dev.holder.01234567.sock"));
+        let non_hex_generation = PathBuf::from(format!("{prefix}not-hex0.sock"));
         let wrong_suffix = PathBuf::from(format!("{prefix}01234567.other"));
 
         assert!(holder_endpoints(&legacy, &prefix)?.is_empty());
-        let _listeners =
-            [listen(&legacy)?, listen(&current)?, listen(&older)?, listen(&other_session)?, listen(&wrong_suffix)?];
+        let _listeners = [
+            listen(&legacy)?,
+            listen(&current)?,
+            listen(&older)?,
+            listen(&other_session)?,
+            listen(&overlapping_session)?,
+            listen(&non_hex_generation)?,
+            listen(&wrong_suffix)?,
+        ];
         let found = holder_endpoints(&legacy, &prefix)?;
         let mut expected = vec![legacy, current, older];
         expected.sort();

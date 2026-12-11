@@ -1,5 +1,5 @@
 use super::*;
-use std::io::BufReader;
+use std::io::{BufRead, BufReader};
 
 impl Core {
     /// A holder of our build for new terminals, started if there is none.
@@ -21,7 +21,9 @@ impl Core {
             format!("{}{}.sock", self.holder_prefix(), &crate::platform::random_hex()[..crate::paths::HOLDER_ID]);
         crate::client::spawn_detached(&self.paths, &["hold", "--socket", &socket], "holder.log")?;
         let stream = crate::client::wait_for_socket(socket.as_ref(), "holder").map_err(io::Error::other)?;
-        self.take_over(stream, true, socket.as_ref(), None).map(drop)
+        self.take_over(stream, true, socket.as_ref(), None)?
+            .ok_or_else(|| io::Error::other("holder socket is a core endpoint"))
+            .map(drop)
     }
 
     /// Holder sockets are `<session>.holder.<id>.sock`, next to `<session>.holder.sock`
@@ -54,7 +56,7 @@ impl Core {
                 other => other,
             };
             match connected {
-                Ok(stream) => adopted.extend(self.take_over(stream, false, &socket, None)?),
+                Ok(stream) => adopted.extend(self.take_over(stream, false, &socket, None)?.unwrap_or_default()),
                 Err(err)
                     if matches!(
                         err.kind(),
@@ -107,7 +109,7 @@ impl Core {
         Ok(())
     }
 
-    /// Takes over one holder and adopts what it runs; returns the adopted ids.
+    /// Takes over one holder and adopts what it runs; a core endpoint is skipped.
     /// `answered` is dropped once the holder's welcome and tails are in.
     pub(super) fn take_over(
         self: &Arc<Self>,
@@ -115,12 +117,17 @@ impl Core {
         require_current: bool,
         path: &std::path::Path,
         answered: Option<mpsc::Sender<()>>,
-    ) -> io::Result<Vec<u32>> {
-        std::io::Write::write_all(
-            &mut stream,
-            &proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION, tail_offsets: true }),
-        )?;
+    ) -> io::Result<Option<Vec<u32>>> {
+        let mut hello = serde_json::to_vec(&proto::Hello { version: proto::VERSION, tail_offsets: true })?;
+        // Trailing JSON whitespace lets an aliased line-based core reply without changing holder compatibility.
+        if platform::HOLDER_CAN_ALIAS_CORE {
+            hello.push(b'\n');
+        }
+        std::io::Write::write_all(&mut stream, &proto::frame(proto::HELLO, 0, &hello))?;
         let mut reader = BufReader::with_capacity(64 << 10, stream);
+        if platform::HOLDER_CAN_ALIAS_CORE && reader.fill_buf()?.starts_with(b"{") {
+            return Ok(None);
+        }
         let welcome: proto::Welcome = match proto::read(&mut reader)? {
             Some((proto::WELCOME, _, payload)) => proto::parse(&payload)?,
             _ => return Err(io::Error::other("holder sent no welcome")),
@@ -190,7 +197,7 @@ impl Core {
             let core = self.clone();
             std::thread::spawn(move || core.nudge(nudge));
         }
-        Ok(adopted)
+        Ok(Some(adopted))
     }
 
     /// Matches saved records with what one holder runs. Returns the adopted ids,
@@ -420,7 +427,7 @@ impl Core {
                     socket,
                     Some(answered)
                 ))),
-                Ok(Ok(_))
+                Ok(Ok(Some(_)))
             );
         if taken {
             holder_log::ended(Some(pid), Some(instance), format_args!("{cause}; reconnected"), 0, "unexpected");
