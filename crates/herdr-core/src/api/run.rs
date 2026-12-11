@@ -135,7 +135,7 @@ async fn start<'a>(
     let cwd = crate::exec::folder(p.cwd.as_deref(), from_afar);
     let env = child_env(crate::platform::program_env().await, p.env.clone());
     let identity = terminal_identity(&env);
-    // Set once, at start: an explicit parent, else the calling terminal.
+    // Initial parent: an explicit parent, else the calling terminal.
     let parent = match (&p.parent, &p.caller) {
         (Some(parent), _) => Some(crate::terminals::address(resolve(core, parent)?)),
         // Started from a terminal on the machine that dialed in: `desktop/t3`.
