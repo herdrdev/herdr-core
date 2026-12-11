@@ -89,7 +89,7 @@ pub(crate) fn holder_socket(socket: &Path) -> PathBuf {
     socket.with_extension("holder.sock")
 }
 
-pub(crate) fn holder_log_processes(_log: &Path) -> io::Result<BTreeMap<u32, u64>> {
+pub(crate) fn holder_log_processes(_log: &Path) -> io::Result<std::collections::BTreeMap<u32, u64>> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
