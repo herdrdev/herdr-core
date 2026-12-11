@@ -82,6 +82,8 @@ pub struct LocalNetwork {
     pub names: BTreeMap<EndpointId, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<CachedTicket>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relay_cut: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub equivocation: Option<EquivocationProof>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,9 +103,24 @@ impl LocalNetwork {
             hidden: BTreeSet::new(),
             names: BTreeMap::new(),
             ticket: None,
+            relay_cut: false,
             equivocation: None,
             self_name: None,
         }
+    }
+
+    pub(super) fn hosted_relay_state(&self, now: u64) -> Option<&'static str> {
+        matches!(self.mode, NetworkMode::Hosted { .. }).then(|| {
+            if self.relay_cut {
+                "cut"
+            } else {
+                match &self.ticket {
+                    Some(ticket) if ticket.exp > now => "ok",
+                    Some(_) => "expired",
+                    None => "unreachable",
+                }
+            }
+        })
     }
 
     pub fn secret_key(&self) -> SecretKey {
@@ -466,6 +483,7 @@ mod tests {
             hidden: BTreeSet::new(),
             names: BTreeMap::new(),
             ticket: Some(CachedTicket { token: "tok.sig".into(), exp: 1_700_086_400 }),
+            relay_cut: false,
             equivocation: None,
             self_name: Some("laptop".into()),
         };

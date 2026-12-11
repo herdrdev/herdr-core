@@ -1,7 +1,9 @@
 //! `hc machine …`: adding, listing, logging in to, updating other machines.
 
 use super::*;
-use crate::api::{MachineAccessParams, MachineAddParams, MachineBlockParams, MachineParams, MachineRenameParams};
+use crate::api::{
+    MachineAccessParams, MachineAddParams, MachineBlockParams, MachineParams, MachineRenameParams, MachineRmParams,
+};
 
 #[derive(Subcommand)]
 pub(super) enum MachineCmd {
@@ -17,7 +19,7 @@ pub(super) enum MachineCmd {
     /// Give a machine a new name here.
     Rename(MachineRenameParams),
     /// Forget a machine.
-    Rm(MachineParams),
+    Rm(MachineRmParams),
     /// Update a network device's inbound/outbound scope, admin role, or expiry (admins only).
     #[command(hide = true)]
     Access(MachineAccessParams),
@@ -121,7 +123,7 @@ pub(super) fn machine(
                     };
                     if let Some(member) = m["shadows_network"].as_str() {
                         row.push_str(&format!(
-                            "\n  hides network member {member}; run `hc machine rm {}` to switch",
+                            "\n  hides network member {member}; run `hc machine rm --ssh {}` to switch",
                             s(&m["name"])
                         ));
                     }

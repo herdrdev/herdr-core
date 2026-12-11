@@ -238,7 +238,7 @@ fn print(out: &Out, json: bool) {
 }
 
 fn fail(err: &RpcError, json: bool) -> i32 {
-    if err.kind == "cancelled" {
+    if err.kind == "cancelled" && err.message.is_empty() {
         // Esc in the picker: nothing to report.
     } else if json {
         let body = json!({"error": {"kind": err.kind, "message": err.message, "hint": err.hint}});
@@ -874,6 +874,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("invite", "network.invite.create"),
     ("invite", "network.invite.list"),
     ("invite", "network.invite.cancel"),
+    ("network login start", "network.login.start"),
+    ("network login wait", "network.login.wait"),
+    ("network login cancel", "network.login.cancel"),
     ("network status", "network.status"),
     ("network leave", "network.leave"),
     ("network relays", "network.relays"),

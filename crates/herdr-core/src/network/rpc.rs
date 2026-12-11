@@ -299,7 +299,8 @@ impl Network {
 
         let token = invite.encode().map_err(|err| RpcError::internal(err.to_string()))?;
         guard.id = None;
-        Ok(NetworkInviteResult { id: pending.id, token, admin, expires_at, os_warning })
+        let qr_svg = invite_qr_svg(&token);
+        Ok(NetworkInviteResult { id: pending.id, token, admin, expires_at, os_warning, qr_svg })
     }
 
     pub(crate) fn cancel_invite_rpc(
@@ -640,6 +641,7 @@ impl Network {
                 if let Some(member) = members.iter().find(|m| m.key == key) {
                     view.key = Some(member.key.clone());
                     view.admin = Some(member.admin);
+                    view.machine.temporary |= member.inbound == "nobody";
                     view.inbound = Some(member.inbound.clone());
                     view.outbound = Some(member.outbound.clone());
                     view.expires_at = member.expires_at;
@@ -660,7 +662,8 @@ impl Network {
                     name: member.name,
                     target,
                     via: false,
-                    temporary: member.key.parse::<EndpointId>().ok().is_some_and(|k| hidden.contains(&k)),
+                    temporary: member.inbound == "nobody"
+                        || member.key.parse::<EndpointId>().ok().is_some_and(|k| hidden.contains(&k)),
                     session: None,
                     id,
                     host: String::new(),
@@ -681,6 +684,25 @@ impl Network {
             });
         }
     }
+}
+
+fn invite_qr_svg(token: &str) -> Option<String> {
+    use std::fmt::Write as _;
+
+    let qr = qrcode::QrCode::with_error_correction_level(token.as_bytes(), qrcode::EcLevel::L).ok()?;
+    let margin = 4;
+    let size = qr.width() + 2 * margin;
+    let mut modules = String::new();
+    for y in 0..qr.width() {
+        for x in 0..qr.width() {
+            if qr[(x, y)] == qrcode::Color::Dark {
+                let _ = write!(modules, "M{} {}h1v1h-1z", x + margin, y + margin);
+            }
+        }
+    }
+    Some(format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" shape-rendering="crispEdges"><path fill="white" d="M0 0h{size}v{size}H0z"/><path fill="black" d="{modules}"/></svg>"#
+    ))
 }
 
 fn client_rpc_error(err: client::ClientError) -> RpcError {
@@ -784,6 +806,7 @@ fn status_with(
             sync_state: Some(sync.as_str().into()),
             sync_error,
             ticket_exp: local.ticket.as_ref().map(|t| t.exp),
+            relay_state: local.hosted_relay_state(now).map(str::to_string),
             equivocated: local.equivocation.is_some(),
             members: state.map(|s| member_views(local, s, peer_cores, own)).unwrap_or_default(),
             blocked,

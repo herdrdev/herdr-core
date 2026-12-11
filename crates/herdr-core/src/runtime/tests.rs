@@ -669,7 +669,7 @@ fn on_fake_holder(root: &std::path::Path, answers: &[&str]) -> (Arc<Core>, u32, 
             });
         }
     });
-    core.take_over(platform::connect(&socket).unwrap(), false, &socket, None).unwrap();
+    assert!(core.take_over(platform::connect(&socket).unwrap(), false, &socket, None).unwrap().is_some());
     (core, id, reports)
 }
 

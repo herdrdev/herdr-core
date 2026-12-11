@@ -309,6 +309,7 @@ async fn run(
                 Ok(resp) => {
                     let mut candidate = local.clone();
                     candidate.ticket = Some(CachedTicket { token: resp.ticket, exp: resp.exp });
+                    candidate.relay_cut = false;
                     if let NetworkMode::Hosted { relays, .. } = &mut candidate.mode
                         && !resp.relays.is_empty()
                     {
@@ -326,7 +327,9 @@ async fn run(
                 }
                 Err(ClientError::Cut(msg)) => {
                     eprintln!("core: hosted relay access cut (starting endpoint for direct P2P): {msg}");
-                    if local.ticket.take().is_some() {
+                    if !local.relay_cut || local.ticket.is_some() {
+                        local.relay_cut = true;
+                        local.ticket = None;
                         let _ = store::save_matching_network(&core.paths, &local);
                     }
                 }
@@ -923,23 +926,34 @@ async fn poll_mirror_once(
     Ok(PollOutcome::Continue { retry_after: None })
 }
 
+async fn sleep_until_wall_clock(deadline: u64) {
+    loop {
+        let now = clock();
+        if now >= deadline {
+            return;
+        }
+        // Short sleep slices bound wall-clock drift across host suspend/resume (where CLOCK_MONOTONIC pauses).
+        tokio::time::sleep(Duration::from_secs(deadline.saturating_sub(now).min(30))).await;
+    }
+}
+
 async fn ticket_refresh_loop(network: &Arc<Network>, core: &Arc<Core>) -> Result<RunOutcome, RunError> {
-    let ticket_expiry_wait = {
+    let ticket_expiry_deadline = {
         let view = network.lock_view();
         match &view.local.mode {
             NetworkMode::Hosted { .. } => {
                 let now = clock();
-                view.local.ticket.as_ref().filter(|t| t.exp > now).map(|t| Duration::from_secs(t.exp - now))
+                view.local.ticket.as_ref().filter(|t| t.exp > now).map(|t| t.exp)
             }
             NetworkMode::SelfHosted { .. } => None,
         }
     };
-    let relays_active = ticket_expiry_wait.is_some();
+    let relays_active = ticket_expiry_deadline.is_some();
     // Race a single ticket-expiry deadline against the whole refresh loop so an expired ticket
     // always reloads into RelayMode::Disabled (even during a hung fetch or capped-expiry wait).
     let expiry_sleep = async {
-        match ticket_expiry_wait {
-            Some(wait) => tokio::time::sleep(wait).await,
+        match ticket_expiry_deadline {
+            Some(deadline) => sleep_until_wall_clock(deadline).await,
             None => std::future::pending::<()>().await,
         }
     };
@@ -984,8 +998,13 @@ async fn ticket_refresh_inner(
             continue;
         }
 
-        let delay = retry_delay.take().unwrap_or_else(|| ticket_refresh_delay(clock(), exp));
-        tokio::time::sleep(delay).await;
+        if let Some(delay) = retry_delay.take() {
+            tokio::time::sleep(delay).await;
+        } else {
+            let now = clock();
+            let target = now.saturating_add(ticket_refresh_delay(now, exp).as_secs());
+            sleep_until_wall_clock(target).await;
+        }
 
         let client = match HttpClient::cloud(&cloud_url) {
             Ok(c) => c,
@@ -1006,6 +1025,7 @@ async fn ticket_refresh_inner(
                 }
                 let mut candidate = network.lock_view().local.clone();
                 candidate.ticket = Some(CachedTicket { token: resp.ticket, exp: resp.exp });
+                candidate.relay_cut = false;
                 if let NetworkMode::Hosted { relays, .. } = &mut candidate.mode
                     && !resp.relays.is_empty()
                 {
@@ -1016,6 +1036,7 @@ async fn ticket_refresh_inner(
                     Ok(true) => {
                         let mut view = network.lock_view();
                         view.local.ticket = candidate.ticket;
+                        view.local.relay_cut = false;
                         view.local.mode = candidate.mode;
                         // Reload so iroh spawns fresh ActiveRelayActors with the new auth_token
                         // (iroh 1.5 caches connection_opts.auth_token when each relay actor starts).
@@ -1037,7 +1058,10 @@ async fn ticket_refresh_inner(
                 eprintln!("core: hosted relay access cut during ticket refresh (parking relays): {msg}");
                 let snapshot = {
                     let mut view = network.lock_view();
-                    view.local.ticket.take().map(|_| view.local.clone())
+                    let changed = !view.local.relay_cut || view.local.ticket.is_some();
+                    view.local.relay_cut = true;
+                    view.local.ticket = None;
+                    changed.then(|| view.local.clone())
                 };
                 if let Some(snapshot) = snapshot {
                     let _ = store::save_matching_network(&core.paths, &snapshot);

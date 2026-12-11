@@ -60,7 +60,7 @@ impl std::error::Error for ClientError {}
 
 impl From<ClientError> for io::Error {
     fn from(err: ClientError) -> Self {
-        io::Error::other(err.to_string())
+        io::Error::other(err)
     }
 }
 
