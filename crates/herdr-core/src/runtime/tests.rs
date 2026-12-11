@@ -592,6 +592,7 @@ fn startup_recovers_a_recorded_holder_at_its_old_pipe_name() -> io::Result<()> {
     let pid = std::process::id();
     let registry = Registry { holder_pids: [(id.clone(), pid)].into(), ..Default::default() };
     write_atomic(&paths.state.join("terminals.json"), &serde_json::to_vec(&registry)?)?;
+    let log = std::fs::File::create(paths.state.join("holder.log"))?;
     let listener = platform::listen(&old_holder)?;
     let (close, closed) = mpsc::channel();
     let welcome = proto::Welcome {
@@ -617,6 +618,7 @@ fn startup_recovers_a_recorded_holder_at_its_old_pipe_name() -> io::Result<()> {
     let _ = close.send(());
     peer.join().unwrap()?;
     drop(core);
+    drop(log);
     remove_root(&root);
     Ok(())
 }

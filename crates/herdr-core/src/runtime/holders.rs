@@ -42,14 +42,33 @@ impl Core {
             .map(|path| (path, false))
             .collect();
         let legacy = self.paths.socket.with_extension("holder.sock");
-        let legacy_pids = self.lock().reg.holder_pids.clone();
-        if platform::HOLDER_CAN_ALIAS_CORE && legacy != *primary && !legacy_pids.is_empty() {
-            sockets.extend(
+        let (legacy_owners, legacy_pids) = if platform::HOLDER_CAN_ALIAS_CORE && legacy != *primary {
+            let (pids, has_holders) = {
+                let reg = &self.lock().reg;
+                let has_holders = !reg.holder_pids.is_empty()
+                    || reg
+                        .terminals
+                        .values()
+                        .any(|t| t.is_live() && t.holder.as_ref().or(reg.holder.as_ref()).is_some());
+                (reg.holder_pids.clone(), has_holders)
+            };
+            let legacy_paths = if has_holders {
                 platform::holder_endpoints(&legacy, &Self::holder_prefix(&legacy))?
-                    .into_iter()
-                    .map(|path| (path, true)),
-            );
-        }
+            } else {
+                Vec::new()
+            };
+            let log = self.paths.state.join("holder.log");
+            let owners = if !legacy_paths.is_empty() && log.try_exists()? {
+                platform::holder_log_processes(&log)?
+            } else {
+                Default::default()
+            };
+            sockets.extend(legacy_paths.into_iter().map(|path| (path, true)));
+            (owners, pids)
+        } else {
+            Default::default()
+        };
+        let mut unverified_legacy = false;
         let mut adopted = HashSet::new();
         for (socket, legacy) in sockets {
             let connected = match platform::connect(&socket) {
@@ -69,13 +88,15 @@ impl Core {
             };
             match connected {
                 Ok(stream) => {
-                    // The old peer must belong to this registry before HELLO takes ownership.
+                    // HELLO drops the previous connection, so verify the session's log owner first.
                     let expected = if legacy {
-                        let pid = platform::holder_peer_pid(&stream)?;
-                        let Some((instance, _)) = legacy_pids.iter().find(|(_, known)| **known == pid) else {
+                        let (pid, start) = platform::holder_peer_identity(&stream)?;
+                        let instance = legacy_pids.iter().find(|(_, known)| **known == pid).map(|(id, _)| id.as_str());
+                        if legacy_owners.get(&pid) != Some(&start) {
+                            unverified_legacy |= instance.is_some() || legacy_pids.is_empty();
                             continue;
-                        };
-                        Some(instance.as_str())
+                        }
+                        instance
                     } else {
                         None
                     };
@@ -106,6 +127,9 @@ impl Core {
             .filter(|t| t.is_live() && !(t.program_lost() && t.holder.is_none()) && !adopted.contains(&t.id()))
             .map(|t| t.id())
             .collect();
+        if unverified_legacy && !lost.is_empty() {
+            return Err(io::Error::other("cannot verify a running legacy holder against this session's holder.log"));
+        }
         holder_log::startup(&st.reg, &lost);
         let State { reg, holders, disconnected, .. } = &mut *st;
         reg.holder_pids

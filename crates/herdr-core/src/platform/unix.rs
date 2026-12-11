@@ -89,7 +89,11 @@ pub(crate) fn holder_socket(socket: &Path) -> PathBuf {
     socket.with_extension("holder.sock")
 }
 
-pub(crate) fn holder_peer_pid(_stream: &Stream) -> io::Result<u32> {
+pub(crate) fn holder_log_processes(_log: &Path) -> io::Result<BTreeMap<u32, u64>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub(crate) fn holder_peer_identity(_stream: &Stream) -> io::Result<(u32, u64)> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
