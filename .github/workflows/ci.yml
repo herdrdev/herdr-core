@@ -130,7 +130,7 @@ jobs:
             git -C $old submodule update --init --depth=1 vendor/ghostty
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'herdr-v0.1.22-target'
           cargo build --manifest-path "$old/Cargo.toml" --locked --target ${{ matrix.target }} --bin herdr-core
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $bin = Join-Path $env:RUNNER_TEMP 'herdr-core-v0.1.22.exe'
