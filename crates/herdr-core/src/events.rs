@@ -158,7 +158,7 @@ impl Core {
         self.emit_from(st, kind, id, data, None);
     }
 
-    /// A change that may move a terminal into or out of a filter (labels), or
+    /// A change that may move a terminal into or out of a filter (labels, parent), or
     /// a removal (the record is already gone): subscribers that matched it as
     /// it `was` hear about it too, or they'd keep it forever. One it newly
     /// matches gets the whole record with it, to add.

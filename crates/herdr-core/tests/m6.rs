@@ -155,6 +155,143 @@ fn children_end_with_their_parent_unless_they_asked_to_outlive_it() {
 }
 
 #[test]
+fn adopt_moves_terminals_under_a_new_parent_who_keeps_their_lifetime_choices() {
+    let s = session();
+    let old = run(&s, &[], "sleep 100");
+    let new = run(&s, &[], "sleep 100");
+    let a = run(&s, &["--parent", &old, "--name", "helper"], "sleep 100");
+    let b = run(&s, &["--parent", &old, "--outlive-parent"], "sleep 100");
+    let r = hc_in(&s, &new, &["adopt", "helper", &b]);
+    assert_eq!(r["terminals"].as_array().unwrap().len(), 2);
+    for id in [&a, &b] {
+        assert_eq!(get(&s, id)["parent"], new);
+    }
+    s.json(&["kill", &old]);
+    assert_eq!(get(&s, &a)["state"], "live", "no longer the old parent's child");
+    s.json(&["kill", &new]);
+    wait_until("adopted child ends with its new parent", || get(&s, &a)["state"] == "finished");
+    assert_eq!(get(&s, &b)["state"], "live", "outlive choice survives adoption");
+    let lead = run(&s, &[], "sleep 100");
+    s.json(&["adopt", &b, "--parent", &lead]);
+    assert_eq!(get(&s, &b)["parent"], lead, "adopted after its parent finished");
+}
+
+#[test]
+fn adopt_refuses_cycles_unknown_remote_and_finished_parents_without_moving_any() {
+    let s = session();
+    let p = run(&s, &[], "sleep 100");
+    let kid = run(&s, &["--parent", &p], "sleep 100");
+    let grandkid = run(&s, &["--parent", &kid], "sleep 100");
+    let other = run(&s, &[], "sleep 100");
+    let err = |args: &[&str]| s.err(args).1["error"].clone();
+    for target in [&kid, &grandkid] {
+        let cycle = err(&["adopt", &kid, "--parent", target]);
+        assert_eq!(cycle["kind"], "invalid_params");
+        assert!(cycle["message"].as_str().unwrap().contains("cycle"), "{cycle}");
+    }
+    assert_eq!(err(&["adopt", &grandkid, "missing", "--parent", &other])["kind"], "not_found");
+    assert_eq!(get(&s, &grandkid)["parent"], kid, "a refused batch moves nothing");
+    assert_eq!(err(&["adopt", "elsewhere/t1", "--parent", &other])["kind"], "machine_unknown");
+    let dead = run(&s, &[], "exit 0");
+    wait_until("dead", || get(&s, &dead)["state"] == "finished");
+    assert_eq!(err(&["adopt", &kid, "--parent", &dead])["kind"], "finished");
+    assert_eq!(err(&["adopt", &kid])["kind"], "needs_target");
+}
+
+#[test]
+fn adopt_events_reach_both_parent_filters_and_a_pending_child_wait() {
+    let s = session();
+    let old = run(&s, &[], "sleep 100");
+    let new = run(&s, &[], "sleep 100");
+    let busy = run(&s, &["--parent", &new], "r state=working; sleep 100");
+    let kid = run(&s, &["--parent", &old], "r state=working; w stuck; r state=blocked; sleep 100");
+    wait_until("working", || get(&s, &busy)["reported"] == true && get(&s, &kid)["reported"] == true);
+    let mut before = s.connect();
+    let mut after = s.connect();
+    before.call(1, "events.subscribe", json!({"children_of": old}));
+    after.call(1, "events.subscribe", json!({"children_of": new}));
+    let waiting = wait_children(&s, &new, "any");
+    std::thread::sleep(Duration::from_millis(300));
+    hc_in(&s, &new, &["adopt", &kid]);
+    for conn in [&mut before, &mut after] {
+        let e = next_event(conn, |e| e["params"]["type"] == "parent");
+        assert_eq!(e["params"]["terminal"], kid);
+        assert_eq!(e["params"]["data"]["parent"], new);
+    }
+    touch(&s, "stuck");
+    assert_eq!(ended(&waiting.join().unwrap()), [kid]);
+}
+
+#[test]
+fn adopt_delivers_unseen_stuck_and_exit_notes_but_discards_healthy_turns() {
+    let s = session();
+    let old = run(&s, &[], "sleep 100");
+    let new = run(&s, &[], "stty -echo; r state=idle; while read -r l; do echo \"got:$l\"; done");
+    let blocked = run(&s, &["--parent", &old], "r state=working; r state=blocked; sleep 100");
+    let error = run(&s, &["--parent", &old], "r state=working; r state=error; sleep 100");
+    let exit = run(&s, &["--parent", &old], "exit 4");
+    let healthy = run(&s, &["--parent", &old], "r state=working; r state=done; sleep 100");
+    let quiet = run(&s, &["--parent", &old, "--no-notify"], "r state=blocked; sleep 100");
+    wait_until("ready", || {
+        get(&s, &new)["reported"] == true
+            && get(&s, &blocked)["status"]["state"] == "blocked"
+            && get(&s, &error)["status"]["state"] == "error"
+            && get(&s, &exit)["state"] == "finished"
+            && get(&s, &healthy)["status"]["state"] == "done"
+            && get(&s, &quiet)["reported"] == true
+    });
+    hc_in(&s, &new, &["adopt", &blocked, &error, &exit, &healthy, &quiet]);
+    wait_until("adopted notes", || {
+        let t = text(&s, &new);
+        t.contains(&format!("<hc>{blocked} is blocked"))
+            && t.contains(&format!("<hc>{error} hit an error"))
+            && t.contains(&format!("<hc>{exit} exited (exit 4)"))
+    });
+    let got = text(&s, &new);
+    assert!(!got.contains(&format!("<hc>{healthy}")) && !got.contains(&format!("<hc>{quiet}")), "{got}");
+    let news = hc_in(&s, &new, &["wait", "--children", "any", "--timeout", "0.2"]);
+    assert!(ended(&news).iter().all(|id| id == &quiet), "no healthy earlier turn or delivered note: {news}");
+}
+
+#[test]
+fn adopt_does_not_replay_delivered_notes_and_routes_future_news_to_the_new_parent() {
+    let s = session();
+    let echo = "stty -echo; r state=idle; while read -r l; do echo \"got:$l\"; done";
+    let old = run(&s, &[], echo);
+    let new = run(&s, &[], echo);
+    let kid = run(&s, &["--parent", &old], "r state=blocked; w next; r state=working; r state=error; sleep 100");
+    wait_until("old note delivered", || text(&s, &old).contains(&format!("<hc>{kid} is blocked")));
+    hc_in(&s, &new, &["adopt", &kid]);
+    touch(&s, "next");
+    wait_until("new note delivered", || text(&s, &new).contains(&format!("<hc>{kid} hit an error")));
+    assert!(!text(&s, &new).contains("is blocked"));
+    assert!(!text(&s, &old).contains("hit an error"));
+}
+
+#[test]
+fn adopt_into_a_pending_all_wait_keeps_notes_and_rm_results_for_that_wait() {
+    let s = session();
+    let old = run(&s, &[], "sleep 100");
+    let new = run(&s, &[], "stty -echo; r state=working; while read -r l; do echo \"got:$l\"; done");
+    let busy = run(&s, &["--parent", &new], "r state=working; w done; r state=done; sleep 100");
+    let kid = run(&s, &["--parent", &old, "--rm"], "r state=blocked; w exit; exit 9");
+    wait_until("ready", || {
+        get(&s, &busy)["reported"] == true && get(&s, &kid)["reported"] == true && get(&s, &new)["reported"] == true
+    });
+    let waiting = wait_children(&s, &new, "all");
+    std::thread::sleep(Duration::from_millis(300));
+    hc_in(&s, &new, &["adopt", &kid]);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!text(&s, &new).contains("<hc>"), "the wait is collecting adopted news");
+    touch(&s, "exit");
+    wait_until("exit retained", || get(&s, &kid)["state"] == "finished");
+    touch(&s, "done");
+    let r = waiting.join().unwrap();
+    assert!(r["children"].as_array().unwrap().iter().any(|c| c["terminal"] == kid && c["exit_code"] == 9), "{r}");
+    wait_until("removed after wait", || s.hc(&["get", &kid]).status.code() == Some(3));
+}
+
+#[test]
 fn only_a_blocked_errored_or_exited_child_is_a_note() {
     let s = session();
     let p = run(&s, &[], "stty -echo; r state=idle; while read -r l; do echo \"parent-got:$l\"; done");

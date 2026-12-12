@@ -390,6 +390,25 @@ pub struct TerminalParams {
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct AdoptParams {
+    /// Terminals to move (addresses or names), live or finished. Local terminals only.
+    #[arg(value_name = "TERMINAL", required = true)]
+    pub terminals: Vec<String>,
+    /// New live parent (default: the calling terminal). Refused if it is one of them or under one.
+    #[arg(long, value_name = "T")]
+    pub parent: Option<String>,
+    /// Who is calling (HC_TERMINAL_ID inside a terminal).
+    #[arg(skip)]
+    pub caller: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct AdoptResult {
+    /// The named terminals with their new parent.
+    pub terminals: Vec<Public>,
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct ListParams {
     /// Include finished terminals.
     #[arg(long)]

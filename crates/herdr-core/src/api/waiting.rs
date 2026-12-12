@@ -42,7 +42,7 @@ pub(super) async fn terminal_wait(core: Ctx<'_>, p: WaitParams) -> Result<WaitRe
 /// A caller's wait in progress: while it runs, its parent needs no note about it.
 pub(super) struct Watching {
     core: Arc<Core>,
-    key: Option<(String, u32)>,
+    key: Option<(String, Option<u32>)>,
 }
 
 impl Drop for Watching {
@@ -71,7 +71,7 @@ pub(super) async fn watched(core: &Arc<Core>, caller: Option<String>, id: u32, s
 /// caller needs no note, and what it returns is seen before that ends (an
 /// exit it reports never becomes a note too).
 pub(super) async fn watch(core: &Arc<Core>, caller: Option<String>, id: u32, spec: WaitSpec) -> WaitResult {
-    let key = caller.clone().map(|c| (c, id));
+    let key = caller.clone().map(|c| (c, Some(id)));
     if let Some(key) = &key {
         *core.lock().waiting.entry(key.clone()).or_default() += 1;
     }
@@ -276,17 +276,14 @@ pub(super) async fn wait_children(
             && (!t.reported || t.first_task_turn.is_some() || t.status.as_ref().is_some_and(|s| s.state == "working"))
     };
     // While the caller waits on them, it needs no notes about them.
-    let (start, _watching): (std::collections::HashMap<u32, u64>, Vec<Watching>) = {
+    let (start, _watching): (std::collections::HashMap<u32, u64>, Watching) = {
         let mut st = core.lock();
         let kids = kids_of(&st);
-        let watching = kids
-            .iter()
-            .filter_map(|t| caller.clone().map(|c| (c, t.id())))
-            .map(|key| {
-                *st.waiting.entry(key.clone()).or_default() += 1;
-                Watching { core: core.clone(), key: Some(key) }
-            })
-            .collect();
+        let key = listen.then(|| (address.clone(), None));
+        if let Some(key) = &key {
+            *st.waiting.entry(key.clone()).or_default() += 1;
+        }
+        let watching = Watching { core: core.clone(), key };
         (kids.iter().map(|t| (t.id(), t.news)).collect(), watching)
     };
     let news = |t: &Terminal| match listen {

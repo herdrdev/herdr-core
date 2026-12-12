@@ -18,6 +18,7 @@ Terminals
   ls                          list live terminals (--all: finished too)
                               --table prints a table even when piped
   get <t>                     show one terminal
+  adopt <t>...                move terminals under you (--parent <t>: under it)
   attach [t]                  put this terminal on it (ctrl+\ detaches)
   read <t>                    print its screen and history
   kill <t>                    end its program
@@ -72,6 +73,22 @@ Examples
   hc run reviewer "review src/x.rs"        a template with a task
 
 Agent? Run: hc --skill
+```
+
+## hc adopt
+
+```text
+Move local terminals under a new parent
+
+Usage: hc adopt [OPTIONS] <TERMINAL>...
+
+Arguments:
+  <TERMINAL>...  Terminals to move (addresses or names), live or finished. Local terminals only
+
+Options:
+      --json        JSON output even in a terminal
+      --parent <T>  New live parent (default: the calling terminal). Refused if it is one of them or under one
+  -h, --help        Print help
 ```
 
 ## hc attach
