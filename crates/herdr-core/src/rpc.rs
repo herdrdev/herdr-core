@@ -64,6 +64,7 @@ impl RpcError {
             "blocked" => 9,
             "status_mismatch" => 10,
             "finished" => 11,
+            "draft" => 12,
             "cancelled" => 130,
             _ => 1,
         }

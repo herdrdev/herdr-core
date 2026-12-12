@@ -3725,6 +3725,13 @@
           "message": "status_mismatch"
         },
         {
+          "code": -32000,
+          "data": {
+            "kind": "draft"
+          },
+          "message": "draft"
+        },
+        {
           "code": -32602,
           "data": {
             "kind": "invalid_params"
@@ -3792,6 +3799,15 @@
               }
             ],
             "description": "Only type if the status is exactly this."
+          }
+        },
+        {
+          "description": "Refuse at once (kind `draft`) when a person has an unsent draft, instead\nof waiting for it and then typing after it. Nothing is typed.",
+          "name": "refuse_draft",
+          "required": false,
+          "schema": {
+            "description": "Refuse at once (kind `draft`) when a person has an unsent draft, instead\nof waiting for it and then typing after it. Nothing is typed.",
+            "type": "boolean"
           }
         },
         {
