@@ -549,6 +549,21 @@ impl HttpClient {
         Ok(resp)
     }
 
+    pub(crate) async fn renew_ticket(&self, token: &str) -> Result<usize, ClientError> {
+        #[derive(Deserialize)]
+        struct Coverage {
+            covered: usize,
+        }
+        let bearer = format!("Bearer {token}");
+        let res = self.send(Method::POST, "/v1/ticket", &[("authorization", &bearer)], Vec::new(), 4096).await?;
+        match res.status {
+            StatusCode::OK => Ok(decode_json::<Coverage>(&res.body)?.covered),
+            StatusCode::FORBIDDEN => Err(ClientError::Cut("relay denied renewal".into())),
+            StatusCode::NOT_FOUND => Err(ClientError::NotFound("relay does not support renewal".into())),
+            status => Err(ClientError::Status(status.as_u16(), "relay renewal failed".into())),
+        }
+    }
+
     // --- Self-hosted relay mirror endpoints ------------------------------------
 
     pub(crate) async fn self_hosted_claim(

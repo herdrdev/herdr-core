@@ -1,5 +1,77 @@
 use super::*;
 
+#[tokio::test]
+async fn renewal_rearms_expiry_and_stops_on_reload() {
+    let calls = std::cell::Cell::new(0);
+    let result = refresh_until_reload(Some(clock() + 60), |active| {
+        assert!(active);
+        async {
+            calls.set(calls.get() + 1);
+            match calls.get() {
+                1 => Ok(Some(clock() + 120)),
+                2 => Ok(Some(clock())),
+                _ => panic!("the new deadline must cancel the next refresh"),
+            }
+        }
+    })
+    .await;
+    assert!(matches!(result, Ok(RunOutcome::Reload)));
+    assert_eq!(calls.get(), 2, "a confirmed extension must start another cycle");
+}
+
+async fn relay(status: u16, covered: usize) -> (iroh::RelayUrl, HttpClient) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = vec![0; 4096];
+        let mut n = 0;
+        while !bytes[..n].ends_with(b"\r\n\r\n") {
+            let read = socket.read(&mut bytes[n..]).await.unwrap();
+            assert!(read > 0);
+            n += read;
+        }
+        let req = std::str::from_utf8(&bytes[..n]).unwrap().to_lowercase();
+        assert!(req.starts_with("post /v1/ticket ") && req.contains("authorization: bearer token"));
+        let body = json!({"covered":covered}).to_string();
+        socket
+            .write_all(format!("HTTP/1.1 {status} test\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+            .await
+            .unwrap();
+    });
+    (net::relay_url(&url).unwrap(), HttpClient::relay(&url, None).unwrap())
+}
+#[tokio::test]
+async fn relay_403_parks_across_reload_even_with_a_fresh_cloud_ticket() {
+    let (mut local, state) = hosted_fixture();
+    let now = clock();
+    local.ticket = Some(CachedTicket { token: "token".into(), exp: now + 7200 });
+    let clients = [relay(403, 0).await];
+    let decision = renewal::post_all(&clients, "token", || vec![clients[0].0.clone()]).await;
+    assert_eq!(decision, renewal::Decision::Cut);
+    mark_relay_cut(&mut local);
+    let reloaded: LocalNetwork = serde_json::from_slice(&serde_json::to_vec(&local).unwrap()).unwrap();
+    assert!(!needs_startup_ticket(&reloaded, None, now));
+    assert_eq!(reloaded.hosted_relay_state(now), Some("cut"));
+    assert!(build_relay_specs_at(&reloaded, &state, now).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn renewal_checks_home_coverage_and_prioritizes_cut_over_legacy() {
+    for (status, count, backup, expected) in [
+        (200, 1, 200, renewal::Decision::Covered),
+        (200, 0, 200, renewal::Decision::Retry),
+        (200, 1, 503, renewal::Decision::Retry),
+        (200, 1, 404, renewal::Decision::Reload),
+        (404, 0, 403, renewal::Decision::Cut),
+    ] {
+        let clients = [relay(status, count).await, relay(backup, 0).await];
+        let result = renewal::post_all(&clients, "token", || vec![clients[0].0.clone()]).await;
+        assert_eq!(result, expected);
+    }
+}
+
 #[test]
 fn ticket_refresh_delay_bounds_refresh_window() {
     let now = 1_700_000_000;
@@ -139,8 +211,7 @@ fn mirror_poll_delay_adapts_by_peer_liveness_and_retry_after() {
     assert_eq!(ra_max, Duration::from_secs(3600));
 }
 
-#[test]
-fn build_relay_specs_parks_hosted_without_valid_ticket() {
+fn hosted_fixture() -> (LocalNetwork, NetworkState) {
     use crate::network::chain::{ChainEntry, NetworkState, Op};
     use crate::network::store::{LOCAL_NETWORK_VERSION, LocalNetwork};
     use std::collections::{BTreeMap, BTreeSet};
@@ -163,7 +234,7 @@ fn build_relay_specs_parks_hosted_without_valid_ticket() {
     )
     .unwrap();
     let state = NetworkState::from_genesis(&g).unwrap();
-    let mut local = LocalNetwork {
+    let local = LocalNetwork {
         version: LOCAL_NETWORK_VERSION,
         key: founder.to_bytes(),
         network_id: state.network_id,
@@ -181,6 +252,12 @@ fn build_relay_specs_parks_hosted_without_valid_ticket() {
         equivocation: None,
         self_name: None,
     };
+    (local, state)
+}
+
+#[test]
+fn build_relay_specs_parks_hosted_without_valid_ticket() {
+    let (mut local, state) = hosted_fixture();
     let now = 1_700_000_500;
     assert!(build_relay_specs_at(&local, &state, now).unwrap().is_empty(), "missing ticket parks hosted relays");
 

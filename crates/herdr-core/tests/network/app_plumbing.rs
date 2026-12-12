@@ -121,8 +121,14 @@ fn hosted_relay_status_reports_cut_and_recovers_when_a_ticket_is_issued() {
 
     wait_until("relay cut", || session.json(&["network", "status"])["relay_state"] == "cut");
     cloud.cut_relay(false);
+    let calls = cloud.ticket_refresh_calls();
+    let started = std::time::Instant::now();
     let refreshed = session.connect().call(1, "network.reload", json!({}));
     assert!(refreshed.get("error").is_none(), "{refreshed}");
+    super::wait_until_for("background ticket recovery", std::time::Duration::from_secs(40), || {
+        cloud.ticket_refresh_calls() > calls
+    });
+    assert!(started.elapsed() >= std::time::Duration::from_secs(29), "reload bypassed Cut backoff");
     wait_until("relay ticket renewed", || session.json(&["network", "status"])["relay_state"] == "ok");
 }
 
