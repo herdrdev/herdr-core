@@ -14,13 +14,13 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
         (Some(t), None, _) => p.argv = vec!["sh".into(), "-c".into(), t.command.clone()],
         // The shell is this machine's: the caller may be on another kind.
         (None, Some(line), true) => p.argv = crate::platform::shell_line(&line),
-        (None, None, true) => p.argv = crate::config::load(&core.paths.config)?.shell()?,
+        (None, None, true) => p.argv = core.config.fresh().await?.shell()?,
         (None, None, false) => {}
         _ => return Err(RpcError::invalid_params("give argv or line, not both")),
     }
     let quiet_ready = template.as_ref().is_some_and(|t| t.ready_when_quiet);
     let caller = p.caller.clone();
-    let timeout = if p.wait { Some(wait_timeout(core, p.timeout)?) } else { None }; // checked before it starts
+    let timeout = if p.wait { Some(wait_timeout(core, p.timeout).await?) } else { None }; // checked before it starts
     if p.wait {
         // A pager in a real terminal waits for a person: a waited run would hang on it.
         for pager in ["PAGER", "GIT_PAGER", "GH_PAGER"] {
@@ -124,7 +124,7 @@ async fn start<'a>(
             "run hc server restart on this machine, then retry; see holder.log and core.log in the state directory",
         )
     })?;
-    let settings = crate::config::load(&core.paths.config)?;
+    let settings = core.config.fresh().await?;
     let (cols, rows) = match p.size {
         Some(size) if size.cols > 0 && size.rows > 0 => (size.cols, size.rows),
         Some(_) => return Err(RpcError::invalid_params("size.cols and size.rows must be at least 1")),

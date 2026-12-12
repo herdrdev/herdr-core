@@ -525,8 +525,7 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
         .take()
         .map(|mut stderr| tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await }));
     // It sends heartbeats: a machine silent this long is stuck, not quiet.
-    let silence = crate::config::load(&core.paths.config).unwrap_or_default().machine_timeout()
-        + crate::server::heartbeat_every();
+    let silence = core.config.fresh().await.unwrap_or_default().machine_timeout() + crate::server::heartbeat_every();
     // Silence is no bytes at all: a big frame on a slow link keeps flowing.
     let heard = wire::Heard::default();
     let mut stdout = heard.watch(&mut d.stdout);

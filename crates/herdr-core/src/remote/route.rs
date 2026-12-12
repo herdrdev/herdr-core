@@ -296,7 +296,7 @@ pub fn route(core: &Core, method: &str, params: &Value) -> Result<Option<(To, Va
 
 /// Returns once the machine's line is past dialing (or `machine_timeout` passed).
 pub async fn dialed(core: &Core, id: &str) {
-    let wait = crate::config::load(&core.paths.config).unwrap_or_default().machine_timeout();
+    let wait = core.config.fresh().await.unwrap_or_default().machine_timeout();
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         let changed = core.changed.notified();
@@ -343,7 +343,7 @@ pub(super) async fn line(core: &Core, m: &Machine) -> Result<Arc<Line>, RpcError
 /// How long a call there may take: `machine_timeout`, plus the wait it asks
 /// for when it waits (`wait`, a waited `run` or `send`), and template readiness.
 pub(super) fn deadline_for(core: &Core, method: &str, params: &Value) -> Duration {
-    let config = crate::config::load(&core.paths.config).unwrap_or_default();
+    let config = core.settings();
     if method == "machine.exec" {
         // Its own timeout, then the time to end everything it started.
         let secs = params["timeout"].as_f64().unwrap_or(crate::exec::DEFAULT_TIMEOUT).clamp(0.0, 600.0);
@@ -454,7 +454,9 @@ pub async fn forward_to(core: &Core, to: &To, method: &str, params: Value) -> Re
             // a walked-away draft, but still bound a stuck peer. Its config may
             // differ: never shorten the default allowance using our local cap.
             let draft = if method == "terminal.send" {
-                crate::input::draft_timeout(&core.paths.config)
+                core.settings()
+                    .draft_wait
+                    .unwrap_or_else(crate::input::default_draft_timeout)
                     .max(crate::input::default_draft_timeout())
                     .max(crate::input::quiet())
                     + crate::server::heartbeat_every().min(Duration::from_secs(5))

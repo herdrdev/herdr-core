@@ -354,6 +354,15 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
 /// `json`: print JSON (asked, or piped). `asked`: `--json` itself, not a
 /// program's argument that happens to read `--json`.
 fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcError> {
+    if let Some(Cmd::Connect { session }) = &cmd {
+        if let Some(session) = session {
+            // SAFETY: no other thread runs yet; a core this starts inherits it.
+            unsafe { std::env::set_var("HC_SESSION", session) };
+        }
+        let watch = crate::platform::ConnectStartup::watch().map_err(|e| RpcError::internal(e.to_string()))?;
+        connect(&Paths::from_env()?, watch)?;
+        return Ok(None);
+    }
     let paths = Paths::from_env()?;
     if !matches!(&cmd, Some(Cmd::Serve | Cmd::Hold { .. } | Cmd::Connect { .. })) {
         crate::platform::legacy_bundle_notice(&paths.state);
@@ -551,18 +560,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             }
             Out { json: r, human: String::new() }
         }
-        Cmd::Connect { session } => {
-            let paths = match session {
-                Some(s) => {
-                    // SAFETY: no other thread runs yet; a core this starts inherits it.
-                    unsafe { std::env::set_var("HC_SESSION", s) };
-                    Paths::from_env()?
-                }
-                None => paths,
-            };
-            connect(&paths)?;
-            return Ok(None);
-        }
+        Cmd::Connect { .. } => unreachable!("handled before path lookup"),
         Cmd::Events(p) => {
             follow_events(&paths, to(&p), json)?;
             return Ok(None);
@@ -746,8 +744,9 @@ fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcErro
 }
 
 /// Copies bytes between stdin/stdout and the core: plain or framed, untouched.
-fn connect(paths: &Paths) -> Result<(), RpcError> {
+fn connect(paths: &Paths, startup: crate::platform::ConnectStartup) -> Result<(), RpcError> {
     let stream = crate::platform::connect_for_app(paths)?;
+    drop(startup);
     let mut to_core = stream.try_clone().map_err(|e| RpcError::internal(e.to_string()))?;
     let owed = std::sync::Arc::new(std::sync::Mutex::new(Owed::default()));
     let input = owed.clone();
