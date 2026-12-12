@@ -254,7 +254,13 @@ impl Core {
                 None
             };
             let exact = saved.is_some();
+            let titles = st.reg.titles.remove(&id);
             let mut screen = saved.unwrap_or_else(|| Screen::new(h.cols, h.rows, self.history_bytes()));
+            // The stack goes with the screen it was saved with; a screen rebuilt
+            // from the tail gets only what the tail pushes.
+            if exact && let Some(titles) = titles {
+                screen.set_title_stack(titles);
+            }
             screen.set_xtversion(&st.reg.terminals[&id].identity);
             let replay_from =
                 if exact { h.saved_offset.saturating_sub(h.raw_offset).min(tail.len() as u64) as usize } else { 0 };
