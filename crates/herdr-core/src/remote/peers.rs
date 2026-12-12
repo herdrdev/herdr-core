@@ -12,9 +12,9 @@ pub struct Peer {
     /// What it must hear and couldn't yet (notes for its terminals), oldest first.
     #[serde(default)]
     pub outbox: Vec<Value>,
-    /// Only Home membership can keep this reverse route around.
+    /// Only network membership can keep this reverse route around.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) home: bool,
+    pub(super) network: bool,
 }
 
 pub(super) fn save_peers(core: &Core, st: &State) {
@@ -24,11 +24,11 @@ pub(super) fn save_peers(core: &Core, st: &State) {
     }
 }
 
-pub(crate) fn forget_home_peers(core: &Core, st: &mut State, permitted: &std::collections::BTreeSet<&str>) {
+pub(crate) fn forget_network_peers(core: &Core, st: &mut State, permitted: &std::collections::BTreeSet<&str>) {
     let removed: Vec<_> = st
         .peers
         .iter()
-        .filter(|(id, peer)| peer.home && !permitted.contains(id.as_str()))
+        .filter(|(id, peer)| peer.network && !permitted.contains(id.as_str()))
         .map(|(id, _)| id.clone())
         .collect();
     if removed.is_empty() {

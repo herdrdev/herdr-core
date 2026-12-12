@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Serialize, Deserialize, JsonSchema, Clone)]
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq)]
 pub struct CoreInfo {
     /// Permanent random id, reset only when state is wiped.
     pub id: String,
@@ -20,76 +20,77 @@ pub struct CoreInfo {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct Empty {}
 
-#[derive(Serialize, Deserialize, JsonSchema, clap::Args)]
-pub struct HomeBlockParams {
-    /// Home member name or key.
-    pub member: String,
-    /// Allow this member again under the Home's access rules.
+pub use crate::network::{
+    NetworkAccessResult, NetworkBlockResult, NetworkInviteCancelResult, NetworkInviteCreateParams, NetworkInviteResult,
+    NetworkLeaveResult, NetworkLoginCancelResult, NetworkLoginStartParams, NetworkLoginStartResult,
+    NetworkLoginWaitResult, NetworkRelaysResult, NetworkStatusResult, PendingInviteSummary, RelayEndpointView,
+};
+
+#[derive(Serialize, JsonSchema)]
+pub struct NetworkInviteListResult {
+    pub invites: Vec<PendingInviteSummary>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct NetworkInviteCancelParams {
+    /// Pending invite id or prefix; omit to cancel all pending invites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct NetworkRelaysParams {
+    /// New self-hosted relay endpoint list.
+    pub relays: Vec<RelayEndpointView>,
+    /// Optional one-time claim token when migrating to a newly provisioned self-hosted relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_token: Option<String>,
+}
+
+fn parse_on_off(s: &str) -> Result<bool, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "on" | "true" => Ok(true),
+        "off" | "false" => Ok(false),
+        _ => Err(format!("expected on or off, got {s:?}")),
+    }
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct MachineAccessParams {
+    /// Network device name or key prefix.
+    #[serde(alias = "member")]
+    pub machine: String,
+    /// Who may connect to this device: everyone, nobody, or comma-separated names/keys.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound: Option<String>,
+    /// Who this device may connect to: everyone, off, or comma-separated names/keys.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<String>,
+    /// Promote or demote admin privileges (on|off).
+    #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<bool>,
+    /// Set a new expiry duration from now (e.g. 2h, 7d).
+    #[arg(long, value_name = "DURATION", conflicts_with = "no_expiry")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extend: Option<String>,
+    /// Remove expiry so the device does not expire.
+    #[arg(long, conflicts_with = "extend")]
+    #[serde(default)]
+    pub no_expiry: bool,
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct MachineBlockParams {
+    /// Network device name or key prefix.
+    #[serde(alias = "member")]
+    pub machine: String,
+    /// Allow this device again under the network's access rules.
     #[serde(default)]
     #[arg(long)]
     pub off: bool,
-}
-
-#[derive(Serialize, JsonSchema)]
-pub struct HomeBlockResult {
-    pub key: String,
-    pub blocked: bool,
-}
-
-#[derive(Serialize, JsonSchema)]
-pub struct HomeBlockedMember {
-    pub key: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-}
-
-#[derive(Serialize, JsonSchema)]
-pub struct HomeShadowedMember {
-    /// Home member name hidden by the local SSH entry.
-    pub member: String,
-    /// Local SSH machine name colliding on the same core id.
-    pub machine: String,
-}
-
-#[derive(Serialize, JsonSchema)]
-pub struct HomeStatusResult {
-    /// Whether this core has a saved Home enrollment.
-    pub joined: bool,
-    /// Home endpoint id (when joined).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub home_id: Option<String>,
-    /// Primary Home server address (`host:port`, when joined).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub address: Option<String>,
-    /// This core's member name in the Home (when known).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// This core's member endpoint id (when joined).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
-    /// Control link state: `connected`, `offline`, or `removed`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub control: Option<String>,
-    /// An observed compatibility problem with the control link.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub control_error: Option<String>,
-    /// Members locally blocked on this core.
-    pub blocked: Vec<HomeBlockedMember>,
-    /// Home members hidden by a local SSH machine with the same core id.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub shadowed: Vec<HomeShadowedMember>,
-}
-
-#[derive(Serialize, JsonSchema)]
-pub struct HomeLeaveResult {
-    /// True if a saved Home enrollment was forgotten; false if already not in a Home.
-    pub left: bool,
-    /// Whether the Home accepted the signed self-removal before forgetting the key locally.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub home_notified: Option<bool>,
-    /// The departed member's name on the Home, when known.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
 }
 
 // Request types below are both the API's params (serde, schema) and the CLI's
@@ -302,7 +303,7 @@ pub struct RunParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
     /// Initial size before the program starts. Omitted: the configured
-    /// headless size (default 200 columns by 120 rows). Later viewers resize normally.
+    /// headless size (default 200 columns by 120 rows). Viewer claims set later sizes.
     #[arg(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<InitialSize>,
@@ -502,7 +503,7 @@ pub struct AttachParams {
     #[arg(skip)]
     #[serde(default)]
     pub display: crate::viewers::Display,
-    /// Back after a dropped line: sets the size only once active again.
+    /// Join passively. With no leader, take control only if the grid matches or has never been set.
     #[arg(skip)]
     #[serde(default)]
     pub resumed: bool,
@@ -892,11 +893,11 @@ pub struct MachineAddParams {
     #[arg(long, value_name = "COMMAND")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
-    /// Mark it short-lived (a sandbox for a task), so clients can show it apart
-    /// from machines that stay. hc treats it like any other; remove it with
+    /// Hide from interactive pickers and client sidebars (e.g. short-lived
+    /// sandboxes). hc treats it like any other machine; remove it with
     /// `hc machine rm`.
-    #[arg(long = "temp")]
-    #[serde(default)]
+    #[arg(long = "hidden", alias = "temp")]
+    #[serde(default, alias = "hidden")]
     pub temporary: bool,
     /// Copy this hc there when it has none or one too old, without asking
     /// (for scripts; in a terminal you are asked).
@@ -916,6 +917,16 @@ pub struct MachineAddParams {
 pub struct MachineParams {
     /// The machine's name.
     pub machine: String,
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct MachineRmParams {
+    /// The machine's name.
+    pub machine: String,
+    /// Remove only the SSH entry, even when a network device has the same name.
+    #[arg(long = "ssh")]
+    #[serde(default)]
+    pub ssh_only: bool,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
