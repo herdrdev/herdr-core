@@ -293,11 +293,84 @@ pub struct Listener {
     next: std::sync::Mutex<Option<Pipe>>,
 }
 
+fn folded_pipe_name(name: &OsStr) -> impl Iterator<Item = u16> + '_ {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Wdk::System::SystemServices::RtlUpcaseUnicodeChar;
+    name.encode_wide().map(|unit| unsafe { RtlUpcaseUnicodeChar(unit) })
+}
+
+pub(crate) fn holder_socket(socket: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for unit in folded_pipe_name(socket.file_name().unwrap_or(socket.as_os_str())) {
+        digest.update(unit.to_le_bytes());
+    }
+    // A separate namespace from the old .holder.sock names, independent of the socket length.
+    socket.with_file_name(format!("hc-holder-{:x}.sock", digest.finalize()))
+}
+
+/// Older holders keep their session's log open even if their registry has no PID map.
+pub(crate) fn holder_log_processes(log: &Path) -> io::Result<BTreeMap<u32, u64>> {
+    use windows_sys::Win32::System::RestartManager::*;
+    let path = wide(std::path::absolute(log)?.as_os_str());
+    let result =
+        |code: u32| if code == ERROR_SUCCESS { Ok(()) } else { Err(io::Error::from_raw_os_error(code as i32)) };
+    unsafe {
+        let mut id = 0;
+        let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+        result(RmStartSession(&mut id, 0, key.as_mut_ptr()))?;
+        let processes = (|| {
+            result(RmRegisterResources(id, 1, &path.as_ptr(), 0, null(), 0, null()))?;
+            let mut entries: Vec<RM_PROCESS_INFO> = Vec::new();
+            loop {
+                let mut needed = 0;
+                let mut count = entries.len() as u32;
+                let data = if entries.is_empty() { null_mut() } else { entries.as_mut_ptr() };
+                let status = RmGetList(id, &mut needed, &mut count, data, &mut 0);
+                if status == ERROR_MORE_DATA {
+                    entries.resize(needed as usize, RM_PROCESS_INFO::default());
+                    continue;
+                }
+                result(status)?;
+                return Ok(entries[..count as usize]
+                    .iter()
+                    .map(|entry| {
+                        let process = entry.Process;
+                        (process.dwProcessId, filetime_ticks(process.ProcessStartTime))
+                    })
+                    .collect());
+            }
+        })();
+        RmEndSession(id);
+        processes
+    }
+}
+
+fn filetime_ticks(time: FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
+pub(crate) fn holder_peer_identity(stream: &Stream) -> io::Result<(u32, u64)> {
+    let mut pid = 0;
+    check(unsafe { GetNamedPipeServerProcessId(stream.0.raw(), &mut pid) })?;
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let [mut start, mut exit, mut kernel, mut user]: [FILETIME; 4] = unsafe { zeroed() };
+    check(unsafe { GetProcessTimes(process.as_raw_handle(), &mut start, &mut exit, &mut kernel, &mut user) })?;
+    Ok((pid, filetime_ticks(start)))
+}
+
 /// Discover only the legacy holder and the generations belonging to this session.
 pub(crate) fn holder_endpoints(legacy: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
     let dir = legacy.parent().expect("holder socket has a parent");
     let pattern = format!("{prefix}*.sock");
     let legacy_name = legacy.as_os_str();
+    let legacy_key: Vec<_> = folded_pipe_name(legacy_name).collect();
+    let prefix_key: Vec<_> = folded_pipe_name(OsStr::new(prefix)).collect();
+    let extension: Vec<_> = folded_pipe_name(OsStr::new(".sock")).collect();
     let mut sockets = Vec::new();
     for query in [legacy_name, OsStr::new(&pattern)] {
         let names = find_names(query).map_err(|error| {
@@ -305,11 +378,13 @@ pub(crate) fn holder_endpoints(legacy: &Path, prefix: &str) -> io::Result<Vec<Pa
         })?;
         for name in names {
             let path = dir.join(name);
-            let text = path.to_string_lossy();
-            let generation = text.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(".sock"));
-            if path == legacy
+            let key: Vec<_> = folded_pipe_name(path.as_os_str()).collect();
+            let generation =
+                key.strip_prefix(prefix_key.as_slice()).and_then(|rest| rest.strip_suffix(extension.as_slice()));
+            if key == legacy_key
                 || generation.is_some_and(|id| {
-                    matches!(id.len(), crate::paths::HOLDER_ID | 32) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    matches!(id.len(), crate::paths::HOLDER_ID | 32)
+                        && id.iter().all(|&unit| u8::try_from(unit).is_ok_and(|byte| byte.is_ascii_hexdigit()))
                 })
             {
                 sockets.push(path);

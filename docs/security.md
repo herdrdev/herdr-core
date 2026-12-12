@@ -70,7 +70,7 @@ See [machines](machines.md).
 On Unix, sockets live under `$XDG_RUNTIME_DIR/herdr-core/` when set.
 Otherwise core uses `/run/user/<uid>/herdr-core/` if that runtime directory exists, then falls back to the session's state directory.
 The client socket is named `<session>.sock`; holder sockets sit beside it.
-On Windows, pipe names include the account name and session.
+On Windows, default core pipe names include the account name and session. Holder pipe names are derived from the full core pipe name, so custom names with a shared stem keep separate holders.
 
 `HC_SOCKET` overrides the client endpoint. Otherwise the socket setting in config can override it.
 A custom endpoint does not move the state directory.

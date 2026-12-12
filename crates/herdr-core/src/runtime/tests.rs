@@ -566,13 +566,61 @@ fn a_new_holder_of_another_build_reports_both_identities() {
         io::Write::write_all(&mut holder, &proto::json_frame(proto::WELCOME, 0, &welcome)).unwrap();
         assert_eq!(proto::read(&mut holder).unwrap().unwrap().0, proto::DRAIN);
     });
-    let err = core.take_over(stream, true, &root.join("run/core.holder.x.sock"), None).unwrap_err().to_string();
+    let err = core.take_over(stream, true, &root.join("run/core.holder.x.sock"), None, None).unwrap_err().to_string();
     assert!(err.contains("other-build"), "{err}");
     assert!(err.contains(&crate::client::build_id()), "{err}");
     assert!(core.lock().holders.is_empty());
     fake.join().unwrap();
     drop(core);
     remove_root(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn startup_recovers_a_recorded_holder_at_its_old_pipe_name() -> io::Result<()> {
+    let id = platform::random_hex();
+    let root = std::env::temp_dir().join(format!("hc-legacy-{id}"));
+    let socket: PathBuf = format!(r"\\.\pipe\hc-legacy-{id}.custom").into();
+    let old_holder = socket.with_extension("holder.01234567.sock");
+    let paths = Paths {
+        holder_socket: platform::holder_socket(&socket),
+        socket,
+        state: root.join("state"),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs()?;
+    let pid = std::process::id();
+    let registry = Registry { holder_pids: [(id.clone(), pid)].into(), ..Default::default() };
+    write_atomic(&paths.state.join("terminals.json"), &serde_json::to_vec(&registry)?)?;
+    let log = std::fs::File::create(paths.state.join("holder.log"))?;
+    let listener = platform::listen(&old_holder)?;
+    let (close, closed) = mpsc::channel();
+    let welcome = proto::Welcome {
+        version: proto::VERSION,
+        instance: id.clone(),
+        pid,
+        build: crate::client::build_id(),
+        login_session: platform::login_session(),
+        draining: false,
+        previous: "handover".into(),
+        terminals: vec![],
+    };
+    let peer = std::thread::spawn(move || -> io::Result<()> {
+        let mut holder = listener.incoming().next().unwrap()?;
+        assert_eq!(proto::read(&mut holder)?.unwrap().0, proto::HELLO);
+        holder.write_all(&proto::json_frame(proto::WELCOME, 0, &welcome))?;
+        let _ = closed.recv_timeout(Duration::from_secs(5));
+        Ok(())
+    });
+    let core = Core::start(paths, CoreInfo { id, name: "test".into() })?;
+    let recovered = core.lock().current().map(|holder| holder.pid);
+    assert_eq!(recovered, Some(pid));
+    let _ = close.send(());
+    peer.join().unwrap()?;
+    drop(core);
+    drop(log);
+    remove_root(&root);
+    Ok(())
 }
 
 /// A frame no core can read: the reader of a link that gets it fails.
@@ -640,7 +688,7 @@ fn on_fake_holder(root: &std::path::Path, answers: &[&str]) -> (Arc<Core>, u32, 
             });
         }
     });
-    assert!(core.take_over(platform::connect(&socket).unwrap(), false, &socket, None).unwrap().is_some());
+    assert!(core.take_over(platform::connect(&socket).unwrap(), false, &socket, None, None).unwrap().is_some());
     (core, id, reports)
 }
 

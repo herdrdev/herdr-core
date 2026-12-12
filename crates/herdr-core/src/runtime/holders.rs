@@ -1,5 +1,6 @@
 use super::*;
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 
 impl Core {
     /// A holder of our build for new terminals, started if there is none.
@@ -17,29 +18,59 @@ impl Core {
             return Ok(());
         }
         // 8 hex: unique enough among one session's holders, and socket paths are short (macOS: 104 bytes).
-        let socket =
-            format!("{}{}.sock", self.holder_prefix(), &crate::platform::random_hex()[..crate::paths::HOLDER_ID]);
+        let prefix = Self::holder_prefix(&self.paths.holder_socket);
+        let socket = format!("{prefix}{}.sock", &platform::random_hex()[..crate::paths::HOLDER_ID]);
         crate::client::spawn_detached(&self.paths, &["hold", "--socket", &socket], "holder.log")?;
         let stream = crate::client::wait_for_socket(socket.as_ref(), "holder").map_err(io::Error::other)?;
-        self.take_over(stream, true, socket.as_ref(), None)?
+        self.take_over(stream, true, socket.as_ref(), None, None)?
             .ok_or_else(|| io::Error::other("holder socket is a core endpoint"))
             .map(drop)
     }
 
-    /// Holder sockets are `<session>.holder.<id>.sock`, next to `<session>.holder.sock`
-    /// (older holders: a 32-hex id).
-    pub(super) fn holder_prefix(&self) -> String {
-        let base = self.paths.holder_socket.display().to_string();
+    /// Generated holders insert their id before `.sock` (older holders use 32 hex digits).
+    fn holder_prefix(socket: &Path) -> String {
+        let base = socket.display().to_string();
         format!("{}.", base.strip_suffix(".sock").unwrap_or(&base))
     }
 
     /// At startup: adopt from every holder still running. Live records no holder
     /// runs any more ended with it (a reboot, a killed holder).
     pub(super) fn attach_all(self: &Arc<Self>) -> io::Result<()> {
-        let prefix = self.holder_prefix();
-        let sockets = platform::holder_endpoints(&self.paths.holder_socket, &prefix)?;
+        let primary = &self.paths.holder_socket;
+        let mut sockets: Vec<_> = platform::holder_endpoints(primary, &Self::holder_prefix(primary))?
+            .into_iter()
+            .map(|path| (path, false))
+            .collect();
+        let legacy = self.paths.socket.with_extension("holder.sock");
+        let (legacy_owners, legacy_pids) = if platform::HOLDER_CAN_ALIAS_CORE && legacy != *primary {
+            let (pids, has_holders) = {
+                let reg = &self.lock().reg;
+                let has_holders = !reg.holder_pids.is_empty()
+                    || reg
+                        .terminals
+                        .values()
+                        .any(|t| t.is_live() && t.holder.as_ref().or(reg.holder.as_ref()).is_some());
+                (reg.holder_pids.clone(), has_holders)
+            };
+            let legacy_paths = if has_holders {
+                platform::holder_endpoints(&legacy, &Self::holder_prefix(&legacy))?
+            } else {
+                Vec::new()
+            };
+            let log = self.paths.state.join("holder.log");
+            let owners = if !legacy_paths.is_empty() && log.try_exists()? {
+                platform::holder_log_processes(&log)?
+            } else {
+                Default::default()
+            };
+            sockets.extend(legacy_paths.into_iter().map(|path| (path, true)));
+            (owners, pids)
+        } else {
+            Default::default()
+        };
+        let mut unverified_legacy = false;
         let mut adopted = HashSet::new();
-        for socket in sockets {
+        for (socket, legacy) in sockets {
             let connected = match platform::connect(&socket) {
                 Err(err)
                     if matches!(
@@ -56,7 +87,21 @@ impl Core {
                 other => other,
             };
             match connected {
-                Ok(stream) => adopted.extend(self.take_over(stream, false, &socket, None)?.unwrap_or_default()),
+                Ok(stream) => {
+                    // HELLO drops the previous connection, so verify the session's log owner first.
+                    let expected = if legacy {
+                        let (pid, start) = platform::holder_peer_identity(&stream)?;
+                        let instance = legacy_pids.iter().find(|(_, known)| **known == pid).map(|(id, _)| id.as_str());
+                        if legacy_owners.get(&pid) != Some(&start) {
+                            unverified_legacy |= instance.is_some() || legacy_pids.is_empty();
+                            continue;
+                        }
+                        instance
+                    } else {
+                        None
+                    };
+                    adopted.extend(self.take_over(stream, false, &socket, None, expected)?.unwrap_or_default());
+                }
                 Err(err)
                     if matches!(
                         err.kind(),
@@ -82,6 +127,9 @@ impl Core {
             .filter(|t| t.is_live() && !(t.program_lost() && t.holder.is_none()) && !adopted.contains(&t.id()))
             .map(|t| t.id())
             .collect();
+        if unverified_legacy && !lost.is_empty() {
+            return Err(io::Error::other("cannot verify a running legacy holder against this session's holder.log"));
+        }
         holder_log::startup(&st.reg, &lost);
         let State { reg, holders, disconnected, .. } = &mut *st;
         reg.holder_pids
@@ -117,6 +165,7 @@ impl Core {
         require_current: bool,
         path: &std::path::Path,
         answered: Option<mpsc::Sender<()>>,
+        expected_instance: Option<&str>,
     ) -> io::Result<Option<Vec<u32>>> {
         let mut hello = serde_json::to_vec(&proto::Hello { version: proto::VERSION, tail_offsets: true })?;
         // Trailing JSON whitespace lets an aliased line-based core reply without changing holder compatibility.
@@ -132,6 +181,9 @@ impl Core {
             Some((proto::WELCOME, _, payload)) => proto::parse(&payload)?,
             _ => return Err(io::Error::other("holder sent no welcome")),
         };
+        if expected_instance.is_some_and(|instance| instance != welcome.instance) {
+            return Ok(None);
+        }
         let mut tails = HashMap::new();
         for _ in &welcome.terminals {
             match proto::read(&mut reader)? {
@@ -425,7 +477,8 @@ impl Core {
                     stream,
                     false,
                     socket,
-                    Some(answered)
+                    Some(answered),
+                    None
                 ))),
                 Ok(Ok(Some(_)))
             );

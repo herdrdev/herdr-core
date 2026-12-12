@@ -112,6 +112,30 @@ jobs:
       - if: matrix.os == 'windows'
         shell: pwsh
         run: scripts/fetch-conpty.ps1 -Dest target/${{ matrix.target }}/debug
+      - name: Build the v0.1.22 Windows upgrade source
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ref = '6e2984629fcd600b0165f69b2e5b0bda5985ec1c' # v0.1.22
+          $old = Join-Path $env:RUNNER_TEMP 'herdr-v0.1.22'
+          git fetch --depth=1 --no-tags origin $ref
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git worktree add --detach $old $ref
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((git ls-tree $ref vendor/ghostty) -eq (git ls-tree HEAD vendor/ghostty)) {
+            $ghostty = Join-Path $old 'vendor/ghostty'
+            Remove-Item -LiteralPath $ghostty
+            New-Item -ItemType Junction -Path $ghostty -Target (Join-Path $env:GITHUB_WORKSPACE 'vendor/ghostty') | Out-Null
+          } else {
+            git -C $old submodule update --init --depth=1 vendor/ghostty
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'herdr-v0.1.22-target'
+          cargo build --manifest-path "$old/Cargo.toml" --locked --target ${{ matrix.target }} --bin herdr-core
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $bin = Join-Path $env:RUNNER_TEMP 'herdr-core-v0.1.22.exe'
+          Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR/${{ matrix.target }}/debug/herdr-core.exe" -Destination $bin
+          "HC_OLD_BIN=$bin" >> $env:GITHUB_ENV
       # cli_docs runs the built binary's help: generated reference freshness
       # and README/docs command/flag checks, with file:line failures.
       - name: Tests (including human docs)
@@ -127,6 +151,9 @@ jobs:
             only+=(--lib --bins --test network)
           fi
           cargo test --locked --no-fail-fast --target ${{ matrix.target }} "${only[@]}" -- --test-threads ${{ matrix.threads }}
+      - name: Windows upgrade from v0.1.22
+        if: matrix.os == 'windows'
+        run: cargo test --locked --target ${{ matrix.target }} --test windows upgrade_from_v0_1_22_keeps_a_live_windows_terminal -- --ignored
 
   upgrade:
     runs-on: ubuntu-latest
