@@ -287,6 +287,23 @@ fn kill_hangs_up_then_escalates() {
 }
 
 #[test]
+fn kill_prints_how_it_ended_not_the_launch_record() {
+    let s = Session::new();
+    let t = run(&s, &["sh", "-c", "sleep 100", "a whole task brief"]);
+    let out = s.hc(&["kill", &t]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["address"].as_str(), Some(t.as_str()));
+    assert_eq!(r["state"], "finished");
+    assert_eq!(r["reason"], "killed");
+    assert!(r.get("argv").is_none(), "the task text came back: {r}");
+
+    // Asking for JSON keeps the whole record, argv included.
+    let other = run(&s, &["sh", "-c", "sleep 100", "a whole task brief"]);
+    assert_eq!(s.json(&["kill", &other])["argv"][3], "a whole task brief");
+}
+
+#[test]
 fn rm_removes_only_finished_terminals() {
     let s = Session::new();
     let t = run(&s, &["sleep", "100"]);
