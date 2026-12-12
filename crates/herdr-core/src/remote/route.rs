@@ -44,9 +44,14 @@ pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) -> bool {
     }
     let (frames, mut out) = mpsc::unbounded_channel::<Vec<u8>>();
     let line = Line::new(frames, hello);
-    let c = conn.clone();
+    // The connection keeps who dialed in for its whole life, even after a
+    // newer hello from the same core replaces its line here.
+    let _ = conn.peer.set((id.into(), line.clone()));
+    // Weak: the connection holds the line, whose sender keeps this task alive.
+    let c = Arc::downgrade(conn);
     tokio::spawn(async move {
         while let Some(frame) = out.recv().await {
+            let Some(c) = c.upgrade() else { break };
             c.with(|o| o.control(frame));
         }
     });
@@ -71,10 +76,8 @@ pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) -> bool {
 
 /// A call from a peer: its callers (`<its id>/t3`) as this core calls them.
 pub fn from_peer(core: &Core, conn: Option<&Arc<Conn>>, mut params: Value) -> Value {
-    let Some(conn) = conn else { return params };
+    let Some((id, line)) = conn.and_then(|c| c.peer.get()) else { return params };
     let st = core.lock();
-    let key = conn_key(conn);
-    let Some((id, (_, line))) = st.peer_lines.iter().find(|(_, (k, _))| *k == key) else { return params };
     negotiate_size(line, &mut params);
     if let (Some(rest), Some(peer)) =
         (params["caller"].as_str().and_then(|c| c.strip_prefix(&format!("{id}/"))), st.peers.get(id))
@@ -85,9 +88,8 @@ pub fn from_peer(core: &Core, conn: Option<&Arc<Conn>>, mut params: Value) -> Va
 }
 
 /// Whether `conn` is a core that dialed in.
-pub fn is_peer(core: &Core, conn: &Arc<Conn>) -> bool {
-    let key = conn_key(conn);
-    core.lock().peer_lines.values().any(|(k, _)| *k == key)
+pub fn is_peer(_core: &Core, conn: &Arc<Conn>) -> bool {
+    conn.peer.get().is_some()
 }
 
 pub fn peer_left(core: &Core, conn: &Arc<Conn>) {
@@ -101,10 +103,8 @@ pub fn peer_left(core: &Core, conn: &Arc<Conn>) {
 }
 
 /// A reply from a peer to one of our calls. False: not a peer's connection.
-pub fn reply_in(core: &Core, conn: &Arc<Conn>, reply: Value) -> bool {
-    let key = conn_key(conn);
-    let line = core.lock().peer_lines.values().find(|(k, _)| *k == key).map(|(_, l)| l.clone());
-    line.map(|l| l.take_reply(reply)).is_some()
+pub fn reply_in(_core: &Core, conn: &Arc<Conn>, reply: Value) -> bool {
+    conn.peer.get().map(|(_, line)| line.take_reply(reply)).is_some()
 }
 
 /// Notes for a parent on a peer: sent now, or kept until its line is back.
