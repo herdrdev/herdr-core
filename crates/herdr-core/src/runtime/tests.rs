@@ -580,7 +580,7 @@ fn a_new_holder_of_another_build_reports_both_identities() {
 const GARBAGE: [u8; 9] = [proto::OUTPUT, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
 
 /// A core with one live terminal on a fake holder. Each connection's hello is
-/// answered as told ("welcome", "garbage", or both), and the fake reports
+/// answered as told ("welcome", "garbage", or a write-side EOF), and the fake reports
 /// what it saw: connection number, then "hello", "no hello" or "closed".
 #[cfg(unix)]
 fn on_fake_holder(root: &std::path::Path, answers: &[&str]) -> (Arc<Core>, u32, mpsc::Receiver<String>) {
@@ -614,19 +614,19 @@ fn on_fake_holder(root: &std::path::Path, answers: &[&str]) -> (Arc<Core>, u32, 
     welcome.extend(proto::frame(proto::TAIL, id, b""));
     let socket = root.join("run/core.holder.fake.sock");
     let listener = platform::listen(&socket).unwrap();
-    let answers: Vec<Vec<u8>> = answers
+    let answers: Vec<_> = answers
         .iter()
         .map(|a| {
             let mut frames = if a.contains("welcome") { welcome.clone() } else { vec![] };
             if a.contains("garbage") {
                 frames.extend(GARBAGE);
             }
-            frames
+            (frames, a.contains("eof"))
         })
         .collect();
     let (heard, reports) = mpsc::channel();
     std::thread::spawn(move || {
-        for (n, (stream, answer)) in listener.incoming().zip(answers).enumerate() {
+        for (n, (stream, (answer, eof))) in listener.incoming().zip(answers).enumerate() {
             let (mut stream, heard) = (stream.unwrap(), heard.clone());
             std::thread::spawn(move || {
                 let Ok(Some(_)) = proto::read(&mut stream) else {
@@ -635,6 +635,9 @@ fn on_fake_holder(root: &std::path::Path, answers: &[&str]) -> (Arc<Core>, u32, 
                 heard.send(format!("{n} hello")).unwrap();
                 std::thread::sleep(Duration::from_millis(50)); // time for the test to act, well within RELINK_WAIT
                 let _ = io::Write::write_all(&mut stream, &answer);
+                if eof {
+                    stream.shutdown(std::net::Shutdown::Write).unwrap();
+                }
                 while let Ok(Some(_)) = proto::read(&mut stream) {} // the core's frames, until it closes
                 let _ = heard.send(format!("{n} closed"));
             });
@@ -655,6 +658,29 @@ fn reported(reports: &mpsc::Receiver<String>, n: usize) -> Vec<String> {
 #[cfg(unix)]
 fn still_live(core: &Core, id: u32) -> bool {
     core.lock().reg.terminals.get(&id).is_some_and(|t| t.is_live() && t.reason.is_none())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_live_holder_reconnects_after_transport_eof() {
+    let root = crate::test_tmp().join(format!("hc-holder-eof-{}", platform::random_hex()));
+    let (core, id, reports) = on_fake_holder(&root, &["welcome eof", "welcome"]);
+    let seen = reported(&reports, 3);
+    let reconnected = seen.iter().any(|event| event == "1 hello");
+    if reconnected {
+        let start = Instant::now();
+        while core.lock().holders.is_empty() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let attached = !core.lock().holders.is_empty();
+    let terminal_preserved = still_live(&core, id);
+    drop(core);
+    remove_root(&root);
+    assert!(
+        reconnected && attached && terminal_preserved,
+        "{seen:?}, attached={attached}, preserved={terminal_preserved}"
+    );
 }
 
 #[cfg(unix)]
