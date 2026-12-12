@@ -2206,7 +2206,22 @@
     },
     {
       "description": "This core's identity, version, pid, uptime, holder and terminal counts.",
-      "errors": [],
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
       "name": "server.status",
       "paramStructure": "by-name",
       "params": [],
