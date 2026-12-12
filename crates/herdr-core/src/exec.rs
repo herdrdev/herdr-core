@@ -331,3 +331,13 @@ impl Drop for Tree {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn exec_environment_keeps_the_stable_wsl_distro_identity() {
+        let base = std::collections::BTreeMap::from([("WSL_DISTRO_NAME".into(), "Ubuntu".into())]);
+        let env = super::env(base, Default::default(), "token", "/work");
+        assert_eq!(env.get("WSL_DISTRO_NAME").map(String::as_str), Some("Ubuntu"));
+    }
+}

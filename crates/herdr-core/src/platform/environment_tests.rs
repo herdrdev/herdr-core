@@ -1,4 +1,10 @@
 #[test]
+fn only_the_stable_wsl_distro_identity_is_a_core_input() {
+    assert!(super::CORE_INPUTS.contains(&"WSL_DISTRO_NAME"));
+    assert!(!super::CORE_INPUTS.contains(&"WSL_INTEROP"));
+}
+
+#[test]
 fn a_restart_restores_settings_without_reusing_paths_or_lifecycle_marks() {
     let pairs =
         |pairs: &[(&str, &str)]| pairs.iter().map(|(key, value)| ((*key).into(), (*value).into())).collect::<Vec<_>>();
@@ -12,6 +18,7 @@ fn a_restart_restores_settings_without_reusing_paths_or_lifecycle_marks() {
         ("HC_LAUNCHD_DIRECT", "old-bypass"),
         ("INVOCATION_ID", "old-service"),
         ("HC_SOCKET", "old-socket"),
+        ("WSL_INTEROP", "/stale/socket"),
     ]);
     let current = pairs(&[
         ("PATH", "caller-path"),
@@ -22,6 +29,7 @@ fn a_restart_restores_settings_without_reusing_paths_or_lifecycle_marks() {
         ("HC_LAUNCHD_DETACH", "caller-bypass"),
         ("INVOCATION_ID", "new-service"),
         ("HC_SOCKET", "new-socket"),
+        ("WSL_INTEROP", "/another/stale/socket"),
     ]);
     let env = super::restored_environment(saved, current, false);
     for (key, value) in [
@@ -34,7 +42,7 @@ fn a_restart_restores_settings_without_reusing_paths_or_lifecycle_marks() {
     ] {
         assert_eq!(env.get(std::ffi::OsStr::new(key)), Some(&std::ffi::OsString::from(value)));
     }
-    for key in ["HC_CALLER_ONLY", "HC_SCOPE", "HC_LAUNCHD_DIRECT", "HC_LAUNCHD_DETACH"] {
+    for key in ["HC_CALLER_ONLY", "HC_SCOPE", "HC_LAUNCHD_DIRECT", "HC_LAUNCHD_DETACH", "WSL_INTEROP"] {
         assert!(!env.contains_key(std::ffi::OsStr::new(key)), "{key}");
     }
     #[cfg(target_os = "linux")]
@@ -73,6 +81,7 @@ fn a_fresh_ssh_environment_uses_normal_service_filtering_but_direct_keeps_its_se
     assert_eq!(service.get(OsStr::new("SSH_AUTH_SOCK")).unwrap(), "/manager-agent");
     assert_eq!(service.get(OsStr::new("NO_COLOR")).unwrap(), "1");
     assert_eq!(service.get(OsStr::new("INVOCATION_ID")).unwrap(), "service");
+    assert!(!service.contains_key(OsStr::new("WSL_DISTRO_NAME")), "ordinary SSH must not gain a WSL identity");
     for key in ["SSH_CONNECTION", "XDG_SESSION_ID", "XAUTHORITY", "BASH_FUNC_f%%"] {
         assert!(!service.contains_key(OsStr::new(key)), "{key}");
     }
