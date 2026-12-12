@@ -957,3 +957,134 @@ async fn tell_peer_frames_each_child_note_separately() {
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn mutually_added_peer_routes_over_machine_link() {
+    let root = crate::test_tmp().join(format!("hc-mutual-route-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "a-id".into(), name: "ahost".into() }).unwrap();
+    let desk: Machine = serde_json::from_value(json!({
+        "name": "desk", "target": "desk", "id": "b-id", "host": "bhost", "version": "test"
+    }))
+    .unwrap();
+    let (machine_tx, mut machine_rx) = mpsc::unbounded_channel();
+    let machine_line = Line::new(machine_tx, &json!({}));
+    {
+        let mut st = core.lock();
+        st.machines.push(desk.clone());
+        st.lines.insert(desk.id.clone(), LineState::Connected(machine_line.clone()));
+    }
+
+    let peer_conn = Arc::new(Conn::default());
+    assert!(peer_joined(&core, &peer_conn, &json!({"core": {"id": "b-id", "name": "bhost"}, "calls_you": "laptop"})));
+    let other_conn = Arc::new(Conn::default());
+    assert!(peer_joined(&core, &other_conn, &json!({"core": {"id": "c-id", "name": "chost"}, "calls_you": "laptop"})));
+
+    // Incoming calls from the mutually-added peer keep its peer prefix for parent bookkeeping.
+    let incoming = from_peer(&core, Some(&peer_conn), json!({"terminal": "t5", "caller": "b-id/t11", "text": "ping"}));
+    assert_eq!(incoming["caller"], "bhost/t11");
+
+    // Replying to that peer prefix upgrades to the full machine link instead of the restricted peer callback.
+    let (to, params) = route(&core, "terminal.send", &json!({"terminal": "bhost/t11", "caller": "t5", "text": "pong"}))
+        .unwrap()
+        .expect("routed");
+    match &to {
+        To::Machine(m) => {
+            assert_eq!(m.name, "desk");
+            assert_eq!(m.id, "b-id");
+        }
+        To::Peer { .. } => panic!("mutually-added peer must route over its machine link"),
+    }
+    assert_eq!(params["terminal"], "t11");
+    assert_eq!(params["caller"], "a-id/t5");
+
+    // Forwarded call travels on the machine line, never on the reverse peer connection.
+    let send_core = core.clone();
+    let sending = tokio::spawn(async move { forward_to(&send_core, &to, "terminal.send", params).await });
+    let frame = machine_rx.recv().await.expect("machine line request");
+    let req: Value = serde_json::from_slice(&frame[wire::HEADER..]).unwrap();
+    assert_eq!(req["method"], "terminal.send");
+    assert_eq!(req["params"]["terminal"], "t11");
+    assert_eq!(req["params"]["caller"], "a-id/t5");
+    assert!(peer_conn.outbox().next_frame().is_none(), "must not send over reverse peer line");
+    machine_line.take_reply(json!({"id": req["id"], "result": {"status": "idle", "turn": 1}}));
+    let replied = sending.await.unwrap().expect("forwarded send reply");
+    assert_eq!(replied["status"], "idle");
+
+    // Non-callback terminal methods and --on also resolve to the machine link.
+    let (kill_to, kill_params) = route(&core, "terminal.kill", &json!({"terminal": "bhost/t11"})).unwrap().unwrap();
+    assert!(matches!(kill_to, To::Machine(ref m) if m.name == "desk"));
+    assert_eq!(kill_params["terminal"], "t11");
+    let (list_to, _) = route(&core, "terminal.list", &json!({"on": "bhost"})).unwrap().unwrap();
+    assert!(matches!(list_to, To::Machine(ref m) if m.name == "desk"));
+
+    // Peer-only cores (not in machines) keep the restricted peer route and denials.
+    let (peer_to, peer_params) =
+        route(&core, "terminal.send", &json!({"terminal": "chost/t2", "caller": "t5", "text": "hi"})).unwrap().unwrap();
+    assert!(matches!(peer_to, To::Peer { ref id, ref name } if id == "c-id" && name == "chost"));
+    assert_eq!(peer_params["caller"], "t5");
+    assert_eq!(route(&core, "terminal.kill", &json!({"terminal": "chost/t2"})).err().unwrap().kind, "denied");
+    assert_eq!(route(&core, "terminal.list", &json!({"on": "chost"})).err().unwrap().kind, "machine_unknown");
+
+    // Parent bookkeeping (notes, orphan cleanup, SSH peer claims) stays intact for bhost children.
+    let child_id = {
+        let mut st = core.lock();
+        st.reg
+            .create(
+                crate::terminals::NewTerminal {
+                    argv: vec!["sh".into()],
+                    parent: Some("bhost/t11".into()),
+                    die_with_parent: true,
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap()
+    };
+    {
+        let mut st = core.lock();
+        assert_eq!(called_there(&st, "bhost/t11"), Some(("laptop".into(), false)));
+        assert!(ssh_peer_claims(&st, "b-id"));
+        tell_peer(&core, &mut st, "bhost/t11", &["<hc>note</hc>".into()]);
+    }
+    let note_frame = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(frame) = peer_conn.outbox().next_frame() {
+                break frame;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("peer note frame");
+    let note: Value = serde_json::from_slice(&note_frame[wire::HEADER..]).unwrap();
+    assert_eq!(note["method"], "notes");
+    assert_eq!(note["params"]["parent"], "t11");
+    assert!(orphaned(&core, Some(&peer_conn), &json!({"parent": "b-id/t11"})).await.is_ok());
+    {
+        let st = core.lock();
+        let child = &st.reg.terminals[&child_id];
+        assert!(!child.is_live());
+        assert_eq!(child.reason.as_deref(), Some("killed"));
+    }
+
+    // Removing the machine entry naturally reverts bhost back to To::Peer.
+    core.lock().machines.clear();
+    let (fallback_to, _) =
+        route(&core, "terminal.send", &json!({"terminal": "bhost/t11", "caller": "t5", "text": "cb"}))
+            .unwrap()
+            .unwrap();
+    assert!(matches!(fallback_to, To::Peer { ref id, ref name } if id == "b-id" && name == "bhost"));
+    assert_eq!(route(&core, "terminal.kill", &json!({"terminal": "bhost/t11"})).err().unwrap().kind, "denied");
+
+    peer_left(&core, &peer_conn);
+    peer_left(&core, &other_conn);
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}

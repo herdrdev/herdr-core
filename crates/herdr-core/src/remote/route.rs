@@ -241,7 +241,12 @@ fn named(core: &Core, st: &State, prefix: &str) -> Result<Option<To>, RpcError> 
         return Ok(Some(To::Machine(m.clone())));
     }
     match st.peers.iter().find(|(id, p)| *id == prefix || p.name == prefix) {
-        Some((id, p)) => Ok(Some(To::Peer { id: id.clone(), name: p.name.clone() })),
+        // When we also added this peer as a machine, route over our machine link
+        // rather than its restricted reverse callback line.
+        Some((id, p)) => Ok(Some(match st.machines.iter().find(|m| m.id == *id) {
+            Some(m) => To::Machine(m.clone()),
+            None => To::Peer { id: id.clone(), name: p.name.clone() },
+        })),
         None => Err(crate::machines::unknown(&st.machines, prefix)),
     }
 }

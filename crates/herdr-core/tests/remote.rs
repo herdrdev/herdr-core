@@ -320,6 +320,46 @@ fn two_machines_that_added_each_other_list_at_once() {
 }
 
 #[test]
+fn two_machines_that_added_each_other_reply_to_from_addresses() {
+    let (mut b, mut a) = (Session::new(), Session::new()); // a stops first: it would dial b back up
+    for (s, id, name) in [(&a, "core-a-id", "ahost"), (&b, "core-b-id", "bhost")] {
+        let dir = s.root.join("state/herdr-core/test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("core.json"), format!(r#"{{"id":"{id}","name":"{name}"}}"#)).unwrap();
+    }
+    a.env.extend([fake_ssh(&a, &[("desk", &b)]), ("HC_QUIET_MS".into(), "0".into())]);
+    b.env.extend([fake_ssh(&b, &[("laptop", &a)]), ("HC_QUIET_MS".into(), "0".into())]);
+
+    let ta = run(&a, &["sh", "-c", &script(&a, "r state=idle; cat")]);
+    let tb = run(&b, &["sh", "-c", &script(&b, "r state=idle; cat")]);
+    wait_until("agents report", || get(&a, &ta)["reported"] == true && get(&b, &tb)["reported"] == true);
+    assert_eq!(a.json(&["server", "status"])["core"]["name"], "ahost");
+    assert_eq!(b.json(&["server", "status"])["core"]["name"], "bhost");
+
+    a.json(&["machine", "add", "desk"]);
+    b.json(&["machine", "add", "laptop"]);
+    wait_until("both connected", || {
+        [&a, &b].iter().all(|s| s.json(&["machine", "ls"])["machines"][0]["state"] == "connected")
+    });
+
+    // B sends to A's terminal (which B did not start); A sees B's peer name in `from`.
+    let from_b =
+        b.cmd().env("HC_TERMINAL_ID", &tb).args(["send", &format!("laptop/{ta}"), "ping-from-b"]).output().unwrap();
+    assert!(from_b.status.success(), "{}", String::from_utf8_lossy(&from_b.stderr));
+    let expected_from = format!("bhost/{tb}");
+    wait_until("A receives B's message", || {
+        text(&a, &ta).contains(&format!("<hc from=\"{expected_from}\">ping-from-b</hc>"))
+    });
+
+    // A replies to the exact `from` address it was given: routes over A's machine link `desk`.
+    let reply = a.cmd().env("HC_TERMINAL_ID", &ta).args(["send", &expected_from, "pong-from-a"]).output().unwrap();
+    assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+    wait_until("B receives A's reply", || text(&b, &tb).contains(&format!("<hc from=\"ahost/{ta}\">pong-from-a</hc>")));
+
+    b.json(&["machine", "rm", "laptop"]); // else it dials a stopped a back up
+}
+
+#[test]
 fn two_machines_that_added_each_other_never_echo_events_back() {
     let (mut rohan, mut s) = (Session::new(), Session::new()); // s stops first: it would dial rohan back up
     s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
