@@ -40,6 +40,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Start a program, or a template by name with its task: hc run reviewer "review src/x.rs".
+    /// In Windows Git Bash, prefix the call with MSYS_NO_PATHCONV=1 when the task starts with a
+    /// slash command. Git Bash can otherwise rewrite it as a Windows path.
     Run(RunParams),
     /// List live terminals.
     Ls {

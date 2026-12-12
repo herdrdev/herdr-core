@@ -47,6 +47,10 @@ hc send review "Which of those bugs matters most?"
 hc kill review; hc rm review
 ```
 
+In Windows Git Bash, use `MSYS_NO_PATHCONV=1 hc run --bg reviewer "/command"`
+when a template task starts with a slash command. Git Bash can otherwise
+rewrite the task as a Windows path.
+
 Without a template, start any interactive agent the same way
 (`hc run --bg --name fix claude "<task>"`). Always use `--bg` for agents.
 Never use one-shot print modes: the agent must stay steerable. Don't let
