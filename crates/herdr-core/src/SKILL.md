@@ -55,6 +55,19 @@ children start agents unless you say so. Codex needs `--no-daemon`.
 If a launch says the task was not sent, read the terminal first (a trust
 dialog may be open), fix that, then send the task. Don't blindly resend.
 
+## Observe sends
+
+`hc events --json` includes `message_sent` after an explicit `terminal.send`
+input sequence returns, before start detection (up to five seconds) or a
+completion wait. The event's `terminal` is the recipient; `data.from` is the
+terminal caller's address, or null for a non-terminal caller. No text is included.
+This observes an input attempt, not delivery, reading, start or completion:
+if the holder link disappears, part of the input may be skipped. Caller metadata
+is not authentication. Refused sends, keys, launch tasks and automatic parent
+notes produce no such event. Filters match the recipient. Removed recipients
+are not reported. Missed snapshots and reconnections do not replay sends;
+older emitting cores produce none. Absence does not prove no send occurred.
+
 ## Wait well
 
 - `hc wait --children all`: until none of your children is working.
