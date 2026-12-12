@@ -236,6 +236,8 @@ pub fn daemon_startup() -> bool {
 pub fn prepare_core() {
     #[cfg(target_os = "macos")]
     macos_launchd::prepare_core();
+    #[cfg(windows)]
+    windows_speed::this_process();
 }
 
 /// Complete the holder's background-app registration before starting threads or terminals.
@@ -244,6 +246,8 @@ pub fn prepare_holder() {
     if let Err(error) = macos_appkit::check_in() {
         eprintln!("holder: background app registration unavailable: {error}");
     }
+    #[cfg(windows)]
+    windows_speed::this_process();
 }
 
 pub fn login_session() -> Option<LoginSession> {
@@ -390,6 +394,8 @@ mod windows_env;
 mod windows_foreground;
 #[cfg(windows)]
 mod windows_session;
+#[cfg(windows)]
+mod windows_speed;
 
 /// Whether the host is shutting down (Windows also includes logout).
 pub fn host_shutdown_in_progress() -> bool {
