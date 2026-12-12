@@ -28,6 +28,9 @@ pub const SIZE_CONTROL: u8 = 7;
 pub const WINDOW: usize = 256 * 1024;
 /// Output kept for a viewer that stopped reading; past it, it gets a repaint instead.
 pub const MAX_PENDING: usize = 4 << 20;
+/// How far behind an image already on its way may still take a viewer: a
+/// kitty image cut partway leaves the viewer's copy broken.
+pub const MAX_IMAGE_PENDING: usize = 64 << 20;
 /// Replies kept for a client that stopped reading; past it, it is dropped.
 pub const MAX_CONTROL: usize = 64 << 20;
 const CHUNK: usize = 16 * 1024;
@@ -163,12 +166,44 @@ impl Conn {
 struct Stream {
     pending: VecDeque<u8>,
     markers: VecDeque<(usize, u8, Vec<u8>)>,
+    /// Kitty image transmissions in `pending`, offsets as in `markers`.
+    images: VecDeque<Image>,
     paused: bool,
     credit: usize,
     /// The program ended: CLOSE (with this reason) once `pending` is out.
     ending: Option<Vec<u8>>,
     /// This channel is relayed to another core.
     relayed: bool,
+}
+
+struct Image {
+    start: usize,
+    /// None: still arriving.
+    end: Option<usize>,
+    /// Its first bytes are out: it must arrive whole.
+    begun: bool,
+}
+
+impl Stream {
+    /// Where pending output may be cut: after an image the viewer has begun.
+    /// None while that image is still arriving.
+    fn cut_point(&self) -> Option<usize> {
+        match self.images.front() {
+            Some(image) if image.begun => image.end,
+            _ => Some(0),
+        }
+    }
+
+    /// Drops pending output from `from`, keeping the latest size marker there.
+    fn cut(&mut self, from: usize, marker: Option<(u8, Vec<u8>)>) {
+        self.pending.truncate(from);
+        let latest = marker.or_else(|| self.markers.pop_back().map(|(_, kind, size)| (kind, size)));
+        self.markers.retain(|(m, _, _)| *m < from);
+        if let Some((kind, size)) = latest {
+            self.markers.push_back((from, kind, size));
+        }
+        self.images.truncate(usize::from(from > 0));
+    }
 }
 
 /// What one connection still has to send. Control frames always go first;
@@ -203,6 +238,7 @@ impl Outbox {
             Stream {
                 pending: VecDeque::new(),
                 markers: VecDeque::new(),
+                images: VecDeque::new(),
                 paused: false,
                 credit: WINDOW,
                 ending: None,
@@ -238,12 +274,12 @@ impl Outbox {
     }
 
     /// Supersede pending output with a new grid and an authoritative repaint.
-    /// A partly delivered escape sequence is cancelled by the repaint's CAN.
+    /// A partly delivered escape sequence is cancelled by the repaint's CAN;
+    /// a partly delivered image is finished first, when its end is known.
     pub fn repaint(&mut self, channel: u32, kind: u8, size: &[u8]) {
         if let Some(s) = self.streams.get_mut(&channel) {
-            s.pending.clear();
             s.markers.clear();
-            s.markers.push_back((0, kind, size.to_vec()));
+            s.cut(s.cut_point().unwrap_or(0), Some((kind, size.to_vec())));
         }
     }
 
@@ -276,17 +312,33 @@ impl Outbox {
     /// Queues stream output. Returns false (and drops the backlog) when the
     /// viewer is too far behind: the caller replaces it with a repaint.
     pub fn data(&mut self, channel: u32, bytes: &[u8]) -> bool {
+        self.data_images(channel, bytes, &[])
+    }
+
+    /// `data` for program output with its kitty image transmissions
+    /// (`Relay::take_images`). Too far behind, an image the viewer has begun
+    /// still arrives whole (up to `MAX_IMAGE_PENDING`); only what follows it goes.
+    pub fn data_images(&mut self, channel: u32, bytes: &[u8], images: &[(Option<usize>, Option<usize>)]) -> bool {
         let Some(s) = self.streams.get_mut(&channel) else { return true };
-        if s.pending.len() + bytes.len() > MAX_PENDING {
-            s.pending.clear();
-            let latest = s.markers.pop_back();
-            s.markers.clear();
-            if let Some((_, kind, size)) = latest {
-                s.markers.push_back((0, kind, size));
+        let len = s.pending.len() + bytes.len();
+        if len > MAX_PENDING {
+            match s.cut_point() {
+                None if len <= MAX_IMAGE_PENDING => {}
+                cut => {
+                    s.cut(cut.unwrap_or(0), None);
+                    return false;
+                }
             }
-            return false;
         }
+        let base = s.pending.len();
         s.pending.extend(bytes);
+        for &(start, end) in images {
+            let end = end.map(|end| base + end);
+            match (start, s.images.back_mut().filter(|image| image.end.is_none())) {
+                (None, Some(open)) => open.end = end,
+                (start, _) => s.images.push_back(Image { start: base + start.unwrap_or(0), end, begun: false }),
+            }
+        }
         true
     }
 
@@ -350,6 +402,12 @@ impl Outbox {
         for (at, _, _) in &mut s.markers {
             *at -= n;
         }
+        for image in &mut s.images {
+            image.begun |= image.start < n;
+            image.start = image.start.saturating_sub(n);
+            image.end = image.end.map(|end| end.saturating_sub(n));
+        }
+        s.images.retain(|image| image.end != Some(0) || !image.begun);
         s.credit -= n;
         let chunk: Vec<u8> = s.pending.drain(..n).collect();
         Some(encode(channel, DATA, &chunk))
@@ -359,6 +417,41 @@ impl Outbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_viewer_behind_gets_the_rest_of_an_image_it_began_and_loses_only_what_follows() {
+        let mut out = Outbox::default();
+        out.open(1);
+        assert!(out.data_images(1, b"\x1b_Gm=1;AAAA\x1b\\", &[(Some(0), None)]));
+        while out.next_frame().is_some() {}
+        let rest = vec![b'A'; MAX_PENDING];
+        assert!(out.data_images(1, &rest, &[(None, None)]));
+        let end = b"\x1b_Gm=0;AAAA\x1b\\";
+        assert!(out.data_images(1, end, &[(None, Some(end.len()))]), "an image on its way is not cut");
+        assert!(!out.data(1, b"after"));
+        assert_eq!(out.queued(1), rest.len() + end.len(), "only what follows the image is dropped");
+        out.repaint(1, RESIZE, &[80, 0, 24, 0]);
+        assert_eq!(out.queued(1), rest.len() + end.len(), "a repaint waits for the image too");
+    }
+
+    #[test]
+    fn an_image_not_yet_begun_or_past_the_image_cap_goes_with_the_backlog() {
+        let mut out = Outbox::default();
+        out.open(1);
+        assert!(out.data(1, &vec![b'a'; MAX_PENDING]));
+        assert!(!out.data_images(1, b"\x1b_Gm=1;AAAA\x1b\\", &[(Some(0), None)]));
+        assert_eq!(out.queued(1), 0);
+        out.open(2);
+        assert!(out.data_images(2, b"\x1b_Gm=1;AAAA\x1b\\", &[(Some(0), None)]));
+        while out.next_frame().is_some() {}
+        let chunk = vec![b'A'; MAX_PENDING];
+        let mut taken = 0;
+        while out.data_images(2, &chunk, &[(None, None)]) {
+            taken += chunk.len();
+        }
+        assert!(taken <= MAX_IMAGE_PENDING);
+        assert_eq!(out.queued(2), 0);
+    }
 
     #[test]
     fn resize_replaces_stalled_and_partially_sent_paints_atomically() {

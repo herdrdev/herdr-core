@@ -210,6 +210,7 @@ impl Core {
         } else {
             (relay.feed(screen, bytes), None)
         };
+        let images = relay.take_images();
         let win32_input = relay.win32_input.take();
         if let Some(watchers) = output_watch.get_mut(&id).filter(|_| !scrolling) {
             watchers.retain(|w| w.send(out.clone()).is_ok());
@@ -235,6 +236,7 @@ impl Core {
             t.win32_input = on;
             self.save(st);
         }
+        let ground = recovered.as_ref().map_or(0, |(at, _)| *at);
         let recovered = recovered.map_or([None, None], |(at, paints)| {
             paints.map(|paint| {
                 paint.map(|paint| {
@@ -249,15 +251,15 @@ impl Core {
             if v.repaint_pending {
                 continue;
             }
-            let bytes = if v.recovering {
+            let (bytes, images) = if v.recovering {
                 let Some(paint) = &recovered[v.paint_slot()] else { continue };
                 v.recovering = false;
-                paint
+                (paint, images_in_paint(&images, ground, paint.len() - (out.len() - ground)))
             } else {
-                &out
+                (&out, images.clone())
             };
             v.conn.with(|ob| {
-                if !ob.data(v.channel, bytes) {
+                if !ob.data_images(v.channel, bytes, &images) {
                     behind.push(index);
                 }
             });
@@ -573,6 +575,20 @@ impl Core {
             link.input(id, &now);
         }
     }
+}
+
+/// The images of output from `ground` on, in a recovery paint where that
+/// output starts at `from`.
+fn images_in_paint(
+    images: &[(Option<usize>, Option<usize>)],
+    ground: usize,
+    from: usize,
+) -> Vec<(Option<usize>, Option<usize>)> {
+    let moved = |at: usize| at - ground + from;
+    images
+        .iter()
+        .filter_map(|&(start, end)| Some((Some(moved(start.filter(|s| *s >= ground)?)), end.map(moved))))
+        .collect()
 }
 
 /// Keep DA1 and image-related status replies behind queued viewer answers.
