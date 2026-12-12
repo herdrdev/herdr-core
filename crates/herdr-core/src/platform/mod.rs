@@ -523,6 +523,7 @@ pub async fn program_env() -> std::collections::BTreeMap<String, String> {
     #[cfg(target_os = "macos")]
     env.remove("XPC_FLAGS");
     env.retain(|k, _| !SSH_LOGIN.contains(&k.as_str()));
+    drop_inherited_pwd(&mut env);
     drop_unreachable_displays(&mut env);
     env
 }

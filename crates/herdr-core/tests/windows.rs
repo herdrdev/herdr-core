@@ -890,3 +890,89 @@ fn a_lost_kept_terminal_shows_what_its_program_left_above_the_new_shell() {
     let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle:?} missing: {text:?}"));
     assert!(at("left-on-screen") < at("this is a new shell") && at("this is a new shell") < at("after-2"), "{text:?}");
 }
+
+#[test]
+fn windows_terminals_and_exec_do_not_leave_a_stale_pwd() {
+    let s = Session::new();
+    let moved = s.root.join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    let moved_str = moved.display().to_string();
+    let expected = std::fs::canonicalize(&moved).unwrap();
+
+    // Even if the core was launched from an environment with PWD (such as Git Bash),
+    // terminals and exec must not inherit or inject a stale PWD.
+    let out = cmd(&s.name, &s.root).env("PWD", r"C:\stale-ambient-pwd").args(["server", "start"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let shell = s.bg(&[]);
+    s.out(&["send", &shell, &format!("Set-Location '{moved_str}'")]);
+    wait_until("PowerShell moved", || {
+        std::fs::canonicalize(s.json(&["get", &shell])["foreground"]["cwd"].as_str().unwrap_or_default()).ok().as_ref()
+            == Some(&expected)
+    });
+    let probe = s.root.join("pwd-probe.txt");
+    let probe_str = probe.display().to_string();
+    s.out(&[
+        "send",
+        &shell,
+        &format!(
+            "[IO.File]::WriteAllText('{probe_str}', \"PWD=$($env:PWD)`nDIR=$([Environment]::CurrentDirectory)\"); echo PWD_PROBE_DONE"
+        ),
+    ]);
+    s.shows(&shell, "PWD_PROBE_DONE");
+    let recorded = std::fs::read_to_string(&probe).unwrap();
+    let mut lines = recorded.lines();
+    assert_eq!(lines.next(), Some("PWD="), "ambient or launch PWD leaked into shell: {recorded:?}");
+    let dir_line = lines.next().and_then(|l| l.strip_prefix("DIR=")).unwrap_or_default();
+    assert_eq!(std::fs::canonicalize(dir_line).unwrap(), expected, "{recorded:?}");
+
+    let (code, exec_out) = s.out(&[
+        "exec",
+        "--cwd",
+        &moved_str,
+        "cmd",
+        "/d",
+        "/c",
+        "if defined PWD (echo HAS_PWD=%PWD%) else (echo NO_PWD)",
+    ]);
+    assert_eq!(code, 0, "{exec_out}");
+    assert_eq!(exec_out.trim(), "NO_PWD");
+
+    // Explicit env PWD overrides still pass through for both terminal.run and exec.
+    let run_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "terminal.run",
+        "params": {
+            "argv": ["cmd", "/d", "/c", "echo GOT_PWD=%PWD%"],
+            "env": {"PWD": "explicit-run"},
+            "wait": true,
+            "timeout": 20
+        }
+    });
+    let run_reply: Value =
+        serde_json::from_str(connect_once(&s, std::process::Stdio::piped(), Some(&format!("{run_req}\n"))).trim())
+            .unwrap();
+    let run_output = run_reply["result"]["output"].as_str().unwrap_or_default();
+    assert!(run_output.contains("GOT_PWD=explicit-run"), "{run_reply}");
+
+    let (code, exec_explicit) = s.out(&["exec", "--env", "PWD=explicit-exec", "cmd", "/d", "/c", "echo GOT_PWD=%PWD%"]);
+    assert_eq!(code, 0, "{exec_explicit}");
+    assert_eq!(exec_explicit.trim(), "GOT_PWD=explicit-exec");
+
+    // Resumed programs on Windows do not get a stale PWD injected either.
+    let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+    let dir = profile.join(format!("hc-resume-pwd-{}", s.name));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("resume-1-0123456789abcdef0123456789abcdef.json");
+    let launch = json!({
+        "argv": ["cmd.exe", "/d", "/c", "if defined PWD (echo HAS_PWD=%PWD%) else (echo NO_PWD)"],
+        "cwd": moved_str,
+        "shell": []
+    });
+    std::fs::write(&file, serde_json::to_vec(&launch).unwrap()).unwrap();
+    let resumed = Command::new(BIN).args(["__resume"]).arg(&file).env_remove("PWD").output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(resumed.status.success(), "{resumed:?}");
+    assert_eq!(String::from_utf8_lossy(&resumed.stdout).trim(), "NO_PWD");
+}
