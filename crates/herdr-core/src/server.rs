@@ -78,7 +78,14 @@ pub fn serve() -> io::Result<()> {
     // The winning serve is still single-threaded, including when launched by an old holder.
     let _ = platform::login_session();
     unsafe { crate::restart::restore(&paths) };
-    let info = load_identity(&paths.state, platform::machine_id())?;
+    let info = match crate::config::load(&paths.config) {
+        Ok(config) => load_identity(&paths.state, platform::machine_id(), config.keep_identity.unwrap_or(false))?,
+        // Unsure whether this disk may move: keep everything, decide next start.
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "core: {}; identity kept as it was", e.message);
+            load_identity(&paths.state, None, false)?
+        }
+    };
     let socket = paths.socket.clone();
     let _shutdown_watch = platform::monitor_host_shutdown();
     // Adopt the holder's terminals before anyone can talk to us.
@@ -165,8 +172,11 @@ const CLONE_FORGETS: &[&str] = &["terminals.json", "peers.json", "screens", "fil
 /// an image): then this is a new machine, with a new id and none of the
 /// old one's life. A hostname change is no clone: people rename machines.
 /// A file from before machine ids adopts the current one; with none
-/// readable, the id stays.
-fn load_identity(state: &Path, machine_id: Option<String>) -> io::Result<CoreInfo> {
+/// readable, the id stays. `keep` (`keep_identity` in the config): the disk
+/// moves between hosts on purpose, so the id stays and no machine id is
+/// saved, and turning it off later adopts the host it is on then.
+fn load_identity(state: &Path, machine_id: Option<String>, keep: bool) -> io::Result<CoreInfo> {
+    let machine_id = machine_id.filter(|_| !keep);
     let path = state.join("core.json");
     let saved: Option<Identity> = crate::paths::read_state(&path)?;
     let info = match saved {
@@ -185,7 +195,7 @@ fn load_identity(state: &Path, machine_id: Option<String>) -> io::Result<CoreInf
             }
             CoreInfo { id: platform::random_hex(), name: hostname() }
         }
-        Some(saved) if saved.machine_id == machine_id || machine_id.is_none() => return Ok(saved.info),
+        Some(saved) if saved.machine_id == machine_id || (machine_id.is_none() && !keep) => return Ok(saved.info),
         Some(saved) => saved.info,
         None => CoreInfo { id: platform::random_hex(), name: hostname() },
     };
@@ -754,7 +764,7 @@ mod tests {
     fn a_disk_under_another_machine_id_is_a_new_machine_without_the_old_ones_life() {
         let dir = std::env::temp_dir().join(format!("hc-identity-{}", platform::random_hex()));
         std::fs::create_dir_all(dir.join("screens")).unwrap();
-        let id = |m: Option<&str>| load_identity(&dir, m.map(String::from)).unwrap().id;
+        let id = |m: Option<&str>| load_identity(&dir, m.map(String::from), false).unwrap().id;
         let first = id(Some("a"));
         assert_eq!(id(Some("a")), first, "the same machine keeps its id");
         assert_eq!(id(None), first, "none readable: kept");
@@ -807,5 +817,22 @@ mod tests {
         assert!(conn.outbox().next_frame().is_none(), "reply must be suppressed when peer already ended");
         drop(core);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_kept_identity_survives_a_new_host_and_turning_it_off_adopts_that_host() {
+        let dir = crate::test_tmp().join(format!("hc-identity-{}", platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = |m: &str, keep: bool| load_identity(&dir, Some(m.into()), keep).unwrap().id;
+        let first = id("a", false);
+        std::fs::write(dir.join("terminals.json"), "{}").unwrap();
+
+        assert_eq!(id("b", true), first, "a new host under a kept identity is the same machine");
+        assert_eq!(id("c", true), first);
+        assert!(dir.join("terminals.json").exists(), "its terminals kept for recovery");
+
+        assert_eq!(id("d", false), first, "turned off: the host it is on now is adopted");
+        assert_ne!(id("e", false), first, "and from then on a copy is told apart");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
