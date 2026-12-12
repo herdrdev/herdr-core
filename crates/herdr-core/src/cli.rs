@@ -11,6 +11,7 @@ use crate::rpc::RpcError;
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Read};
+use std::time::Duration;
 
 mod file;
 mod machine;
@@ -395,7 +396,15 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 p.terminal = Some(target(p.terminal)?);
             }
             p.caller = Some(caller());
-            let r = call("terminal.wait", to(&p))?;
+            if p.timeout.is_some_and(|s| s > 3600.0) {
+                eprintln!("warning: --timeout takes seconds; {} s is over an hour", p.timeout.unwrap_or(0.0));
+            }
+            // The core checks in by this deadline (given, config, or 180 s), so
+            // the client stops waiting not long after it: a stalled core ends
+            // the command instead of hanging the caller for hours.
+            let secs =
+                p.timeout.or_else(|| crate::config::delivery(&paths.config).wait_timeout).unwrap_or(180.0).max(0.0);
+            let r = client::call_wait(&paths, to(&p), Duration::from_secs_f64(secs) + Duration::from_secs(60))?;
             let human = describe_wait(&r);
             Out { json: r, human }
         }

@@ -626,12 +626,13 @@ pub struct WaitParams {
     /// still counts as stopped.
     #[arg(long)]
     pub children: Option<Children>,
-    /// For programs, not agents: end when output printed after the wait started
-    /// contains this text (plain text, escape sequences stripped). Blocked,
-    /// error or exit end it too.
+    /// For programs, not agents: end when this text is on the screen or in
+    /// output printed after the wait started (plain text, escape sequences
+    /// stripped). Blocked, error or exit end it too.
     #[arg(long)]
     pub output: Option<String>,
     /// Seconds before it checks in (default: config `wait_timeout`, else 180).
+    /// Seconds, not milliseconds: 15000 waits over four hours.
     #[arg(long, value_parser = cli_seconds)]
     pub timeout: Option<f64>,
     /// See `terminal.send`.
