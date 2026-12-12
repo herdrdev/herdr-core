@@ -133,7 +133,7 @@ Arguments:
 Options:
       --json               JSON output even in a terminal
       --on <MACHINE>       Run it on another machine (see `hc machine ls`)
-      --cwd <CWD>          Working directory (default: where hc runs; through the API, the core's; with --on, that machine's home)
+      --cwd <CWD>          Working directory (default: where hc runs; through the API with none, that machine's home)
       --env <K=V>          Set on top of the core's environment, key=value (repeatable)
       --timeout <TIMEOUT>  Seconds before it and everything it started are ended (default 60, at most 600)
   -i, --stdin              Feed what is piped into hc to its stdin
@@ -171,7 +171,7 @@ Arguments:
 Options:
       --json          JSON output even in a terminal
       --on <MACHINE>  On another machine (see `hc machine ls`)
-      --cwd <CWD>     Where a relative path starts (default: where hc runs; through the API, the core's; with --on, that machine's home)
+      --cwd <CWD>     Where a relative path starts (default: where hc runs; through the API with none, that machine's home)
       --old <OLD>     Exact text found once in the file (repeatable, paired with --new in order)
       --new <NEW>     What replaces it
   -h, --help          Print help
@@ -190,7 +190,7 @@ Arguments:
 Options:
       --json             JSON output even in a terminal
       --on <MACHINE>     On another machine (see `hc machine ls`)
-      --cwd <CWD>        Where a relative path starts (default: where hc runs; through the API, the core's; with --on, that machine's home)
+      --cwd <CWD>        Where a relative path starts (default: where hc runs; through the API with none, that machine's home)
       --offset <OFFSET>  The first line to give, from 1
       --limit <LIMIT>    At most this many lines (default: all, up to 8 MB)
   -h, --help             Print help
@@ -209,7 +209,7 @@ Arguments:
 Options:
       --json          JSON output even in a terminal
       --on <MACHINE>  On another machine (see `hc machine ls`)
-      --cwd <CWD>     Where a relative path starts (default: where hc runs; through the API, the core's; with --on, that machine's home)
+      --cwd <CWD>     Where a relative path starts (default: where hc runs; through the API with none, that machine's home)
   -h, --help          Print help
 ```
 
@@ -498,7 +498,7 @@ Arguments:
 Options:
       --json               JSON output even in a terminal
       --name <NAME>        Name, unique among live terminals: 1-32 of a-z 0-9 - _ 
-      --cwd <CWD>          Working directory (default: where hc runs; through the API, the core's; with --on, that machine's home)
+      --cwd <CWD>          Working directory (default: where hc runs; through the API with none, that machine's home)
       --on <MACHINE>       Run it on another machine (see `hc machine ls`); its address is `machine/t7`
       --label <K=V>        Labels, key=value (repeatable)
       --parent <PARENT>    Parent terminal (default: the terminal it is started from)
