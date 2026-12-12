@@ -12,6 +12,13 @@ const MAX_FILE: u64 = 64 << 20;
 
 pub fn read(p: FileReadParams, from_afar: bool) -> Result<FileReadResult, RpcError> {
     let path = resolve(&p.at, from_afar);
+    if p.binary {
+        if p.offset.is_some() || p.limit.is_some() {
+            return Err(RpcError::invalid_params("binary reads have no offset or limit"));
+        }
+        let data = crate::put::encode(&bytes_of(&path, MAX_BYTES as u64)?);
+        return Ok(FileReadResult { data: Some(data), text: String::new(), first: 1, last: 0, lines: 0 });
+    }
     let text = text_of(&path)?;
     lines(&text, p.offset.unwrap_or(1), p.limit.unwrap_or(usize::MAX), MAX_BYTES)
 }
@@ -45,8 +52,8 @@ fn io(path: &Path, e: std::io::Error) -> RpcError {
     }
 }
 
-/// A regular file's text: a pipe or device could block or never end.
-fn text_of(path: &Path) -> Result<String, RpcError> {
+/// A regular file's bytes: a pipe or device could block or never end.
+fn bytes_of(path: &Path, max: u64) -> Result<Vec<u8>, RpcError> {
     use std::io::Read;
     // Checked before opening: opening a pipe already waits for a writer.
     if !std::fs::metadata(path).map_err(|e| io(path, e))?.is_file() {
@@ -55,14 +62,18 @@ fn text_of(path: &Path) -> Result<String, RpcError> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .map_err(|e| io(path, e))?
-        .take(MAX_FILE + 1)
+        .take(max + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| io(path, e))?;
-    if bytes.len() as u64 > MAX_FILE {
-        return Err(RpcError::invalid_params(format!("{} is over {} MB", path.display(), MAX_FILE >> 20)));
+    if bytes.len() as u64 > max {
+        return Err(RpcError::invalid_params(format!("{} is over {} MB", path.display(), max >> 20)));
     }
-    String::from_utf8(bytes).map_err(|_| {
-        RpcError::new("not_text", format!("{} is not UTF-8 text", path.display()), "for bytes: hc exec cat")
+    Ok(bytes)
+}
+
+fn text_of(path: &Path) -> Result<String, RpcError> {
+    String::from_utf8(bytes_of(path, MAX_FILE)?).map_err(|_| {
+        RpcError::new("not_text", format!("{} is not UTF-8 text", path.display()), "for bytes: hc file read --binary")
     })
 }
 
@@ -88,7 +99,7 @@ fn lines(text: &str, first: usize, limit: usize, max: usize) -> Result<FileReadR
     if given == 0 && limit > 0 && first <= total {
         return Err(RpcError::invalid_params(format!("line {first} is over {} MB", max >> 20)));
     }
-    Ok(FileReadResult { text: out, first, last: first + given - 1, lines: total })
+    Ok(FileReadResult { data: None, text: out, first, last: first + given - 1, lines: total })
 }
 
 /// All edits, each found exactly once in `text` as it is, or none.
