@@ -2,6 +2,7 @@
 //! the row layout `hc ls` shares with it.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use crate::attach::{RawMode, out, read_stdin, window_size};
 
@@ -244,6 +245,45 @@ fn next_input(carry: &mut Vec<u8>) -> Option<Vec<u8>> {
     Some(input)
 }
 
+/// How a theme's selection bar and accent read. `sel` holds only a background,
+/// so the rows keep their own colors and every `\x1b[39m` resets to the
+/// terminal's default foreground — which already contrasts with that bar.
+#[derive(Clone, Copy)]
+struct Theme {
+    sel: &'static str,
+    accent: &'static str,
+}
+
+impl Theme {
+    /// Light terminal backgrounds (luminance above half) get a light bar with
+    /// a dark accent; everything else keeps the original dark bar and cyan.
+    fn of(bg: Option<&str>) -> Self {
+        match bg.and_then(luminance) {
+            Some(l) if l > 0.5 => Theme { sel: "\x1b[48;5;252m", accent: "\x1b[34m" }, // #d0d0d0
+            _ => Theme { sel: "\x1b[48;5;237m", accent: "\x1b[36m" },                  // #3a3a3a
+        }
+    }
+}
+
+/// The row window the screen shows: which row is selected and the first one
+/// drawn, so the selection stays on screen.
+#[derive(Clone, Copy)]
+struct Scroll {
+    selected: usize,
+    top: usize,
+}
+
+/// `#rrggbb` → relative luminance (sRGB, 0..=1).
+fn luminance(hex: &str) -> Option<f64> {
+    let bytes = hex.strip_prefix('#')?;
+    let channel = |i: usize| {
+        let v = u8::from_str_radix(bytes.get(i..i + 2)?, 16).ok()?;
+        let c = f64::from(v) / 255.0;
+        Some(if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+    };
+    Some(0.2126 * channel(0)? + 0.7152 * channel(2)? + 0.0722 * channel(4)?)
+}
+
 /// The whole screen: title, prompt with the order and match count, a rule,
 /// the rows scrolled so `selected` shows, and key hints on the last line.
 fn screen(
@@ -252,21 +292,26 @@ fn screen(
     sort: &str,
     count: (usize, usize),
     lines: &[String],
-    selected: usize,
-    top: usize,
+    scroll: Scroll,
+    theme: Theme,
 ) -> String {
+    let (selected, top) = (scroll.selected, scroll.top);
     let (cols, rows) = window_size();
     let (cols, rows) = (cols as usize, rows as usize);
     let tally = format!("{sort}  {}/{}", count.0, count.1);
     let gap = cols.saturating_sub(query.chars().count() + tally.len() + 6);
     let mut s = format!("\x1b[H\x1b[2J \x1b[1m{title}\x1b[22m\r\n");
-    s.push_str(&format!(" \x1b[36m\u{203a}\x1b[39m {query}\u{258f}{}\x1b[2m{tally}\x1b[22m\r\n", " ".repeat(gap)));
+    s.push_str(&format!(
+        " {}\u{203a}\x1b[39m {query}\u{258f}{}\x1b[2m{tally}\x1b[22m\r\n",
+        theme.accent,
+        " ".repeat(gap)
+    ));
     s.push_str(&format!("\x1b[2m{}\x1b[22m\r\n", "\u{2500}".repeat(cols)));
     for (i, line) in lines.iter().enumerate().skip(top).take(rows.saturating_sub(4)) {
         let line = clip(line, cols.saturating_sub(2));
         if i == selected {
             let pad = cols.saturating_sub(plain(&line).chars().count() + 2);
-            s.push_str(&format!("\x1b[48;5;237m\x1b[36m\u{203a}\x1b[39m {line}{}\x1b[0m\r\n", " ".repeat(pad)));
+            s.push_str(&format!("{}{}\u{203a}\x1b[39m {line}{}\x1b[0m\r\n", theme.sel, theme.accent, " ".repeat(pad)));
         } else {
             s.push_str(&format!("  {line}\r\n"));
         }
@@ -281,8 +326,10 @@ pub fn pick(title: &str, orders: &[(&str, Vec<Item>)]) -> Option<String> {
     let mut sort = 0;
     let _raw = RawMode::enter();
     crate::attach::catch_termination();
+    let (display, early) = crate::attach::ask_display(Duration::from_millis(150));
+    let theme = Theme::of(display.bg.as_deref());
     out(b"\x1b[?1049h\x1b[?25l");
-    let (mut query, mut selected, mut top, mut carry) = (String::new(), 0usize, 0usize, Vec::new());
+    let (mut query, mut selected, mut top, mut carry) = (String::new(), 0usize, 0usize, early);
     let (mut open, mut drawn) = (HashSet::new(), String::new());
     let chosen = loop {
         let (name, items) = &orders[sort];
@@ -292,7 +339,8 @@ pub fn pick(title: &str, orders: &[(&str, Vec<Item>)]) -> Option<String> {
         let height = (window_size().1 as usize).saturating_sub(4).max(1);
         top = top.min(selected).max((selected + 1).saturating_sub(height));
         let cols = (window_size().0 as usize).saturating_sub(2);
-        let now = screen(title, &query, name, (shown.len(), items.len()), &draw(items, &rows, cols), selected, top);
+        let scroll = Scroll { selected, top };
+        let now = screen(title, &query, name, (shown.len(), items.len()), &draw(items, &rows, cols), scroll, theme);
         if now != drawn {
             out(now.as_bytes());
             drawn = now;
@@ -438,5 +486,25 @@ mod tests {
         assert!(matches("t3  Reviewer", "REV"));
         assert!(!matches("t3  reviewer", "rt"));
         assert!(matches("anything", ""));
+    }
+
+    #[test]
+    fn theme_follows_the_terminal_background() {
+        let light = Theme::of(Some("#ffffff"));
+        assert_eq!((light.sel, light.accent), ("\x1b[48;5;252m", "\x1b[34m"));
+        let dark = Theme::of(Some("#1e1e1e"));
+        assert_eq!((dark.sel, dark.accent), ("\x1b[48;5;237m", "\x1b[36m"));
+        let unknown = Theme::of(None);
+        assert_eq!((unknown.sel, unknown.accent), ("\x1b[48;5;237m", "\x1b[36m"));
+        assert_eq!(Theme::of(Some("#fdf6e3")).sel, "\x1b[48;5;252m", "solarized light");
+    }
+
+    #[test]
+    fn luminance_is_perceptual() {
+        assert!(luminance("#ffffff").unwrap() > 0.9);
+        assert!(luminance("#000000").unwrap() < 0.01);
+        assert!(luminance("#808080").unwrap() < 0.5, "mid gray is dark by this cut");
+        assert_eq!(luminance("#fff"), None);
+        assert_eq!(luminance("ffffff"), None);
     }
 }
