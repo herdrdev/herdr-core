@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Ask the outer terminal for its colors and cell size; DA1 marks the end.
-const ASK_DISPLAY: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]12;?\x1b\\\x1b[16t\x1b[c";
+/// Ask the outer terminal for its colors, cell size, and DECLRMM support; DA1 marks the end.
+const ASK_DISPLAY: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]12;?\x1b\\\x1b[16t\x1b[?69$p\x1b[c";
 /// Undo what the program may have changed in the outer terminal, checked
 /// against Ghostty's mode list: synchronized output first (it freezes the
 /// screen), kitty key flags on both screens (each screen keeps its own), then
@@ -141,10 +141,20 @@ fn take_replies(input: &[u8], facts: &mut Display) -> (Vec<u8>, bool) {
             i += 4 + t + 1;
             continue;
         }
+        if let Some(rest) = tail.strip_prefix(b"\x1b[?69;")
+            && rest.len() >= 3
+            && rest[0].is_ascii_digit()
+            && &rest[1..3] == b"$y"
+        {
+            facts.declrmm = Some(matches!(rest[0], b'1' | b'2'));
+            i += 9;
+            continue;
+        }
         if let Some(body) = tail.strip_prefix(b"\x1b[?")
             && let Some(c) = body.iter().position(|b| !b.is_ascii_digit() && *b != b';')
             && body[c] == b'c'
         {
+            facts.declrmm.get_or_insert(false);
             done = true;
             i += 3 + c + 1;
             continue;
@@ -439,12 +449,24 @@ mod tests {
     #[test]
     fn display_replies_are_taken_out_of_typed_input() {
         let mut facts = Display::default();
-        let input = b"a\x1b]11;rgb:ffff/8080/0000\x1b\\b\x1b]10;rgb:11/22/33\x07\x1b[6;18;9t\x1b[?62;22cc";
+        let input = b"a\x1b]11;rgb:ffff/8080/0000\x1b\\b\x1b]10;rgb:11/22/33\x07\x1b[6;18;9t\x1b[?69;2$y\x1b[?62;22cc";
         let (rest, done) = take_replies(input, &mut facts);
         assert_eq!(rest, b"abc");
         assert!(done);
         assert_eq!(facts.bg.as_deref(), Some("#ff8000"));
         assert_eq!(facts.fg.as_deref(), Some("#112233"));
         assert_eq!(facts.cell, Some([9, 18]));
+        assert_eq!(facts.declrmm, Some(true));
+
+        let mut kitty = Display::default();
+        let (rest, done) = take_replies(b"x\x1b[?69;0$y\x1b[?62;22cy", &mut kitty);
+        assert_eq!(rest, b"xy");
+        assert!(done);
+        assert_eq!(kitty.declrmm, Some(false));
+
+        let mut silent = Display::default();
+        let (rest, done) = take_replies(b"\x1b[?62;22c", &mut silent);
+        assert!(rest.is_empty() && done);
+        assert_eq!(silent.declrmm, Some(false));
     }
 }

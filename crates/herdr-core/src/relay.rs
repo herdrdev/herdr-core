@@ -56,9 +56,9 @@ enum Seq {
 }
 
 impl Relay {
-    /// Before a viewer attaches, leave mode 2048 reports to the viewer.
+    /// Before a viewer attaches, leave mode 2048 reports to the viewer and don't advertise DECLRMM.
     pub fn take_responses(screen: &mut Screen) -> Vec<u8> {
-        without_resize_reports(&screen.take_responses())
+        filter_replies(&screen.take_responses(), false, false)
     }
 
     /// Only DA1 and `0n` after an image wait until a viewer answers or the wait ends.
@@ -70,6 +70,7 @@ impl Relay {
         screen: &mut Screen,
         answering: bool,
         report_geometry: bool,
+        report_declrmm: bool,
     ) -> (Vec<u8>, Option<u64>) {
         let replies = screen.take_responses();
         if self.geometry_owed
@@ -77,7 +78,7 @@ impl Relay {
         {
             self.geometry_owed = false;
         }
-        let filter = |bytes: &[u8]| if report_geometry { bytes.to_vec() } else { without_resize_reports(bytes) };
+        let filter = |bytes: &[u8]| filter_replies(bytes, report_geometry, report_declrmm);
         if !answering {
             self.queries.clear();
             self.wait_started = false;
@@ -266,15 +267,36 @@ pub(crate) fn da1_len(bytes: &[u8]) -> Option<usize> {
 }
 
 pub(crate) fn without_resize_reports(replies: &[u8]) -> Vec<u8> {
+    filter_replies(replies, false, true)
+}
+
+/// Drops mode 2048 resize reports when `!report_geometry` and rewrites
+/// DECLRMM (mode 69) DECRPM replies to unsupported (`0`) when `!report_declrmm`
+/// so viewers without left/right margins (e.g. Kitty, Alacritty, VTE) don't get
+/// full-width scrolls from `DECSTBM` + `DECSLRM` + `DL`/`IL`.
+fn filter_replies(replies: &[u8], report_geometry: bool, report_declrmm: bool) -> Vec<u8> {
+    if report_geometry && report_declrmm {
+        return replies.to_vec();
+    }
     let mut out = Vec::with_capacity(replies.len());
     let mut i = 0;
     while i < replies.len() {
-        if let Some(rest) = replies[i..].strip_prefix(b"\x1b[48;") {
+        if !report_geometry && let Some(rest) = replies[i..].strip_prefix(b"\x1b[48;") {
             let n = rest.iter().take_while(|b| b.is_ascii_digit() || **b == b';').count();
             if rest.get(n) == Some(&b't') {
                 i += 5 + n + 1;
                 continue;
             }
+        }
+        if !report_declrmm
+            && let Some(rest) = replies[i..].strip_prefix(b"\x1b[?69;")
+            && rest.len() >= 3
+            && rest[0].is_ascii_digit()
+            && &rest[1..3] == b"$y"
+        {
+            out.extend_from_slice(b"\x1b[?69;0$y");
+            i += 9;
+            continue;
         }
         out.push(replies[i]);
         i += 1;
@@ -368,13 +390,13 @@ mod tests {
         let mut relay = Relay::default();
         relay.feed(&mut screen, probe);
         assert_eq!(
-            relay.take_replies(&mut screen, false, false),
+            relay.take_replies(&mut screen, false, false, false),
             (b"\x1b[1;1R\x1b[?62;22c".to_vec(), None),
             "no viewer"
         );
         // A viewer: the reply before the image goes, DA1 waits for its answer.
         relay.feed(&mut screen, probe);
-        let (now, wait) = relay.take_replies(&mut screen, true, false);
+        let (now, wait) = relay.take_replies(&mut screen, true, false, false);
         assert_eq!(now, b"\x1b[1;1R");
         let mut answers = Answers::default();
         relay.expect_answers(std::iter::once(&mut answers));
@@ -382,7 +404,7 @@ mod tests {
         assert!(relay.expire(wait.expect("a wait began")).is_empty(), "nothing left once answered");
         // No answer in time: DA1 goes when the wait ends.
         relay.feed(&mut screen, probe);
-        let (now, wait) = relay.take_replies(&mut screen, true, false);
+        let (now, wait) = relay.take_replies(&mut screen, true, false, false);
         assert_eq!(now, b"\x1b[1;1R");
         assert_eq!(relay.expire(wait.expect("a wait began")), b"\x1b[?62;22c");
     }
@@ -428,7 +450,7 @@ mod tests {
         let probe = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[6n\x1b[5n";
         relay.feed(&mut screen, probe);
         relay.expect_answers([&mut viewer, &mut second].into_iter());
-        let (now, wait) = relay.take_replies(&mut screen, true, false);
+        let (now, wait) = relay.take_replies(&mut screen, true, false, false);
         // ratatui-image reads up to DSR's `0n`, as others read up to DA1.
         assert_eq!(now, b"\x1b[1;1R", "prompt queries must not wait");
         for part in [
@@ -450,7 +472,7 @@ mod tests {
         // when the program reuses its image ID for the next query.
         relay.feed(&mut screen, probe);
         relay.expect_answers([&mut viewer, &mut second].into_iter());
-        let (_, wait) = relay.take_replies(&mut screen, true, false);
+        let (_, wait) = relay.take_replies(&mut screen, true, false, false);
         assert!(relay.answered(&second.feed(b"\x1b_Gi=31;OK\x1b\\")).is_empty());
         assert_eq!(relay.answered(&viewer.feed(b"\x1b_Gi=31;OK\x1b\\")), b"\x1b[?62;22c\x1b[0n");
         assert!(relay.expire(wait.unwrap()).is_empty());
@@ -458,11 +480,11 @@ mod tests {
         // An expired query's late answer cannot release a newer ID's DA1.
         relay.feed(&mut screen, probe);
         relay.expect_answers(std::iter::once(&mut viewer));
-        let (_, wait) = relay.take_replies(&mut screen, true, false);
+        let (_, wait) = relay.take_replies(&mut screen, true, false, false);
         assert_eq!(relay.expire(wait.unwrap()), b"\x1b[?62;22c\x1b[0n");
         relay.feed(&mut screen, b"\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
         relay.expect_answers(std::iter::once(&mut viewer));
-        let (_, wait) = relay.take_replies(&mut screen, true, false);
+        let (_, wait) = relay.take_replies(&mut screen, true, false, false);
         assert!(relay.answered(&viewer.feed(b"\x1b_Gi=31;OK\x1b\\")).is_empty());
         assert_eq!(relay.answered(&viewer.feed(b"\x1b_Gi=32;OK\x1b\\")), b"\x1b[?62;22c");
         assert!(relay.expire(wait.unwrap()).is_empty());
@@ -473,7 +495,10 @@ mod tests {
         let mut screen = Screen::new(80, 24, 1 << 20);
         let mut relay = Relay::default();
         relay.feed(&mut screen, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[6n\x1b[5n");
-        assert_eq!(relay.take_replies(&mut screen, false, false), (b"\x1b[?62;22c\x1b[1;1R\x1b[0n".to_vec(), None));
+        assert_eq!(
+            relay.take_replies(&mut screen, false, false, false),
+            (b"\x1b[?62;22c\x1b[1;1R\x1b[0n".to_vec(), None)
+        );
     }
 
     #[test]
@@ -483,7 +508,7 @@ mod tests {
         let mut viewer = Answers::default();
         relay.feed(&mut screen, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b_Ga=q,i=33,e=T,U=1\x1b\\\x1b[c");
         relay.expect_answers(std::iter::once(&mut viewer));
-        let (_, wait) = relay.take_replies(&mut screen, true, false);
+        let (_, wait) = relay.take_replies(&mut screen, true, false, false);
         assert!(relay.answered(&viewer.feed(b"\x1b_Gi=31;OK\x1b\\")).is_empty());
         assert_eq!(relay.answered(&viewer.feed(b"\x1b_Gi=32;ENOENT:no image\x1b\\")), b"\x1b[?62;22c");
         assert!(relay.expire(wait.unwrap()).is_empty());
@@ -496,10 +521,10 @@ mod tests {
         let mut first = Answers::default();
         let mut second = Answers::default();
         relay.feed(&mut screen, b"\x1b_Ga=t,t=d,f=24,i=31,s=1,v=1;AAAA\x1b\\");
-        relay.take_replies(&mut screen, false, false);
+        relay.take_replies(&mut screen, false, false, false);
         relay.feed(&mut screen, b"\x1b_Ga=f,i=31,t=d,f=24,s=1,v=1,z=200;/wAA\x1b\\\x1b[c");
         relay.expect_answers([&mut first, &mut second].into_iter());
-        let (now, wait) = relay.take_replies(&mut screen, true, false);
+        let (now, wait) = relay.take_replies(&mut screen, true, false, false);
         assert!(now.is_empty() && wait.is_some());
         let reply = b"\x1b_Gi=31,r=2;OK\x1b\\";
         let (forwarded, answered) = first.input(reply, true);
@@ -517,7 +542,7 @@ mod tests {
             relay.feed(&mut screen, command);
             relay.feed(&mut screen, b"\x1b[c");
             relay.expect_answers(std::iter::once(&mut viewer));
-            let (now, wait) = relay.take_replies(&mut screen, true, false);
+            let (now, wait) = relay.take_replies(&mut screen, true, false, false);
             assert!(now.is_empty(), "{command:?}: DA1 must wait");
             assert!(wait.is_some(), "{command:?}: placement starts a wait");
             assert_eq!(relay.answered(&viewer.feed(b"\x1b_Gi=31;ENOENT: image not found\x1b\\")), b"\x1b[?62;22c");
@@ -531,5 +556,22 @@ mod tests {
         let long = format!("\x1b]52;c;{}?\x07after", "A".repeat(2000));
         let out = feed_bytewise(&mut relay, &mut screen, long.as_bytes());
         assert_eq!(out, long.as_bytes());
+    }
+
+    #[test]
+    fn declrmm_reply_follows_viewer_capability_while_other_modes_keep_their_state() {
+        let mut screen = Screen::new(80, 24, 1 << 20);
+        let mut relay = Relay::default();
+        let out = relay.feed(&mut screen, b"\x1b[?69$p\x1b[?2026$p\x1b[?2027$p");
+        assert!(out.is_empty(), "answered queries must not reach viewers");
+        assert_eq!(relay.take_replies(&mut screen, false, true, false).0, b"\x1b[?69;0$y\x1b[?2026;2$y\x1b[?2027;1$y");
+
+        // When every attached viewer supports DECLRMM, advertise Ghostty's normal state.
+        relay.feed(&mut screen, b"\x1b[?69$p");
+        assert_eq!(relay.take_replies(&mut screen, true, true, true).0, b"\x1b[?69;2$y");
+
+        // Even if a program explicitly enabled mode 69, DECRQM reports 0 without viewer support.
+        relay.feed(&mut screen, b"\x1b[?69h\x1b[?69$p");
+        assert_eq!(Relay::take_responses(&mut screen), b"\x1b[?69;0$y");
     }
 }

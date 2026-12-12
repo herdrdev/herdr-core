@@ -27,6 +27,9 @@ pub struct Display {
     pub cursor: Option<String>,
     /// Cell size in pixels: `[width, height]`.
     pub cell: Option<[u32; 2]>,
+    /// Whether the viewer supports DECLRMM (DEC mode 69, left/right scroll margins).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declrmm: Option<bool>,
 }
 
 pub struct Viewer {
@@ -216,7 +219,12 @@ impl Core {
         }
         relay.expect_answers(viewers.get_mut(&id).into_iter().flatten().filter(|v| !v.observe).map(|v| &mut v.answers));
         let viewers_here = viewers.get(&id);
-        let (replies, wait) = relay.take_replies(screen, answering(viewers_here), owns_size_reports(viewers_here));
+        let (replies, wait) = relay.take_replies(
+            screen,
+            answering(viewers_here),
+            owns_size_reports(viewers_here),
+            supports_declrmm(viewers_here),
+        );
         let replies = ordered_replies(gates.entry(id).or_default(), &replies);
         if let Some(link) = holder {
             link.input(id, &replies);
@@ -408,6 +416,7 @@ impl Core {
         v.display.bg = display.bg.or(v.display.bg.take());
         v.display.cursor = display.cursor.or(v.display.cursor.take());
         v.display.cell = display.cell.or(v.display.cell);
+        v.display.declrmm = display.declrmm.or(v.display.declrmm);
         if v.size_control
             && let Some(size) = size.filter(|s| s.cols > 0 && s.rows > 0)
         {
@@ -550,7 +559,9 @@ impl Core {
     }
 
     fn answer_display_change(&self, st: &mut State, id: u32, report_geometry: bool) {
-        let answering = answering(st.viewers.get(&id));
+        let viewers_here = st.viewers.get(&id);
+        let answering = answering(viewers_here);
+        let declrmm = supports_declrmm(viewers_here);
         let State { screens, relays, gates, .. } = st;
         let Some(screen) = screens.get_mut(&id) else { return };
         let relay = relays.entry(id).or_default();
@@ -559,7 +570,7 @@ impl Core {
         let mut now = if answering { Vec::new() } else { gate.viewer(&relay.end_wait(), false) };
         // Display changes can notify an idle program, even without a resize or output.
         // In order behind a viewer's image answer; only output begins a wait.
-        let (mut replies, _) = relay.take_replies(screen, answering, false);
+        let (mut replies, _) = relay.take_replies(screen, answering, false, declrmm);
         if report_geometry && screen.dec_mode(2048) {
             relay.geometry_owed = false;
             let (cols, rows) = screen.size();
@@ -603,6 +614,12 @@ fn owns_size_reports(viewers: Option<&Vec<Viewer>>) -> bool {
 /// Whether a viewer could answer an image: observers' replies never reach the program.
 fn answering(viewers: Option<&Vec<Viewer>>) -> bool {
     viewers.is_some_and(|vs| vs.iter().any(|v| !v.observe))
+}
+
+/// Advertise DECLRMM (mode 69) when at least one viewer is attached and none
+/// reported lacking it (an omitted field, e.g. Herdr.app, assumes support).
+fn supports_declrmm(viewers: Option<&Vec<Viewer>>) -> bool {
+    viewers.is_some_and(|vs| !vs.is_empty() && vs.iter().all(|v| v.display.declrmm != Some(false)))
 }
 
 pub(crate) fn recovery_paints<'a>(st: &State, id: u32, viewers: impl Iterator<Item = &'a Viewer>) -> RecoveryPaints {
