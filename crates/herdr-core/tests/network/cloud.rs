@@ -499,7 +499,7 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
                     let Some((entries, net_state)) = st.networks.get(&net_id) else {
                         return err_resp(StatusCode::NOT_FOUND, "unknown network");
                     };
-                    if !net_state.is_live_member(caller, clock()) {
+                    if !net_state.members.contains_key(&caller) && !net_state.revoked.contains(&caller) {
                         return err_resp(StatusCode::FORBIDDEN, "caller is not a live network member");
                     }
                     let (since, limit) = parse_chain_query(&query);
