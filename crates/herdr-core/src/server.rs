@@ -226,7 +226,10 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         let handled = match request["method"].as_str() {
             Some("machine.exec") => tokio::select! {
                 handled = handling => handled,
-                () = closed(&mut read, &mut ahead) => return Ok(()),
+                () = async {
+                    closed(&mut read, &mut ahead).await;
+                    platform::reply_closed(read.get_ref()).await;
+                } => return Ok(()),
             },
             Some("terminal.put" | "terminal.wait" | "network.login.start" | "network.login.wait") => tokio::select! {
                 biased;
