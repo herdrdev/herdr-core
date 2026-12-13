@@ -174,6 +174,16 @@ fn pagers_never_hold_a_run_and_huge_output_keeps_its_tail() {
 }
 
 #[test]
+fn wait_exit_code_exits_like_run() {
+    let s = Session::new();
+    s.json(&["run", "--bg", "--name", "a", "sh", "-c", "exit 3"]);
+    assert_eq!(hc(&s, &["wait", "a", "--exit-code"]).0, 3, "the program's exit code");
+    s.json(&["run", "--bg", "--name", "b", "sleep", "100"]);
+    assert_eq!(hc(&s, &["wait", "b", "--timeout", "0.5", "--exit-code"]).0, 124, "still running, like run");
+    assert_eq!(hc(&s, &["wait", "b", "--timeout", "0.5"]).0, 0, "without the flag, as before");
+}
+
+#[test]
 fn a_program_that_says_it_stopped_working_returns_and_a_slow_one_keeps_running() {
     let s = Session::new();
     let (code, out) = hc(

@@ -62,7 +62,13 @@ enum Cmd {
     /// Paste text into a terminal and press Enter (waits for a person's unfinished draft).
     Send(SendParams),
     /// Wait for your children (--children any) or one terminal; a message to you also ends it.
-    Wait(WaitParams),
+    Wait {
+        #[command(flatten)]
+        params: WaitParams,
+        /// Exit like `hc run`: the program's exit code, 128+signal, 124 while it still runs.
+        #[arg(long)]
+        exit_code: bool,
+    },
     /// Press named keys (enter, esc, up, ctrl+c, alt+x, f5, a...).
     Keys(KeysParams),
     /// Press the stop key and report what happened.
@@ -390,13 +396,17 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             eprintln!("{message}");
             return Ok(None);
         }
-        Cmd::Wait(mut p) => {
+        Cmd::Wait { params: mut p, exit_code } => {
             if p.children.is_none() {
                 p.terminal = Some(target(p.terminal)?);
             }
             p.caller = Some(caller());
             let r = call("terminal.wait", to(&p))?;
             let human = describe_wait(&r);
+            if exit_code {
+                print(&Out { json: r.clone(), human }, json);
+                std::process::exit(wait_code(&r));
+            }
             Out { json: r, human }
         }
         Cmd::Send(mut p) => {

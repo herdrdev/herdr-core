@@ -82,6 +82,8 @@ hc run --bg --name web bun dev; hc wait web --output ready
 
 `hc run` without `--bg` waits like a shell, but checks in after a few
 minutes and leaves the program running; use the address it prints.
+`hc wait <t> --exit-code` exits the same way: the program's exit code, or
+124 while it still runs.
 
 ## Steer or unstick an agent
 
