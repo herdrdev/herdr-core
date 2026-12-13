@@ -111,7 +111,10 @@ fn failed_shell_restart_stays_live_and_retries() {
     assert_eq!(s.json(&["ls"])["terminals"].as_array().unwrap().len(), 1);
     let r = get(&s, &t);
     assert!(r["reason"].is_null());
-    s.err(&["kill", &t]); // --rm removes it before kill can return its record.
+    let killed = s.json(&["kill", &t]);
+    assert_eq!(killed["address"], t);
+    assert_eq!(killed["state"], "finished");
+    assert_eq!(killed["reason"], "killed");
     assert_eq!(s.err(&["get", &t]).1["error"]["kind"], "not_found");
 }
 
