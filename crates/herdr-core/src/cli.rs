@@ -428,6 +428,11 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         Cmd::Run(mut p) => {
             if p.on.is_none() {
                 p.cwd = from_here(p.cwd); // our folder means nothing on another machine
+            } else if let Some(cwd) = &mut p.cwd
+                && (cwd == "~" || cwd.starts_with("~/"))
+            {
+                // Remote relative paths already start in the target's home.
+                cwd.replace_range(..1, ".");
             }
             p.caller = Some(caller());
             if let Some(line) = shell_line(&p.argv) {

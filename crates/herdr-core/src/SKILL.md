@@ -109,6 +109,8 @@ hc exec --on vps git status             # short command, exact output
 hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
 ```
 
+With `hc run --on`, a quoted `--cwd '~/app'` starts in `app` under the target machine's home.
+
 ## Clean up and stay safe
 
 - Kill and remove only terminals you started, once you have their results.
