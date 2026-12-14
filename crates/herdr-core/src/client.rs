@@ -338,7 +338,8 @@ pub fn call(stream: &Stream, method: &str, params: Value) -> Result<Value, RpcEr
 /// The hc terminal we run in, if it belongs to the core we talk to: its id
 /// means nothing to another session's core.
 pub fn terminal_id() -> Option<String> {
-    let own_core = std::env::var_os("HC_TERMINAL_SOCKET")
-        .is_none_or(|s| Paths::from_env().is_ok_and(|p| p.socket.as_os_str() == s));
+    let own_core = std::env::var_os("HC_TERMINAL_SOCKET").is_none_or(|marker| {
+        Paths::from_env().is_ok_and(|paths| platform::socket_eq(paths.socket.as_os_str(), &marker))
+    });
     std::env::var("HC_TERMINAL_ID").ok().filter(|_| own_core)
 }
