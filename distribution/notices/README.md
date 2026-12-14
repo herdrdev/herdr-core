@@ -1,6 +1,6 @@
 # Shipped notices
 
-`just notices` combines these texts with every registry package in `Cargo.lock`, including target-specific and build dependencies. It reads full LICENSE/COPYING/NOTICE files from Cargo's downloaded sources and fails if none exist. It needs Cargo, jq, and Unix tools. The result is embedded in `hc --licenses` and shipped in release archives.
+`just notices` combines these texts with every registry package in `Cargo.lock`, including target-specific and build dependencies. It reads LICENSE, COPYING, and NOTICE files from Cargo's downloaded sources. If a crate omits its license text, `registry/<name> <version>.txt` must provide the text and cite the source. Where a crate offers a choice, the registry notices may select one license. Regeneration needs Cargo, jq, and Unix tools. The result is embedded in `hc --licenses` and shipped in release archives.
 
 Non-Cargo inputs are checked in so regeneration doesn't depend on a license server:
 

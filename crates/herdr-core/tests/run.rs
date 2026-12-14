@@ -48,6 +48,32 @@ fn initial_display_answers_the_programs_first_color_query() {
 }
 
 #[test]
+fn xtversion_matches_the_programs_terminal_identity() {
+    use serde_json::json;
+    let s = Session::new();
+    s.json(&["server", "start"]);
+    let mut conn = s.connect();
+    let probe = r#"
+        stty raw -echo min 0 time 10
+        printf '\033[>0q'
+        reply=$(dd bs=256 count=1 2>/dev/null)
+        stty sane
+        expected=$(printf '\033P>|%s%s\033\\' "$TERM_PROGRAM" "${TERM_PROGRAM_VERSION:+ $TERM_PROGRAM_VERSION}")
+        if [ "$reply" = "$expected" ]; then printf 'matched'; else printf 'unexpected XTVERSION reply'; fi
+        printf ' version=%s\n' "$TERM_PROGRAM_VERSION"
+    "#;
+    for (id, env, version) in [
+        (1, json!({}), ghostty_vt::VERSION),
+        (2, json!({"TERM_PROGRAM": "client"}), ""),
+        (3, json!({"TERM_PROGRAM_VERSION": "custom"}), "custom"),
+    ] {
+        let params = json!({"argv": ["sh", "-c", probe], "env": env, "wait": true});
+        let reply = conn.call(id, "terminal.run", params);
+        assert_eq!(reply["result"]["output"].as_str().unwrap().trim(), format!("matched version={version}"), "{reply}");
+    }
+}
+
+#[test]
 fn callers_use_the_cores_terminal_identity() {
     let mut s = Session::new();
     s.env.extend(
@@ -56,16 +82,17 @@ fn callers_use_the_cores_terminal_identity() {
     );
     let probe =
         r#"sh -c 'printf "identity=%s:%s:%s:%s\n" "$TERM" "$COLORTERM" "$TERM_PROGRAM" "${TERM_PROGRAM_VERSION-}"'"#;
+    let expected = format!("identity=xterm-256color:truecolor:ghostty:{}", ghostty_vt::VERSION);
     let (code, out) = hc(&s, &["run", probe]);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("identity=xterm-256color:truecolor:ghostty:"), "{out:?}");
+    assert_eq!(out.trim(), expected, "{out:?}");
 
     // The outer pane supplies a real PTY to the nested CLI.
     let command =
         format!("TERM=xterm-kitty COLORTERM=24bit TERM_PROGRAM=kitty TERM_PROGRAM_VERSION=0.40 {BIN} run {probe}");
     let (code, out) = hc(&s, &["run", "sh", "-c", &command]);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("identity=xterm-256color:truecolor:ghostty:"), "{out:?}");
+    assert_eq!(out.trim(), expected, "{out:?}");
 
     let reply = s.connect().call(
         1,
@@ -93,6 +120,35 @@ fn a_quick_command_returns_its_output_and_exit_code_and_leaves_no_note() {
     let (code, out) = hc(&s, &["run", "echo a && echo b | tr b c"]);
     assert_eq!(code, 0);
     assert!(out.contains("a\nc"), "one quoted string is a shell line: {out:?}");
+}
+
+#[test]
+fn a_waited_run_with_rm_returns_output_and_exit_before_removing_the_terminal() {
+    let s = Session::new();
+    let (code, out) = hc(&s, &["run", "--rm", "sh", "-c", "echo finished; exit 7"]);
+    assert_eq!(code, 7, "{out:?}");
+    assert_eq!(out.trim(), "finished\n[hc] t1 exited (exit 7)");
+    assert!(!s.hc(&["get", "t1"]).status.success());
+}
+
+#[test]
+fn restart_removes_a_saved_finished_rm_terminal() {
+    let s = Session::new();
+    s.json(&["run", "echo finished"]);
+    s.json(&["server", "stop"]);
+
+    // A core that exited before returning a waited run's result can leave this record behind.
+    let state = s.root.join("state/herdr-core/test");
+    let path = state.join("terminals.json");
+    let snapshot = state.join("screens/t1.snap");
+    let mut registry: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(snapshot.is_file());
+    registry["terminals"]["1"]["rm"] = true.into();
+    std::fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
+
+    s.json(&["server", "restart"]);
+    assert_eq!(s.err(&["get", "t1"]).1["error"]["kind"], "not_found");
+    assert!(!snapshot.exists());
 }
 
 #[test]

@@ -2,6 +2,7 @@
 
 mod common;
 
+use common::holder::*;
 use common::*;
 use herdr_core::holder_proto as proto;
 use serde_json::Value;
@@ -18,7 +19,7 @@ fn wait_finished(s: &Session, t: &str) -> Value {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn default_shells_load_the_login_environment_but_explicit_programs_do_not() {
+fn default_shells_are_login_shells_and_explicit_programs_inherit_login_exports() {
     let mut s = Session::new();
     s.env.push(("SHELL".into(), "/bin/zsh".into()));
     std::fs::write(s.root.join(".zprofile"), "export HC_LOGIN_TEST=loaded\n").unwrap();
@@ -28,23 +29,31 @@ fn default_shells_load_the_login_environment_but_explicit_programs_do_not() {
 
     let t = run(&s, &["/bin/zsh", "-c", "print -r -- login=$options[login] profile=$HC_LOGIN_TEST"]);
     wait_finished(&s, &t);
-    assert!(text(&s, &t).contains("login=off profile="), "explicit argv stays unchanged");
+    assert!(text(&s, &t).contains("login=off profile=loaded"), "explicit argv stays unchanged");
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn programs_get_a_utf8_language_when_the_core_has_none() {
-    // A core the app starts from Finder has no LANG: shells would run in "C".
-    let lang = |s: &Session| {
-        let t = run(s, &["sh", "-c", "echo lang=[$LANG]"]);
-        wait_finished(s, &t);
-        s.json(&["read", &t])["text"].as_str().unwrap().to_string()
-    };
-    let s = Session::new();
-    assert!(lang(&s).contains(".UTF-8]"), "{}", lang(&s));
-    let mut s = Session::new();
-    s.env.push(("LANG".into(), "C".into()));
-    assert!(lang(&s).contains("lang=[C]"), "the user's choice stays");
+fn the_login_profile_and_programs_get_the_regions_locale_when_none_is_supplied() {
+    let expected = herdr_core::locale::for_programs(&Default::default()).unwrap();
+    for supplied in [None, Some("C")] {
+        let mut s = Session::new();
+        // The direct route keeps the launchd domain's locale out of this fixture.
+        s.env.extend([("SHELL".into(), "/bin/zsh".into()), ("SSH_CONNECTION".into(), "test".into())]);
+        if let Some(lang) = supplied {
+            s.env.push(("LANG".into(), lang.into()));
+        }
+        std::fs::write(
+            s.root.join(".zprofile"),
+            "if [ -z \"$LANG\" ]; then export LANG=C.UTF-8; fi\nexport PROFILE_LANG=\"$LANG\"\n",
+        )
+        .unwrap();
+        let t = run(&s, &["sh", "-c", "printf 'lang=[%s] profile=[%s]\\n' \"$LANG\" \"$PROFILE_LANG\""]);
+        wait_finished(&s, &t);
+        let output = text(&s, &t);
+        let lang = supplied.unwrap_or(&expected);
+        assert!(output.contains(&format!("lang=[{lang}] profile=[{lang}]")), "{output}");
+    }
 }
 
 #[test]
@@ -213,8 +222,9 @@ fn child_gets_core_env_terminal_identity_cwd_and_its_own_address() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    wait_text(&s, "t2", "tp=ghostty v=.");
-    assert_eq!(get(&s, "t2")["identity"], "ghostty");
+    let version = ghostty_vt::VERSION;
+    wait_text(&s, "t2", &format!("tp=ghostty v={version}."));
+    assert_eq!(get(&s, "t2")["identity"], format!("ghostty {version}"));
 }
 
 #[test]
@@ -492,8 +502,10 @@ fn losing_the_holder_finishes_everything() {
     let s = Session::new();
     let t = run(&s, &["sh", "-c", r"printf '\033]7501;state=working\033\\'; sleep 100"]);
     wait_until("working", || get(&s, &t)["status"]["state"] == "working");
-    let core = status(&s)["pid"].as_i64().unwrap();
-    let holder = holder_pid(&s);
+    let status = status(&s);
+    let core = status["pid"].as_i64().unwrap();
+    let holder = status["holder"]["pid"].as_i64().unwrap();
+    let instance = status["holder"]["instance"].as_str().unwrap();
     kill9(core);
     kill9(holder);
 
@@ -501,6 +513,13 @@ fn losing_the_holder_finishes_everything() {
     assert_eq!(rec["state"], "finished");
     assert_eq!(rec["reason"], "stopped_by_restart");
     assert_eq!((rec["status"].clone(), rec["turn"].as_u64()), (Value::Null, Some(1)), "ended like any exit: {rec}");
+    let log = std::fs::read_to_string(s.root.join("state/herdr-core/test/core.log")).unwrap();
+    assert!(
+        log.contains(&format!(
+            "holder pid={holder} instance={instance}: stopped_by_restart, live terminals lost=1, unexpected"
+        )),
+        "{log}"
+    );
     assert_eq!(run(&s, &["true"]), "t2");
 }
 
@@ -543,13 +562,18 @@ fn an_update_rolls_new_terminals_onto_a_new_holder_while_the_old_one_drains() {
     s.bin = s.root.join("herdr-core");
     std::fs::copy(BIN, &s.bin).unwrap();
     let old = run(&s, &["sleep", "100"]);
-    let old_holder = holder_pid(&s);
+    let holder = status(&s)["holder"].clone();
+    let old_holder = holder["pid"].as_i64().unwrap();
+    let instance = holder["instance"].as_str().unwrap();
+    let log_path = s.root.join("state/herdr-core/test/core.log");
 
     // Install a new build, then restart the planned way.
     let staged = s.root.join("herdr-core.new");
     write_new_build(&staged);
     std::fs::rename(&staged, &s.bin).unwrap();
     s.json(&["server", "restart"]);
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!log.contains("holder pid="), "{log}");
 
     let new = run(&s, &["sleep", "100"]);
     let new_holder = holder_pid(&s);
@@ -563,6 +587,11 @@ fn an_update_rolls_new_terminals_onto_a_new_holder_while_the_old_one_drains() {
 
     s.json(&["kill", &old]);
     wait_until("old holder drains and exits", || !pid_alive(old_holder));
+    let drain =
+        format!("core: holder pid={old_holder} instance={instance}: EOF, live terminals lost=0, expected drain");
+    wait_until("old holder drain is logged", || {
+        std::fs::read_to_string(&log_path).unwrap().lines().any(|line| line == drain)
+    });
     assert_eq!(get(&s, &new)["state"], "live");
     assert_eq!(status(&s)["holders"].as_array().unwrap().len(), 1);
 }
@@ -722,52 +751,6 @@ fn handover_offsets_follow_tail_trimming() {
     assert_eq!(held.saved_offset - held.raw_offset, tail.len() as u64);
     raw_send(&mut next, proto::json_frame(proto::GOODBYE, 0, &proto::Goodbye::Shutdown));
     assert_eq!(proto::read(&mut next).unwrap().unwrap().0, proto::BYE);
-}
-
-/// A holder on its own, driven by the test as its core; killed when dropped.
-struct RawHolder(std::process::Child);
-
-impl Drop for RawHolder {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn raw_holder(s: &Session, name: &str) -> (RawHolder, std::path::PathBuf) {
-    let socket = s.root.join(format!("run/{name}.sock"));
-    let holder = s.cmd().env("HC_HOLDER_GRACE_MS", "60000").arg("hold").arg("--socket").arg(&socket).spawn().unwrap();
-    wait_until("holder listening", || std::os::unix::net::UnixStream::connect(&socket).is_ok());
-    (RawHolder(holder), socket)
-}
-
-fn raw_hello(socket: &std::path::Path) -> (std::os::unix::net::UnixStream, proto::Welcome) {
-    raw_hello_mode(socket, true)
-}
-
-fn raw_hello_mode(socket: &std::path::Path, tail_offsets: bool) -> (std::os::unix::net::UnixStream, proto::Welcome) {
-    let mut core = std::os::unix::net::UnixStream::connect(socket).unwrap();
-    core.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-    let hello = if tail_offsets {
-        proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION, tail_offsets })
-    } else {
-        proto::json_frame(proto::HELLO, 0, &serde_json::json!({ "version": proto::VERSION }))
-    };
-    raw_send(&mut core, hello);
-    let (kind, _, payload) = proto::read(&mut core).expect("a welcome within a second").unwrap();
-    assert_eq!(kind, proto::WELCOME);
-    (core, proto::parse(&payload).unwrap())
-}
-
-fn raw_spawn(core: &mut std::os::unix::net::UnixStream, id: u32, argv: &[&str]) {
-    let env = [("PATH".to_string(), std::env::var("PATH").unwrap())].into();
-    let argv = argv.iter().map(|a| a.to_string()).collect();
-    let spawn = proto::Spawn { argv, env, cwd: "/".into(), cols: 80, rows: 24 };
-    raw_send(core, proto::json_frame(proto::SPAWN, id, &spawn));
-}
-
-fn raw_send(core: &mut std::os::unix::net::UnixStream, frame: Vec<u8>) {
-    std::io::Write::write_all(core, &frame).unwrap();
 }
 
 fn holder_pid(s: &Session) -> i64 {

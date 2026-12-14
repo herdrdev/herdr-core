@@ -11,6 +11,16 @@ use std::time::{Duration, Instant};
 #[test]
 #[ignore = "set HC_OLD_CORE to the released 0.1.16 herdr-core binary"]
 fn capable_stream_closes_if_the_remote_is_downgraded_on_reconnect() {
+    downgrades("resize_notifications", None);
+}
+
+#[test]
+#[ignore = "set HC_OLD_CORE to a released core without size_control"]
+fn size_control_stream_closes_and_can_renegotiate_after_downgrade() {
+    downgrades("size_control", Some("size_control_lost"));
+}
+
+fn downgrades(feature: &str, close_reason: Option<&str>) {
     let mut far = Session::new();
     let t = run(&far, &["sleep", "100"]);
     let mut near = Session::new();
@@ -22,10 +32,10 @@ fn capable_stream_closes_if_the_remote_is_downgraded_on_reconnect() {
         "terminal.attach",
         json!({
             "terminal": format!("far/{t}"), "cols": 80, "rows": 24,
-            "observe": true, "resize_notifications": true
+            "observe": true, (feature): true
         }),
     );
-    assert_eq!(reply["result"]["resize_notifications"], true);
+    assert_eq!(reply["result"][feature], true);
     let channel = reply["result"]["channel"].as_u64().unwrap() as u32;
     while conn.read(Duration::from_millis(100)).is_some() {}
     std::fs::write(near.root.join("down"), "").unwrap();
@@ -35,35 +45,43 @@ fn capable_stream_closes_if_the_remote_is_downgraded_on_reconnect() {
     // Drain the line-loss notice before reconnecting: no stream data is valid after this point.
     while conn.read(Duration::from_millis(100)).is_some() {}
     let hello = far.connect().call(1, "hello", json!({}));
-    assert!(!hello["result"]["features"].as_array().unwrap().contains(&json!("resize_notifications")));
+    assert!(!hello["result"]["features"].as_array().unwrap().contains(&json!(feature)));
     let _ = fake_ssh(&near, &[("far", &far)]);
     std::fs::remove_file(near.root.join("down")).unwrap();
     let until = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some((ch, kind, _)) = conn.read(Duration::from_millis(100))
+        if let Some((ch, kind, payload)) = conn.read(Duration::from_millis(100))
             && ch == channel
         {
             assert_ne!(kind, wire::DATA, "downgraded path must not deliver fallback paint before CLOSE");
             if kind == wire::CLOSE {
+                if let Some(reason) = close_reason {
+                    let close: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                    assert_eq!(close["reason"], reason);
+                }
                 break;
             }
         }
         assert!(Instant::now() < until, "downgraded path must close its opted-in stream");
     }
     let mut leader = Viewer::attach(&far, &t, 80, 24, json!({}));
-    fallback(&near, &format!("far/{t}"), &mut leader);
+    fallback_feature(&near, &format!("far/{t}"), &mut leader, feature);
 }
 
 fn fallback(s: &Session, terminal: &str, leader: &mut Viewer) {
+    fallback_feature(s, terminal, leader, "resize_notifications");
+}
+
+fn fallback_feature(s: &Session, terminal: &str, leader: &mut Viewer, feature: &str) {
     let mut conn = Framed::open(s);
     let reply = conn.call(
         "terminal.attach",
         json!({
             "terminal": terminal, "cols": 40, "rows": 10,
-            "observe": true, "resize_notifications": true
+            "observe": true, (feature): true
         }),
     );
-    assert_eq!(reply["result"]["resize_notifications"], false, "{reply}");
+    assert_eq!(reply["result"][feature], false, "{reply}");
     let channel = reply["result"]["channel"].as_u64().unwrap() as u32;
     // Drain the first paint before changing an otherwise idle terminal's grid.
     while conn.read(Duration::from_millis(100)).is_some() {}
@@ -73,7 +91,10 @@ fn fallback(s: &Session, terminal: &str, leader: &mut Viewer) {
     let until = Instant::now() + Duration::from_millis(300);
     while Instant::now() < until {
         if let Some((ch, kind, _)) = conn.read(Duration::from_millis(50)) {
-            assert!(!(ch == channel && matches!(kind, wire::DATA | wire::RESIZE)), "fallback must not inject paints");
+            assert!(
+                !(ch == channel && matches!(kind, wire::DATA | wire::RESIZE | wire::SIZE_CONTROL)),
+                "fallback must not inject paints"
+            );
         }
     }
 }

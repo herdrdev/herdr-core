@@ -6,6 +6,78 @@ fn parsed(args: &[&str]) -> Cmd {
 }
 
 #[test]
+fn network_cli_formats_invites_qr_and_status_and_parses_subcommands() {
+    let invite_val = json!({
+        "id": "deadbeef",
+        "token": "herdr-invite/1:abc",
+        "admin": true,
+        "expires_at": (crate::runtime::now_ms() / 1000) + 600,
+    });
+    let piped = format_invite_created(&invite_val, None);
+    assert!(piped.contains("Run 'hc join'") && piped.contains("  herdr-invite/1:abc"), "{piped}");
+    assert!(!piped.contains('▀') && !piped.contains('▄') && !piped.contains('█'), "piped invite must not draw QR");
+
+    let tty = format_invite_created(&invite_val, Some((100, 50)));
+    assert!(tty.contains("  herdr-invite/1:abc"));
+    assert!(tty.contains('▀') || tty.contains('▄') || tty.contains('█'), "tty invite must include QR");
+
+    let small = format_invite_created(&invite_val, Some((20, 10)));
+    assert!(small.contains("  herdr-invite/1:abc") && small.contains("make the window bigger to scan"), "{small}");
+    assert!(!small.contains('▀') && !small.contains('▄') && !small.contains('█'));
+
+    let mut warned = invite_val;
+    warned["admin"] = false.into();
+    warned["os_warning"] = "warning: shares OS account".into();
+    assert!(format_invite_created(&warned, None).contains("warning: shares OS account"));
+
+    assert_eq!(format_invite_list(&json!({"invites": []})), "No pending invitations.");
+    let list = format_invite_list(&json!({"invites": [{
+        "id": "deadbeef",
+        "admin": false,
+        "inbound": "nobody",
+        "outbound": "everyone",
+        "invite_expires_at": (crate::runtime::now_ms() / 1000) + 300,
+    }]}));
+    assert!(list.contains("deadbeef") && list.contains("member") && list.contains("in: nobody"), "{list}");
+
+    let cancel = format_invite_cancel(&json!({"cancelled": 2, "note": "vouchers expire in 10m"}));
+    assert!(
+        cancel.contains("Cancelled 2 pending invitations.") && cancel.contains("vouchers expire in 10m"),
+        "{cancel}"
+    );
+
+    let not_joined = format_network_status(&json!({"joined": false}));
+    assert!(not_joined.contains("Not joined"), "{not_joined}");
+
+    let qr = render_qr("herdr-invite/1:abc").unwrap();
+    let lines: Vec<_> = qr.text.lines().collect();
+    assert_eq!(qr.rows, lines.len());
+    let top = lines[0].strip_prefix("\x1b[30;107m").unwrap().strip_suffix("\x1b[0m").unwrap();
+    assert_eq!(top.chars().count(), qr.cols);
+    assert!(top.chars().all(|c| c == ' '));
+    assert!(lines[1].contains('█') || lines[1].contains('▀') || lines[1].contains('▄'));
+
+    // Verify key network CLI flags parse cleanly.
+    let Cmd::Invite(inv) = parsed(&["invite", "--cancel"]) else { panic!() };
+    assert_eq!(inv.cancel.as_deref(), Some(""));
+    let Cmd::Invite(inv) = parsed(&["invite", "--cancel", "dead"]) else { panic!() };
+    assert_eq!(inv.cancel.as_deref(), Some("dead"));
+    let Cmd::Machine { action: MachineCmd::Access(acc) } =
+        parsed(&["machine", "access", "box", "--admin", "off", "--outbound", "off", "--extend", "2h"])
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (acc.machine.as_str(), acc.admin, acc.outbound.as_deref(), acc.extend.as_deref()),
+        ("box", Some(false), Some("off"), Some("2h"))
+    );
+    let Cmd::Machine { action: MachineCmd::Block(blk) } = parsed(&["machine", "block", "box", "--off"]) else {
+        panic!()
+    };
+    assert_eq!((blk.machine.as_str(), blk.off), ("box", true));
+}
+
+#[test]
 fn the_picker_orders_by_last_change_by_what_needs_you_and_by_name() {
     let t = |address: &str, name: &str, state: Option<&str>, ms: u64| {
         let status = state.map(|s| serde_json::json!({"state": s}));

@@ -28,6 +28,7 @@ fn lost_kept_terminal_restarts_in_place_in_its_last_folder() {
     s.env.push(("COLORTERM".into(), "".into()));
     s.env.push(("TERM_PROGRAM_VERSION".into(), "1".into()));
     s.env.push(("HC_KEEP_TEST".into(), "preserved".into()));
+    s.json(&["server", "start"]);
     let dir = s.root.join("last");
     std::fs::create_dir(&dir).unwrap();
     let canonical_dir = std::fs::canonicalize(&dir).unwrap();
@@ -52,7 +53,8 @@ fn lost_kept_terminal_restarts_in_place_in_its_last_folder() {
     let r = get(&s, &t);
     assert_eq!(r["cwd"], canonical_dir.display().to_string());
     assert_eq!(r["name"], "kept");
-    assert_eq!(r["identity"], "ghostty");
+    let version = ghostty_vt::VERSION;
+    assert_eq!(r["identity"], format!("ghostty {version}"));
     assert_eq!((r["cols"].as_u64(), r["rows"].as_u64()), (Some(91), Some(29)));
     let mut viewer = framed::Viewer::attach(&s, &t, 91, 29, serde_json::json!({}));
     s.json(&[
@@ -60,7 +62,7 @@ fn lost_kept_terminal_restarts_in_place_in_its_last_folder() {
         &t,
         "printf 'kept-env:%s:%s:%s:%s:%s\\n' \"$TERM\" \"$COLORTERM\" \"$TERM_PROGRAM\" \"${TERM_PROGRAM_VERSION-}\" \"$HC_KEEP_TEST\"",
     ]);
-    viewer.shows("kept-env:xterm-256color:truecolor:ghostty::preserved");
+    viewer.shows(&format!("kept-env:xterm-256color:truecolor:ghostty:{version}:preserved"));
     assert_eq!(s.json(&["ls"])["terminals"].as_array().unwrap().len(), 1);
     assert!(!pid_alive(old));
 }
@@ -138,6 +140,7 @@ fn recovery_saves_only_client_overrides_and_refreshes_the_core_environment() {
     s.json(&["server", "stop"]);
     s.env.retain(|(k, _)| k != "HC_KEEP_BASE");
     s.env.push(("HC_KEEP_BASE".into(), "fresh".into()));
+    s.json(&["server", "start"]);
     wait_until("recovery with fresh environment", || get(&s, t)["pid"].is_number());
     s.json(&["send", t, "printf 'recovery:%s:%s:%s\\n' \"$HC_KEEP_BASE\" \"$HC_KEEP_OVERRIDE\" \"$TERM\""]);
     wait_until("fresh base and saved overrides", || text(&s, t).contains("recovery:fresh:saved:vt100"));
@@ -432,9 +435,9 @@ fn shows_what_was_left(setting: Option<bool>, lose: impl Fn(&Session, &serde_jso
     let s = Session::new();
     let config = s.root.join("config/herdr-core/config.toml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    if let Some(setting) = setting {
-        std::fs::write(&config, format!("restore_screen = {setting}\n")).unwrap();
-    }
+    let shell = "shell = ['/bin/sh']\n";
+    let restore = setting.map_or_else(String::new, |setting| format!("restore_screen = {setting}\n"));
+    std::fs::write(&config, format!("{shell}{restore}")).unwrap();
     let t = run(&s, &["--keep", "sh", "-c", "printf 'left-on-screen\\n'; exec sleep 100"]);
     wait_until("output", || text(&s, &t).contains("left-on-screen"));
     let old = get(&s, &t)["pid"].as_i64().unwrap();
@@ -453,7 +456,7 @@ fn shows_what_was_left(setting: Option<bool>, lose: impl Fn(&Session, &serde_jso
         assert_eq!(text.matches("this is a new shell").count(), 1, "{text:?}");
     } else {
         assert!(!text.contains("left-on-screen") && !text.contains("this is a new shell"), "{text:?}");
-        std::fs::write(&config, "restore_screen = true\n").unwrap();
+        std::fs::write(&config, format!("{shell}restore_screen = true\n")).unwrap();
         let status = s.json(&["server", "status"]);
         let old = get(&s, &t)["pid"].as_i64().unwrap();
         unsafe {
@@ -474,7 +477,7 @@ fn a_saved_screen_comes_back_once_not_after_a_later_loss_that_saved_nothing() {
     let s = Session::new();
     let config = s.root.join("config/herdr-core/config.toml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(&config, "restore_screen = true\n").unwrap();
+    std::fs::write(&config, "shell = ['/bin/sh']\nrestore_screen = true\n").unwrap();
     let t = run(&s, &["--keep", "sh", "-c", "printf 'before-the-update\\n'; exec sleep 100"]);
     wait_until("output", || text(&s, &t).contains("before-the-update"));
     // An update hands the screen to the next core, which reads it.

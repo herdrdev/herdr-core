@@ -90,6 +90,7 @@ impl Core {
             let instance = holder.instance.clone();
             let t = st.reg.terminals.get_mut(&id).expect("pending");
             let env = crate::api::child_env(base_env.clone(), t.restart_env.clone());
+            t.identity = crate::api::terminal_identity(&env);
             let cwd = t
                 .last_cwd
                 .as_ref()
@@ -122,6 +123,9 @@ impl Core {
             t.cwd = cwd.clone();
             t.template = None;
             t.reported = false;
+            if !resuming {
+                t.afar.clear();
+            }
             t.title.clear();
             t.full_screen = false;
             t.win32_input = false;
@@ -151,6 +155,9 @@ impl Core {
             });
             screen.set_xtversion(&identity);
             st.screens.insert(id, screen);
+            if !resuming {
+                st.afar_notes.remove(&id);
+            }
             // Claim and queue the snapshot before sending: a slow holder never gets a second spawn.
             // If a crash leaves the spawn unrecorded, the next start kills it.
             self.save(&st);

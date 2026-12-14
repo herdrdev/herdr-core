@@ -24,6 +24,15 @@ allow = [
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
 
+# CDLA-Permissive-2.0 covers the bundled Mozilla public CA data.
+[[licenses.exceptions]]
+crate = "webpki-root-certs@=1.0.12"
+allow = ["CDLA-Permissive-2.0"]
+
+[[licenses.exceptions]]
+crate = "webpki-roots@=1.0.12"
+allow = ["CDLA-Permissive-2.0"]
+
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
