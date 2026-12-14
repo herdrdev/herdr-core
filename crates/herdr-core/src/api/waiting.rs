@@ -105,7 +105,7 @@ pub(super) fn as_is(t: &Terminal, ended: bool) -> WaitResult {
         terminal: t.address.clone(),
         ended,
         reason: reason.into(),
-        status: t.status.as_ref().map(|s| s.state.clone()),
+        status: crate::status::state(t).map(String::from),
         turn: t.turn,
         exit_code: t.exit_code,
         signal: t.signal,

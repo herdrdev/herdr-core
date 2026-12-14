@@ -323,7 +323,7 @@ impl Core {
         let ready = |st: &crate::runtime::State| -> Result<Option<Answer>, ()> {
             let t = st.reg.terminals.get(&id).filter(|t| t.is_live()).ok_or(())?;
             let screen = st.screens.get(&id).ok_or(())?;
-            let busy = t.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "working" | "blocked" | "error"));
+            let busy = crate::status::state(t).is_some_and(|w| matches!(w, "working" | "blocked" | "error"));
             if !screen.alt_screen() || busy || screen.wheel(true).is_empty() {
                 return Err(());
             }

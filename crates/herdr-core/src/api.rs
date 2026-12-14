@@ -450,9 +450,9 @@ async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcEr
                     .reg
                     .terminals
                     .get(&id)
-                    .and_then(|t| t.status.as_ref())
-                    .filter(|s| matches!(s.state.as_str(), "working" | "blocked" | "error"))
-                    .map(|s| s.state.clone());
+                    .and_then(crate::status::state)
+                    .filter(|w| matches!(*w, "working" | "blocked" | "error"))
+                    .map(String::from);
                 ReadResult { text, complete: false, how: "screen".into(), why }
             }
         };

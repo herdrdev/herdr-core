@@ -290,7 +290,7 @@ impl Core {
 
     /// Applies 7501 reports and tells subscribers what changed.
     pub fn report_status(&self, st: &mut State, id: u32, reports: &[ghostty_vt::StatusReport]) {
-        let word = |st: &State| st.reg.terminals[&id].status.as_ref().map(|s| s.state.clone());
+        let word = |st: &State| crate::status::state(&st.reg.terminals[&id]).map(String::from);
         let mut word_changed = false;
         for r in reports {
             let was = word(st);
@@ -308,6 +308,7 @@ impl Core {
         let t = st.reg.terminals.get_mut(&id).expect("reported terminal");
         let first_task_finished = t.first_task_turn.is_some_and(|turn| {
             t.turn > turn
+                || change.stuck
                 || (change.root_report
                     && t.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "done" | "blocked" | "error")))
         });
