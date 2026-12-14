@@ -67,7 +67,7 @@ authentication or signing while the forwarding connection is live.
 
 The stable relay socket is `<core-client-socket>.ssh-agent`, in a private,
 account-owned directory with mode 0700; the socket has mode 0600. Core refuses
-unsafe ownership, unrelated files, recursive forwarding, and a relay endpoint
+unsafe ownership, unrelated files, forwarding to its own socket, and an endpoint
 already owned by a live core. A sibling `.ssh-agent.lock` file serializes
 endpoint ownership and is retained after shutdown. It contains no credentials.
 Registered client socket paths are transient, never restored from saved state.
@@ -77,8 +77,13 @@ change when another client joins or leaves. Agent requests are not replayed
 after delivery. Disconnect and heartbeat expiry revoke existing channels as
 well as new ones. The relay does not inspect, log, or persist agent messages,
 list keys on a timer, enable SSH forwarding, or provide isolation between
-terminals or processes of the same UID. A local non-SSH bridge does not offer
-its desktop agent. See [machines](machines.md#forward-an-ssh-agent-into-persistent-terminals)
+terminals or processes of the same UID. Herdr Network peers cannot register
+agent sockets. Only the first request on a local connection can register one.
+`hc connect` uses its own `SSH_AUTH_SOCK` on SSH logins and ignores the
+caller's path. It cannot tell whether a login script replaced the forwarded
+socket with a local agent. Do not point it at another session's relay.
+A local non-SSH bridge does not offer its desktop agent.
+See [machines](machines.md#forward-an-ssh-agent-into-persistent-terminals)
 for activation, restart requirements, and timeout behavior.
 
 ## State and endpoints

@@ -32,6 +32,14 @@ mod tests {
     }
 
     #[test]
+    fn a_bridge_without_its_own_agent_does_not_pass_on_a_callers_path() {
+        let line = b"{\"method\":\"hello\",\"params\":{\"framed\":true,\"ssh_agent_socket\":\"/client\"}}\n";
+        let output = forwarded(line, None);
+        let request: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(request["params"], serde_json::json!({"framed": true}));
+    }
+
+    #[test]
     fn plain_invalid_and_overlong_prefixes_pass_through_without_losing_bytes() {
         for source in [
             b"{\"method\":\"hello\",\"params\":{}}\nnext\n".to_vec(),

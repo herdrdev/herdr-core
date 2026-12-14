@@ -90,8 +90,9 @@ enabling the relay need reopening once. The endpoint stays the same after an
 SSH reconnect or a core restart; you do not need shell startup scripts or
 symlinks to `/tmp/ssh-*`. Explicit per-program environment overrides still win.
 
-Each new agent connection uses the most recently registered live client's
-forwarded socket. When opening it fails, another live client can supply one;
+Each new agent connection tries the most recently registered live client's
+forwarded socket first. Live clients share a single five-second opening budget.
+When opening fails or stalls, another live client can supply the connection;
 an already delivered request is never retried. Existing channels stay with
 their original client and close when it disconnects. This selection can change
 which SSH identities programs see. With no provider, agent connections close

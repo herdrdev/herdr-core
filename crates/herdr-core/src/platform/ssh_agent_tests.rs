@@ -5,7 +5,7 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
-        let path = PathBuf::from(format!("/var/tmp/hc-agent-{}", crate::platform::random_hex()));
+        let path = crate::test_tmp().join(format!("hc-agent-{}", crate::platform::random_hex()));
         crate::platform::private_dir(&path).unwrap();
         Self(path)
     }
@@ -69,6 +69,52 @@ fn unsafe_lockfiles_and_unrepresentable_endpoint_names_are_rejected() {
 }
 
 #[tokio::test]
+async fn cancelling_the_connection_revokes_its_offer_without_waiting_for_expiry() {
+    let dir = Scratch::new();
+    let relay = dir.relay(Duration::from_secs(30));
+    let path = dir.0.join("upstream");
+    let _listener = UnixListener::bind(&path).unwrap();
+    let (ready, registered) = tokio::sync::oneshot::channel();
+    let agent = relay.clone();
+    let connection = tokio::spawn(async move {
+        let conn = Arc::new(Conn::default());
+        let _offer = agent.register(&conn, path.to_str().unwrap()).await.unwrap();
+        ready.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    registered.await.unwrap();
+    assert!(relay.upstream().await.is_some());
+    connection.abort();
+    assert!(connection.await.unwrap_err().is_cancelled());
+    assert!(relay.upstream().await.is_none());
+}
+
+#[tokio::test]
+async fn a_network_peer_cannot_replace_the_local_forwarded_agent() {
+    let dir = Scratch::new();
+    let relay = dir.relay(Duration::from_secs(30));
+    let path = dir.0.join("upstream");
+    let _listener = UnixListener::bind(&path).unwrap();
+    let network = Arc::new(Conn::for_network());
+    let _offer = relay.register(&network, path.to_str().unwrap()).await.unwrap();
+    assert!(relay.upstream().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transient_accept_error_backs_off_then_serves_the_next_client() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let mut incoming = [Err(io::Error::from_raw_os_error(libc::EMFILE)), Ok(server)].into_iter();
+    let start = tokio::time::Instant::now();
+    let mut input = accept_client(|| std::future::ready(incoming.next().unwrap())).await;
+    assert!(start.elapsed() > Duration::ZERO && start.elapsed() < Duration::from_secs(1));
+    input.write_all(b"a").await.unwrap();
+    let mut reply = [0];
+    client.readable().await.unwrap();
+    assert_eq!(client.try_read(&mut reply).unwrap(), 1);
+    assert_eq!(reply, [b'a']);
+}
+
+#[tokio::test]
 async fn malformed_and_recursive_offers_never_enter_the_registry() {
     let dir = Scratch::new();
     let relay = dir.relay(Duration::from_secs(1));
@@ -79,7 +125,7 @@ async fn malformed_and_recursive_offers_never_enter_the_registry() {
     let regular = dir.0.join("regular");
     std::fs::write(&regular, b"not a socket").unwrap();
     for path in [Path::new("relative"), own.as_path(), alias.as_path(), regular.as_path()] {
-        assert!(relay.register(&conn, path.to_str().unwrap()).is_err(), "{path:?}");
+        assert!(relay.register(&conn, path.to_str().unwrap()).await.is_err(), "{path:?}");
     }
     assert!(relay.providers.lock().unwrap().is_empty());
 }
@@ -117,7 +163,7 @@ async fn a_short_agent_alias_works_when_its_canonical_path_exceeds_the_socket_li
     let relay = dir.relay(Duration::from_secs(30));
     relay.start().unwrap();
     let conn = Arc::new(Conn::default());
-    relay.register(&conn, path.to_str().unwrap()).unwrap();
+    let _offer = relay.register(&conn, path.to_str().unwrap()).await.unwrap();
     let mut client = UnixStream::connect(dir.0.join("core.sock.ssh-agent")).await.unwrap();
     let upstream = async {
         let (mut stream, _) = agent.accept().await?;
@@ -136,20 +182,51 @@ async fn a_short_agent_alias_works_when_its_canonical_path_exceeds_the_socket_li
     assert_eq!(result.unwrap().unwrap().1, [b'A']);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
+async fn a_stalled_open_leaves_time_for_an_older_agent_within_one_deadline() {
+    let dir = Scratch::new();
+    let relay = dir.relay(Duration::from_secs(30));
+    let older = dir.0.join("older");
+    let newer = dir.0.join("newer");
+    let _older = UnixListener::bind(&older).unwrap();
+    let _newer = UnixListener::bind(&newer).unwrap();
+    let first = Arc::new(Conn::default());
+    let second = Arc::new(Conn::default());
+    let _first = relay.register(&first, older.to_str().unwrap()).await.unwrap();
+    let _second = relay.register(&second, newer.to_str().unwrap()).await.unwrap();
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let fallback = relay
+        .open_with(|path| async move {
+            if path.ends_with("newer") {
+                return std::future::pending().await;
+            }
+            UnixStream::pair().map(|(stream, _)| stream)
+        })
+        .await;
+    assert!(fallback.is_some());
+    assert!(start.elapsed() > Duration::ZERO && start.elapsed() < OPEN_WAIT);
+    let start = tokio::time::Instant::now();
+    assert!(relay.open_with(|_| std::future::pending()).await.is_none());
+    // Tokio rounds deadlines up to a timer tick.
+    assert!((Duration::from_secs(5)..=Duration::from_millis(5002)).contains(&start.elapsed()));
+}
+
+#[tokio::test]
 async fn expiry_revokes_a_silent_peer_but_inbound_progress_renews_it() {
     let dir = Scratch::new();
     let relay = dir.relay(Duration::from_secs(10));
     let path = dir.0.join("upstream");
     let _listener = UnixListener::bind(&path).unwrap();
     let conn = Arc::new(Conn::default());
-    relay.register(&conn, path.to_str().unwrap()).unwrap();
+    let offer = relay.register(&conn, path.to_str().unwrap()).await.unwrap().unwrap();
+    tokio::time::pause();
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(9)).await;
     // Bytes from the real peer, not a timer in its local bridge.
     let (mut tx, mut rx) = tokio::io::duplex(1);
     tx.write_all(b"x").await.unwrap();
-    let mut watched = conn.heard.watch(&mut rx);
+    let mut watched = offer.heard.watch(&mut rx);
     tokio::io::AsyncReadExt::read_exact(&mut watched, &mut [0]).await.unwrap();
     tokio::time::advance(Duration::from_secs(2)).await;
     tokio::task::yield_now().await;
@@ -170,22 +247,22 @@ async fn a_delivered_request_is_not_replayed_to_an_older_provider() {
     let newer = UnixListener::bind(&newer_path).unwrap();
     let c1 = Arc::new(Conn::default());
     let c2 = Arc::new(Conn::default());
-    relay.register(&c1, older_path.to_str().unwrap()).unwrap();
-    relay.register(&c2, newer_path.to_str().unwrap()).unwrap();
+    let _first = relay.register(&c1, older_path.to_str().unwrap()).await.unwrap();
+    let second = relay.register(&c2, newer_path.to_str().unwrap()).await.unwrap();
     let mut input = UnixStream::connect(dir.0.join("core.sock.ssh-agent")).await.unwrap();
     input.write_all(b"sign once").await.unwrap();
     let (mut upstream, _) = newer.accept().await.unwrap();
     let mut request = [0; 9];
     tokio::io::AsyncReadExt::read_exact(&mut upstream, &mut request).await.unwrap();
     assert_eq!(&request, b"sign once");
-    relay.unregister(&c2);
+    drop(second);
     let mut byte = [0];
     assert_eq!(tokio::io::AsyncReadExt::read(&mut input, &mut byte).await.unwrap(), 0);
     assert!(tokio::time::timeout(Duration::from_millis(20), older.accept()).await.is_err());
     relay.stop();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_unresponsive_agent_is_closed_after_the_inactivity_limit() {
     let dir = Scratch::new();
     let relay = dir.relay(Duration::from_secs(600));
@@ -193,13 +270,19 @@ async fn an_unresponsive_agent_is_closed_after_the_inactivity_limit() {
     let path = dir.0.join("upstream");
     let agent = UnixListener::bind(&path).unwrap();
     let conn = Arc::new(Conn::default());
-    relay.register(&conn, path.to_str().unwrap()).unwrap();
+    let _offer = relay.register(&conn, path.to_str().unwrap()).await.unwrap();
     let mut client = UnixStream::connect(dir.0.join("core.sock.ssh-agent")).await.unwrap();
     client.write_all(b"?").await.unwrap();
     let (mut upstream, _) = agent.accept().await.unwrap();
     tokio::io::AsyncReadExt::read_exact(&mut upstream, &mut [0]).await.unwrap();
-    tokio::time::advance(IDLE_WAIT + Duration::from_secs(1)).await;
-    assert_eq!(tokio::io::AsyncReadExt::read(&mut client, &mut [0]).await.unwrap(), 0);
+    tokio::time::pause();
+    let mut byte = [0];
+    let read = tokio::io::AsyncReadExt::read(&mut client, &mut byte);
+    tokio::pin!(read);
+    assert!(tokio::time::timeout(Duration::from_secs(119), &mut read).await.is_err());
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), read).await.unwrap().unwrap(), 0);
+    tokio::time::resume();
+    assert!(relay.upstream().await.is_some(), "idle closes one channel, not the registration");
     relay.stop();
 }
 
@@ -211,7 +294,7 @@ async fn connection_slots_are_bounded_and_return_after_revocation() {
     let path = dir.0.join("upstream");
     let agent = UnixListener::bind(&path).unwrap();
     let conn = Arc::new(Conn::default());
-    relay.register(&conn, path.to_str().unwrap()).unwrap();
+    let offer = relay.register(&conn, path.to_str().unwrap()).await.unwrap();
     let mut held = Vec::new();
     for _ in 0..MAX_CONNECTIONS {
         let client = UnixStream::connect(dir.0.join("core.sock.ssh-agent")).await.unwrap();
@@ -221,7 +304,7 @@ async fn connection_slots_are_bounded_and_return_after_revocation() {
     assert_eq!(relay.slots.available_permits(), 0);
     let mut extra = UnixStream::connect(dir.0.join("core.sock.ssh-agent")).await.unwrap();
     assert_eq!(tokio::io::AsyncReadExt::read(&mut extra, &mut [0]).await.unwrap(), 0);
-    relay.unregister(&conn);
+    drop(offer);
     for (mut client, _) in held {
         assert_eq!(tokio::io::AsyncReadExt::read(&mut client, &mut [0]).await.unwrap(), 0);
     }

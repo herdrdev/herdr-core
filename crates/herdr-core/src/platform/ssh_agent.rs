@@ -4,11 +4,10 @@ use crate::wire::{Conn, Heard};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
@@ -33,24 +32,22 @@ impl Drop for Endpoint {
 }
 
 struct Provider {
-    connection: usize,
     path: PathBuf,
     live: watch::Sender<bool>,
-    expiry: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
-impl Drop for Provider {
+/// Owned by the framed connection, even if its reader is cancelled.
+pub(crate) struct Registration {
+    pub heard: Arc<Heard>,
+    relay: Arc<SshAgent>,
+    provider: Arc<Provider>,
+    expiry: tokio::task::AbortHandle,
+}
+
+impl Drop for Registration {
     fn drop(&mut self) {
-        self.cancel();
-    }
-}
-
-impl Provider {
-    fn cancel(&self) {
-        self.live.send_replace(false);
-        if let Some(task) = self.expiry.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            task.abort();
-        }
+        self.expiry.abort();
+        self.relay.remove(&self.provider);
     }
 }
 
@@ -60,6 +57,7 @@ pub struct SshAgent {
     accept_task: Mutex<Option<tokio::task::AbortHandle>>,
     providers: Mutex<Vec<Arc<Provider>>>,
     slots: Arc<Semaphore>,
+    lookups: Arc<Semaphore>,
     expiry: Duration,
 }
 
@@ -78,28 +76,20 @@ fn invalid(message: &str) -> io::Error {
 /// Nonblocking even if a live socket's accept backlog is full. Only an explicit
 /// refusal proves that removing a stale endpoint cannot steal a live listener.
 fn refused(path: &Path) -> bool {
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-    if fd < 0 {
-        return false;
+    super::unix::connect_nonblocking(path, false).is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
+}
+
+async fn accept_client<F: Future<Output = io::Result<UnixStream>>>(mut accept: impl FnMut() -> F) -> UnixStream {
+    loop {
+        match accept().await {
+            Ok(input) => return input,
+            Err(error) => {
+                use std::io::Write;
+                let _ = writeln!(io::stderr(), "core: SSH agent accept failed: {error}");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
     }
-    let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
-    if socket.set_nonblocking(true).is_err() {
-        return false;
-    }
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    address.sun_family = libc::AF_UNIX as _;
-    let bytes = path.as_os_str().as_bytes();
-    for (to, from) in address.sun_path.iter_mut().zip(bytes) {
-        *to = *from as _;
-    }
-    let result = unsafe {
-        libc::connect(
-            socket.as_raw_fd(),
-            &address as *const _ as *const libc::sockaddr,
-            std::mem::size_of_val(&address) as _,
-        )
-    };
-    result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::ConnectionRefused
 }
 
 impl SshAgent {
@@ -110,6 +100,7 @@ impl SshAgent {
             accept_task: Mutex::new(None),
             providers: Mutex::new(Vec::new()),
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            lookups: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             expiry,
         };
         if enabled {
@@ -177,7 +168,8 @@ impl SshAgent {
         let listener = UnixListener::from_std(bound)?;
         let weak = Arc::downgrade(self);
         let task = tokio::spawn(async move {
-            while let Ok((input, _)) = listener.accept().await {
+            loop {
+                let input = accept_client(|| async { listener.accept().await.map(|(stream, _)| stream) }).await;
                 let Some(agent) = weak.upgrade() else { break };
                 let Ok(slot) = agent.slots.clone().try_acquire_owned() else { continue };
                 tokio::spawn(async move {
@@ -190,77 +182,101 @@ impl SshAgent {
         Ok(())
     }
 
-    fn checked_path(&self, path: &Path) -> io::Result<PathBuf> {
-        if !path.is_absolute() {
-            return Err(invalid("forwarded agent socket must be an absolute path"));
+    async fn with_socket<T: Send + 'static>(
+        &self,
+        path: PathBuf,
+        action: impl FnOnce(PathBuf) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let bytes = path.as_os_str().as_bytes();
+        if !path.is_absolute() || bytes.contains(&0) || bytes.len() > super::MAX_SOCKET_PATH {
+            return Err(invalid("forwarded agent needs an absolute path within the Unix socket limit"));
         }
-        // Follow aliases for validation, but connect through the offered pathname:
-        // expanding a short alias can exceed the Unix socket path limit.
-        let meta = std::fs::metadata(path)?;
-        if !meta.file_type().is_socket() || !owned(&meta) {
-            return Err(invalid("forwarded agent must be a Unix socket owned by this account"));
-        }
-        if self.endpoint.as_ref().is_some_and(|e| inode(&meta) == e.inode) {
-            return Err(invalid("SSH agent relay cannot forward to itself"));
-        }
-        Ok(path.to_path_buf())
+        // Both stat and connect can block in path resolution. A stuck lookup must neither
+        // hold up Tokio shutdown nor release its worker slot when the caller times out.
+        let slot = self.lookups.clone().try_acquire_owned().map_err(|_| io::ErrorKind::WouldBlock)?;
+        let own = self.endpoint.as_ref().map(|endpoint| endpoint.inode);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new().name("ssh-agent-open".into()).spawn(move || {
+            let _slot = slot;
+            // Validate through aliases but retain their short spelling for connect.
+            let result = std::fs::metadata(&path).and_then(|meta| {
+                if !meta.file_type().is_socket() || !owned(&meta) {
+                    return Err(invalid("forwarded agent must be a Unix socket owned by this account"));
+                }
+                if Some(inode(&meta)) == own {
+                    return Err(invalid("SSH agent relay cannot forward to itself"));
+                }
+                if tx.is_closed() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                action(path)
+            });
+            let _ = tx.send(result);
+        })?;
+        rx.await.map_err(io::Error::other)?
     }
 
-    pub fn register(self: &Arc<Self>, conn: &Arc<Conn>, path: &str) -> io::Result<()> {
-        if !self.enabled() {
-            return Ok(());
+    pub(crate) async fn register(self: &Arc<Self>, conn: &Conn, path: &str) -> io::Result<Option<Registration>> {
+        if !self.enabled() || conn.network {
+            return Ok(None);
         }
-        let path = self.checked_path(Path::new(path))?;
-        let connection = Arc::as_ptr(conn) as usize;
-        self.unregister(conn);
-        let provider = Arc::new(Provider { connection, path, live: watch::channel(true).0, expiry: Mutex::new(None) });
-        let agent: Weak<Self> = Arc::downgrade(self);
-        let conn = conn.clone();
+        let path = tokio::time::timeout(OPEN_WAIT, self.with_socket(path.into(), Ok))
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)??;
+        let provider = Arc::new(Provider { path, live: watch::channel(true).0 });
+        self.providers.lock().unwrap_or_else(|p| p.into_inner()).push(provider.clone());
+        let heard = Arc::new(Heard::default());
+        let progress = heard.clone();
+        let agent = Arc::downgrade(self);
+        let offered = provider.clone();
         let expiry = self.expiry;
         let task = tokio::spawn(async move {
-            conn.heard.silent_for(expiry).await;
+            progress.silent_for(expiry).await;
             if let Some(agent) = agent.upgrade() {
-                agent.unregister(&conn);
+                agent.remove(&offered);
             }
         });
-        *provider.expiry.lock().unwrap_or_else(|p| p.into_inner()) = Some(task.abort_handle());
-        self.providers.lock().unwrap_or_else(|p| p.into_inner()).push(provider);
-        Ok(())
+        Ok(Some(Registration { heard, relay: self.clone(), provider, expiry: task.abort_handle() }))
     }
 
-    pub fn unregister(&self, conn: &Arc<Conn>) {
-        let id = Arc::as_ptr(conn) as usize;
-        self.providers.lock().unwrap_or_else(|p| p.into_inner()).retain(|p| {
-            if p.connection == id {
-                p.cancel();
-                false
-            } else {
-                true
-            }
-        });
+    fn remove(&self, provider: &Arc<Provider>) {
+        provider.live.send_replace(false);
+        self.providers.lock().unwrap_or_else(|p| p.into_inner()).retain(|p| !Arc::ptr_eq(p, provider));
     }
 
     async fn upstream(&self) -> Option<(UnixStream, watch::Receiver<bool>)> {
-        let providers = self.providers.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        tokio::time::timeout(OPEN_WAIT, async {
-            for provider in providers.into_iter().rev() {
-                let mut live = provider.live.subscribe();
-                if !*live.borrow() || self.checked_path(&provider.path).is_err() {
-                    continue;
-                }
-                let result = tokio::select! {
-                    result = UnixStream::connect(&provider.path) => result,
-                    _ = live.changed() => continue,
-                };
-                if let Ok(stream) = result {
-                    return Some((stream, live));
-                }
-            }
-            None
+        self.open_with(|path| async move {
+            let socket = self.with_socket(path, |path| super::unix::connect_nonblocking(&path, false)).await?;
+            UnixStream::from_std(socket)
         })
         .await
-        .ok()
-        .flatten()
+    }
+
+    async fn open_with<F: Future<Output = io::Result<UnixStream>>>(
+        &self,
+        open: impl Fn(PathBuf) -> F,
+    ) -> Option<(UnixStream, watch::Receiver<bool>)> {
+        let providers = self.providers.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let deadline = tokio::time::Instant::now() + OPEN_WAIT;
+        // Divide the remaining budget, so a stalled newest provider cannot starve the others.
+        for (index, provider) in providers.into_iter().enumerate().rev() {
+            let mut live = provider.live.subscribe();
+            if !*live.borrow() {
+                continue;
+            }
+            let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
+            let wait = remaining / (index + 1) as u32;
+            tokio::select! {
+                biased;
+                _ = live.changed() => continue,
+                result = tokio::time::timeout(wait, open(provider.path.clone())) => {
+                    if let Ok(Ok(stream)) = result {
+                        return Some((stream, live));
+                    }
+                }
+            }
+        }
+        None
     }
 
     async fn proxy(&self, input: UnixStream) {
@@ -283,9 +299,10 @@ impl SshAgent {
             tokio::try_join!(to_agent, from_agent)
         };
         tokio::select! {
-            _ = transfer => {},
+            biased;
             _ = live.changed() => {},
             () = heard.silent_for(IDLE_WAIT) => {},
+            _ = transfer => {},
         }
     }
 
@@ -294,7 +311,7 @@ impl SshAgent {
             task.abort();
         }
         for provider in self.providers.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
-            provider.cancel();
+            provider.live.send_replace(false);
         }
     }
 }

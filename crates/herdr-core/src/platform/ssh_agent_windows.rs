@@ -8,6 +8,10 @@ use std::time::Duration;
 
 pub struct SshAgent;
 
+pub(crate) struct Registration {
+    pub heard: crate::wire::Heard,
+}
+
 impl SshAgent {
     pub fn bind(_socket: &Path, enabled: bool, _expiry: Duration) -> io::Result<Arc<Self>> {
         if enabled {
@@ -23,10 +27,9 @@ impl SshAgent {
     pub fn start(self: &Arc<Self>) -> io::Result<()> {
         Ok(())
     }
-    pub fn register(self: &Arc<Self>, _conn: &Arc<crate::wire::Conn>, _path: &str) -> io::Result<()> {
-        Ok(())
+    pub(crate) async fn register(&self, _conn: &crate::wire::Conn, _path: &str) -> io::Result<Option<Registration>> {
+        Ok(None)
     }
-    pub fn unregister(&self, _conn: &Arc<crate::wire::Conn>) {}
     pub fn stop(&self) {}
 }
 

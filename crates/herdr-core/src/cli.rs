@@ -841,8 +841,13 @@ fn plain_line(line: &mut Vec<u8>, agent: Option<&str>) -> (bool, bool) {
     let answered = method.is_none() || request.get("id").is_some();
     let framed = method == Some("hello") && request["params"]["framed"] == true;
     let last = method == Some("events.subscribe") || framed;
-    if framed && let Some(path) = agent {
-        request["params"]["ssh_agent_socket"] = path.into();
+    // Only the destination bridge knows the local path. Never forward a caller's path.
+    if framed && (agent.is_some() || request["params"].get("ssh_agent_socket").is_some()) {
+        if let Some(path) = agent {
+            request["params"]["ssh_agent_socket"] = path.into();
+        } else if let Some(params) = request["params"].as_object_mut() {
+            params.remove("ssh_agent_socket");
+        }
         *line = format!("{request}\n").into_bytes();
     }
     (answered, last)

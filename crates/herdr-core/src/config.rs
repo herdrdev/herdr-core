@@ -71,8 +71,23 @@ impl Config {
             .ok_or_else(|| invalid(format!("headless {spec:?}: use COLSxROWS, like \"200x120\"")))
     }
 
-    pub fn machine_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs_f64(self.machine_timeout.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(30.0))
+    fn checked_machine_timeout(&self) -> Option<Duration> {
+        let seconds = self.machine_timeout.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(30.0);
+        Duration::try_from_secs_f64(seconds).ok()
+    }
+
+    pub fn machine_timeout(&self) -> Duration {
+        self.checked_machine_timeout().unwrap_or(Duration::from_secs(30))
+    }
+
+    pub(crate) fn agent_expiry(&self, heartbeat: Duration) -> io::Result<Duration> {
+        if !self.ssh_agent_forwarding {
+            return Ok(Duration::ZERO);
+        }
+        self.checked_machine_timeout()
+            .and_then(|timeout| timeout.checked_add(heartbeat))
+            .filter(|timeout| std::time::Instant::now().checked_add(*timeout).is_some())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SSH agent relay timeout is too large"))
     }
 
     pub fn history_bytes(&self) -> usize {

@@ -409,6 +409,13 @@ fn wayland_is_live(display: &str, runtime: Option<&Path>) -> bool {
 /// Only absence or a refused connection proves a server is gone. In
 /// particular, a full listener backlog must not stall program startup.
 fn socket_is_live(path: &Path, abstract_socket: bool) -> bool {
+    match connect_nonblocking(path, abstract_socket) {
+        Ok(_) => true,
+        Err(e) => !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ECONNREFUSED)),
+    }
+}
+
+pub(super) fn connect_nonblocking(path: &Path, abstract_socket: bool) -> io::Result<std::os::unix::net::UnixStream> {
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
 
@@ -416,7 +423,7 @@ fn socket_is_live(path: &Path, abstract_socket: bool) -> bool {
     let prefix = usize::from(abstract_socket);
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     if name.len() + prefix >= address.sun_path.len() {
-        return true;
+        return Err(io::ErrorKind::InvalidInput.into());
     }
     address.sun_family = libc::AF_UNIX as _;
     for (dest, byte) in address.sun_path[prefix..].iter_mut().zip(name) {
@@ -434,20 +441,20 @@ fn socket_is_live(path: &Path, abstract_socket: bool) -> bool {
     let socket_type = socket_type | libc::SOCK_CLOEXEC;
     let fd = unsafe { libc::socket(libc::AF_UNIX, socket_type, 0) };
     if fd < 0 {
-        return true;
+        return Err(io::Error::last_os_error());
     }
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     #[cfg(not(target_os = "linux"))]
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-        return true;
+        return Err(io::Error::last_os_error());
     }
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-        return true;
+        return Err(io::Error::last_os_error());
     }
     if unsafe { libc::connect(fd.as_raw_fd(), (&raw const address).cast(), length) } == 0 {
-        return true;
+        return Ok(fd.into());
     }
-    !matches!(io::Error::last_os_error().raw_os_error(), Some(libc::ENOENT | libc::ECONNREFUSED))
+    Err(io::Error::last_os_error())
 }
 
 /// A shell line as this machine runs one.

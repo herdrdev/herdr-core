@@ -420,7 +420,7 @@ fn test_core() -> (Arc<Core>, PathBuf) {
 #[test]
 fn relay_startup_handles_unrepresentable_timeouts_without_panicking() {
     for enabled in [false, true] {
-        let root = std::env::temp_dir().join(format!("hc-relay-timeout-{}", platform::random_hex()));
+        let root = crate::test_tmp().join(format!("hc-relay-timeout-{}", platform::random_hex()));
         let paths = Paths {
             state: root.join("state"),
             config: root.join("config.toml"),

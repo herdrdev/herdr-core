@@ -103,6 +103,7 @@ struct Bridge {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
+    offers_relay: bool,
 }
 
 impl Bridge {
@@ -139,10 +140,8 @@ impl Bridge {
         output.read_line(&mut line).unwrap();
         let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(reply["result"]["generation"], 1, "{reply}");
-        let mut bridge = Bridge { child, input, output };
-        // The framed reply synchronizes with post-hello registration.
-        bridge.status();
-        bridge
+        let offers_relay = reply["result"]["features"].as_array().unwrap().iter().any(|f| f == "ssh_agent_forwarding");
+        Bridge { child, input, output, offers_relay }
     }
 
     fn status(&mut self) {
@@ -190,15 +189,20 @@ fn probe(path: &Path) -> Option<u8> {
     socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     socket.write_all(b"?").ok()?;
     let mut answer = [0];
-    socket.read_exact(&mut answer).ok()?;
-    Some(answer[0])
+    match socket.read(&mut answer) {
+        Ok(0) => None,
+        Ok(_) => Some(answer[0]),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => None,
+        Err(e) => panic!("expected an agent response or prompt closure: {e}"),
+    }
 }
 
 #[test]
 fn default_off_keeps_the_bridge_and_environment_unchanged() {
     let s = session(false);
     let agent = Agent::new(&s, "agent", b'A');
-    let _bridge = Bridge::open(&s, &agent);
+    let bridge = Bridge::open(&s, &agent);
+    assert!(!bridge.offers_relay);
     assert!(!endpoint(&s).exists());
     let out = s.hc(&["exec", "printf '%s' \"${SSH_AUTH_SOCK-unset}\""]);
     assert!(out.status.success(), "{out:?}");
@@ -219,6 +223,7 @@ fn enabled_programs_get_a_stable_endpoint_before_any_client_registers() {
     wait_until("terminal gets the relay environment", || text(&s, &terminal).contains(path.to_str().unwrap()));
     let agent = Agent::new(&s, "first-agent", b'A');
     let bridge = Bridge::open(&s, &agent);
+    assert!(bridge.offers_relay);
     assert_eq!(probe(&path), Some(b'A'));
     drop(bridge);
     wait_until("disconnect revokes the agent", || probe(&path).is_none());
@@ -270,6 +275,28 @@ fn core_restart_keeps_terminal_pid_and_endpoint_but_not_the_old_registration() {
 }
 
 #[test]
+fn retrying_a_rejected_hello_cannot_register_a_client_supplied_path() {
+    let s = session(true);
+    let agent = Agent::new(&s, "unoffered", b'A');
+    let mut child = s.cmd().arg("connect").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    for generation in [999, 1] {
+        let hello = json!({"jsonrpc":"2.0", "id":0, "method":"hello", "params":{
+            "framed": true, "generation": generation, "ssh_agent_socket": agent.path,
+        }});
+        writeln!(input, "{hello}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply.get("error").is_some(), generation == 999, "{reply}");
+    }
+    let mut bridge = Bridge { child, input, output, offers_relay: true };
+    bridge.status();
+    assert_eq!(probe(&endpoint(&s)), None);
+}
+
+#[test]
 fn local_non_ssh_bridges_never_offer_their_desktop_agent() {
     let s = session(true);
     let agent = Agent::new(&s, "desktop-agent", b'A');
@@ -300,9 +327,17 @@ fn idle_heartbeat_credits_keep_the_agent_alive_but_a_silent_peer_expires() {
         bridge.credit(channel, payload.len());
         assert_eq!(probe(&endpoint(&s)), Some(b'A'));
     }
+    let mut active = UnixStream::connect(endpoint(&s)).unwrap();
+    active.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    active.write_all(b"?").unwrap();
+    let mut answer = [0];
+    active.read_exact(&mut answer).unwrap();
+    assert_eq!(answer, [b'A']);
     // Keep both the process and its pipes open, but stop end-to-end peer traffic.
     wait_until("half-open provider expires", || probe(&endpoint(&s)).is_none());
+    assert_eq!(active.read(&mut answer).unwrap(), 0, "expiry must close an established channel");
     bridge.status(); // only the agent is revoked, not the terminal/control connection
+    assert_eq!(probe(&endpoint(&s)), None, "control traffic must not revive the offer");
     drop(bridge);
     let _fresh = Bridge::open(&s, &agent);
     assert_eq!(probe(&endpoint(&s)), Some(b'A'));
