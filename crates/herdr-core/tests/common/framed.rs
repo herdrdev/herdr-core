@@ -20,14 +20,28 @@ pub struct Framed {
 
 impl Framed {
     pub fn open(s: &Session) -> Framed {
+        Self::with_hello(s, json!({"framed": true}))
+    }
+
+    pub fn with_hello(s: &Session, params: Value) -> Framed {
         s.json(&["server", "start"]);
         let stream = UnixStream::connect(s.socket()).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut writer = stream;
-        writeln!(writer, r#"{{"jsonrpc":"2.0","id":0,"method":"hello","params":{{"framed":true}}}}"#).unwrap();
+        let hello = json!({"jsonrpc": "2.0", "id": 0, "method": "hello", "params": params});
+        writeln!(writer, "{hello}").unwrap();
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["result"]["framed"], true, "{reply}");
         Framed { reader, writer, next_id: 1, stash: VecDeque::new() }
+    }
+
+    /// Wait for the core to finish closing the connection.
+    pub fn finish(&mut self) {
+        self.writer.shutdown(std::net::Shutdown::Write).unwrap();
+        std::io::copy(&mut self.reader, &mut std::io::sink()).expect("core closed the connection");
     }
 
     pub fn send(&mut self, channel: u32, kind: u8, payload: &[u8]) {
