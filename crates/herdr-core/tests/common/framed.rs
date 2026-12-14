@@ -74,6 +74,7 @@ pub struct Viewer {
     pub received: usize,
     pub raw: Vec<u8>,
     pub closed: Option<Value>,
+    pub leads: Option<bool>,
     /// Send credit back as bytes arrive (a well-behaved viewer).
     pub credit: bool,
 }
@@ -86,7 +87,7 @@ impl Viewer {
         let reply = conn.call("terminal.attach", params);
         let channel = reply["result"]["channel"].as_u64().unwrap_or_else(|| panic!("{reply}")) as u32;
         let screen = ghostty_vt::Terminal::new(cols, rows, 1 << 20);
-        Viewer { conn, channel, screen, received: 0, raw: Vec::new(), closed: None, credit: true }
+        Viewer { conn, channel, screen, received: 0, raw: Vec::new(), closed: None, leads: None, credit: true }
     }
 
     fn take(&mut self, (channel, kind, payload): Frame) {
@@ -103,6 +104,10 @@ impl Viewer {
                 if self.credit {
                     self.conn.send(self.channel, wire::CREDIT, &(payload.len() as u32).to_le_bytes());
                 }
+            }
+            wire::SIZE_CONTROL if let [c0, c1, r0, r1, flags] = payload.as_slice() => {
+                self.screen.resize(u16::from_le_bytes([*c0, *c1]), u16::from_le_bytes([*r0, *r1]));
+                self.leads = Some(flags & 1 != 0);
             }
             wire::CLOSE => self.closed = Some(serde_json::from_slice(&payload).unwrap_or(Value::Null)),
             _ => {}

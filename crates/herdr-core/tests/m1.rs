@@ -2,6 +2,7 @@
 
 mod common;
 
+use common::holder::*;
 use common::*;
 use herdr_core::holder_proto as proto;
 use serde_json::Value;
@@ -18,7 +19,7 @@ fn wait_finished(s: &Session, t: &str) -> Value {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn default_shells_load_the_login_environment_but_explicit_programs_do_not() {
+fn default_shells_are_login_shells_and_explicit_programs_inherit_login_exports() {
     let mut s = Session::new();
     s.env.push(("SHELL".into(), "/bin/zsh".into()));
     std::fs::write(s.root.join(".zprofile"), "export HC_LOGIN_TEST=loaded\n").unwrap();
@@ -28,23 +29,31 @@ fn default_shells_load_the_login_environment_but_explicit_programs_do_not() {
 
     let t = run(&s, &["/bin/zsh", "-c", "print -r -- login=$options[login] profile=$HC_LOGIN_TEST"]);
     wait_finished(&s, &t);
-    assert!(text(&s, &t).contains("login=off profile="), "explicit argv stays unchanged");
+    assert!(text(&s, &t).contains("login=off profile=loaded"), "explicit argv stays unchanged");
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn programs_get_a_utf8_language_when_the_core_has_none() {
-    // A core the app starts from Finder has no LANG: shells would run in "C".
-    let lang = |s: &Session| {
-        let t = run(s, &["sh", "-c", "echo lang=[$LANG]"]);
-        wait_finished(s, &t);
-        s.json(&["read", &t])["text"].as_str().unwrap().to_string()
-    };
-    let s = Session::new();
-    assert!(lang(&s).contains(".UTF-8]"), "{}", lang(&s));
-    let mut s = Session::new();
-    s.env.push(("LANG".into(), "C".into()));
-    assert!(lang(&s).contains("lang=[C]"), "the user's choice stays");
+fn the_login_profile_and_programs_get_the_regions_locale_when_none_is_supplied() {
+    let expected = herdr_core::locale::for_programs(&Default::default()).unwrap();
+    for supplied in [None, Some("C")] {
+        let mut s = Session::new();
+        // The direct route keeps the launchd domain's locale out of this fixture.
+        s.env.extend([("SHELL".into(), "/bin/zsh".into()), ("SSH_CONNECTION".into(), "test".into())]);
+        if let Some(lang) = supplied {
+            s.env.push(("LANG".into(), lang.into()));
+        }
+        std::fs::write(
+            s.root.join(".zprofile"),
+            "if [ -z \"$LANG\" ]; then export LANG=C.UTF-8; fi\nexport PROFILE_LANG=\"$LANG\"\n",
+        )
+        .unwrap();
+        let t = run(&s, &["sh", "-c", "printf 'lang=[%s] profile=[%s]\\n' \"$LANG\" \"$PROFILE_LANG\""]);
+        wait_finished(&s, &t);
+        let output = text(&s, &t);
+        let lang = supplied.unwrap_or(&expected);
+        assert!(output.contains(&format!("lang=[{lang}] profile=[{lang}]")), "{output}");
+    }
 }
 
 #[test]
@@ -70,6 +79,31 @@ fn piped_ls_says_what_runs_where_so_agents_find_each_other() {
         "{a}"
     );
     assert_eq!((b["agent"].as_str(), b.get("where")), (Some("sh"), None), "{b}");
+}
+
+#[test]
+fn ls_table_overrides_piped_output_without_changing_json_defaults() {
+    let s = Session::new();
+    run(&s, &["--name", "table-probe", "--label", "where=workspace / terminal", "sleep", "100"]);
+
+    let table = s.hc(&["ls", "--table", "--label", "where=workspace / terminal"]);
+    assert!(table.status.success(), "hc ls --table: {}", String::from_utf8_lossy(&table.stderr));
+    let text = String::from_utf8(table.stdout).unwrap();
+    assert!(!text.contains('\x1b'), "{text:?}");
+    assert!(text.contains("NAME") && text.contains("table-probe") && text.contains("workspace / terminal"), "{text}");
+
+    for args in [["ls"].as_slice(), &["ls", "--json"]] {
+        let output = s.hc(args);
+        assert!(output.status.success());
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["terminals"][0]["name"], "table-probe");
+    }
+
+    for args in [["--json", "ls", "--table"], ["ls", "--table", "--json"]] {
+        let (code, error) = s.err(&args);
+        assert_eq!(code, 2);
+        assert_eq!(error["error"]["kind"], "usage");
+    }
 }
 
 #[test]
@@ -188,8 +222,9 @@ fn child_gets_core_env_terminal_identity_cwd_and_its_own_address() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    wait_text(&s, "t2", "tp=ghostty v=.");
-    assert_eq!(get(&s, "t2")["identity"], "ghostty");
+    let version = ghostty_vt::VERSION;
+    wait_text(&s, "t2", &format!("tp=ghostty v={version}."));
+    assert_eq!(get(&s, "t2")["identity"], format!("ghostty {version}"));
 }
 
 #[test]
@@ -327,6 +362,31 @@ fn planned_restart_restores_the_exact_screen() {
 }
 
 #[test]
+fn a_crash_after_a_planned_restart_still_recovers_the_screen() {
+    let s = Session::new();
+    let go = s.root.join("go");
+    let script = format!("echo before; while [ ! -e {} ]; do sleep 0.02; done; echo after; sleep 100", go.display());
+    let t = run(&s, &["sh", "-c", &script]);
+    wait_text(&s, &t, "before");
+    let old = status(&s)["pid"].as_i64().unwrap();
+
+    let new = s.json(&["server", "restart"])["pid"].as_i64().unwrap();
+    wait_until("old core exit", || !pid_alive(old));
+    wait_until("planned restart restored the screen", || {
+        let text = text(&s, &t);
+        get(&s, &t)["screen"] == "exact" && text.matches("before").count() == 1
+    });
+
+    kill9(new);
+    std::fs::write(&go, "").unwrap();
+    wait_text(&s, &t, "after");
+
+    let text = text(&s, &t);
+    assert_eq!(text.matches("before").count(), 1, "snapshot prefix lost or replayed twice: {text:?}");
+    assert_eq!(text.matches("after").count(), 1, "tail suffix lost or replayed twice: {text:?}");
+}
+
+#[test]
 fn restarting_waits_for_the_old_cores_lock_after_its_connection_closes() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
@@ -377,21 +437,34 @@ fn finished_terminals_and_ids_survive_server_stop() {
 }
 
 #[test]
-fn a_failed_registry_write_does_not_break_get_or_stop() {
-    let s = Session::new();
-    let terminal = run(&s, &["sleep", "100"]);
+fn a_failed_registry_write_does_not_hide_command_results() {
+    let mut s = Session::new();
+    s.env.push(("HC_QUIET_MS".into(), "0".into()));
+    let terminal = run(&s, &["sh", "-c", "trap '' INT; echo ready; exec cat"]);
+    wait_text(&s, &terminal, "ready");
     let pid = get(&s, &terminal)["pid"].as_i64().unwrap();
     let core = status(&s)["pid"].as_i64().unwrap();
-    // A directory in place of the temporary file fails even when tests run as root.
-    let tmp = s.root.join("state/herdr-core/test/terminals.tmp");
-    std::fs::create_dir(&tmp).unwrap();
-    let label = s.hc(&["label", &terminal, "disk=failed"]);
-    let get = s.hc(&["get", &terminal]);
-    let stop = s.hc(&["server", "stop"]);
-    std::fs::remove_dir(tmp).unwrap();
-    for (command, output) in [("label", label), ("get", get), ("stop", stop)] {
-        assert!(output.status.success(), "{command}: {}", String::from_utf8_lossy(&output.stderr));
-    }
+    // The final rename fails even when tests run as root.
+    let snapshot = s.root.join("state/herdr-core/test/terminals.json");
+    let block_save = || {
+        std::fs::remove_file(&snapshot).unwrap();
+        std::fs::create_dir(&snapshot).unwrap();
+    };
+    block_save();
+    let (_, label) = s.err(&["--json", "label", &terminal, "disk=failed"]);
+    assert_eq!(label["error"]["kind"], "unavailable", "{label}");
+    assert_eq!(get(&s, &terminal)["labels"]["disk"], "failed");
+    s.json(&["send", &terminal, "written while saves fail"]);
+    s.json(&["keys", &terminal, "enter"]);
+    assert_eq!(s.json(&["wait", &terminal, "--timeout", "0.1"])["reason"], "timeout");
+    assert_eq!(s.json(&["interrupt", &terminal, "--timeout", "0.1"])["outcome"], "unknown");
+    wait_text(&s, &terminal, "written while saves fail");
+
+    std::fs::remove_dir(&snapshot).unwrap();
+    assert_eq!(s.json(&["label", &terminal, "disk=restored"])["labels"]["disk"], "restored");
+    assert_eq!(get(&s, &terminal)["labels"]["disk"], "restored");
+    block_save();
+    assert_eq!(s.json(&["server", "stop"])["stopped"], true);
     assert!(!pid_alive(pid), "stop left the program running");
     wait_until("core stops after a failed disk write", || !pid_alive(core));
 }
@@ -429,8 +502,10 @@ fn losing_the_holder_finishes_everything() {
     let s = Session::new();
     let t = run(&s, &["sh", "-c", r"printf '\033]7501;state=working\033\\'; sleep 100"]);
     wait_until("working", || get(&s, &t)["status"]["state"] == "working");
-    let core = status(&s)["pid"].as_i64().unwrap();
-    let holder = holder_pid(&s);
+    let status = status(&s);
+    let core = status["pid"].as_i64().unwrap();
+    let holder = status["holder"]["pid"].as_i64().unwrap();
+    let instance = status["holder"]["instance"].as_str().unwrap();
     kill9(core);
     kill9(holder);
 
@@ -438,6 +513,13 @@ fn losing_the_holder_finishes_everything() {
     assert_eq!(rec["state"], "finished");
     assert_eq!(rec["reason"], "stopped_by_restart");
     assert_eq!((rec["status"].clone(), rec["turn"].as_u64()), (Value::Null, Some(1)), "ended like any exit: {rec}");
+    let log = std::fs::read_to_string(s.root.join("state/herdr-core/test/core.log")).unwrap();
+    assert!(
+        log.contains(&format!(
+            "holder pid={holder} instance={instance}: stopped_by_restart, live terminals lost=1, unexpected"
+        )),
+        "{log}"
+    );
     assert_eq!(run(&s, &["true"]), "t2");
 }
 
@@ -480,13 +562,18 @@ fn an_update_rolls_new_terminals_onto_a_new_holder_while_the_old_one_drains() {
     s.bin = s.root.join("herdr-core");
     std::fs::copy(BIN, &s.bin).unwrap();
     let old = run(&s, &["sleep", "100"]);
-    let old_holder = holder_pid(&s);
+    let holder = status(&s)["holder"].clone();
+    let old_holder = holder["pid"].as_i64().unwrap();
+    let instance = holder["instance"].as_str().unwrap();
+    let log_path = s.root.join("state/herdr-core/test/core.log");
 
     // Install a new build, then restart the planned way.
     let staged = s.root.join("herdr-core.new");
     write_new_build(&staged);
     std::fs::rename(&staged, &s.bin).unwrap();
     s.json(&["server", "restart"]);
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!log.contains("holder pid="), "{log}");
 
     let new = run(&s, &["sleep", "100"]);
     let new_holder = holder_pid(&s);
@@ -500,6 +587,11 @@ fn an_update_rolls_new_terminals_onto_a_new_holder_while_the_old_one_drains() {
 
     s.json(&["kill", &old]);
     wait_until("old holder drains and exits", || !pid_alive(old_holder));
+    let drain =
+        format!("core: holder pid={old_holder} instance={instance}: EOF, live terminals lost=0, expected drain");
+    wait_until("old holder drain is logged", || {
+        std::fs::read_to_string(&log_path).unwrap().lines().any(|line| line == drain)
+    });
     assert_eq!(get(&s, &new)["state"], "live");
     assert_eq!(status(&s)["holders"].as_array().unwrap().len(), 1);
 }
@@ -559,7 +651,10 @@ fn a_replaced_cores_late_goodbye_does_not_end_the_new_one() {
         let (mut old, _) = raw_hello(&socket);
         let mut new = std::os::unix::net::UnixStream::connect(&socket).unwrap();
         std::thread::sleep(Duration::from_millis(10));
-        raw_send(&mut new, proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION }));
+        raw_send(
+            &mut new,
+            proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION, tail_offsets: true }),
+        );
         // Fails when the holder already cut the old core off: then there is nothing to read late.
         let goodbye = proto::json_frame(proto::GOODBYE, 0, &proto::Goodbye::Handover);
         let _ = std::io::Write::write_all(&mut old, &goodbye);
@@ -596,41 +691,66 @@ fn a_draining_holder_keeps_its_programs_and_refuses_new_work_after_reconnect() {
     assert_eq!(proto::read(&mut next).unwrap().unwrap().0, proto::BYE);
 }
 
-/// A holder on its own, driven by the test as its core; killed when dropped.
-struct RawHolder(std::process::Child);
-
-impl Drop for RawHolder {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+#[test]
+fn legacy_handover_still_sends_only_the_unsaved_tail() {
+    let s = Session::new();
+    let (_holder, socket) = raw_holder(&s, "offsets");
+    let (mut core, _) = raw_hello_mode(&socket, false);
+    raw_spawn(&mut core, 1, &["sh", "-c", "printf saved; sleep 100"]);
+    let mut output = Vec::new();
+    while !output.ends_with(b"saved") {
+        let (kind, _, payload) = proto::read(&mut core).unwrap().unwrap();
+        if kind == proto::OUTPUT {
+            output.extend(payload);
+        }
     }
+    raw_send(&mut core, proto::json_frame(proto::GOODBYE, 0, &proto::Goodbye::Handover));
+    assert_eq!(proto::read(&mut core).unwrap().unwrap().0, proto::BYE);
+
+    let (mut legacy, welcome) = raw_hello_mode(&socket, false);
+    assert_eq!(welcome.previous, "handover");
+    assert_eq!(welcome.terminals[0].raw_offset, 5);
+    assert_eq!(welcome.terminals[0].saved_offset, 5);
+    let (kind, _, tail) = proto::read(&mut legacy).unwrap().unwrap();
+    assert_eq!((kind, tail.as_slice()), (proto::TAIL, b"".as_slice()));
+    drop(legacy);
+
+    let (mut crashed, welcome) = raw_hello(&socket);
+    assert_eq!(welcome.previous, "crash");
+    assert_eq!(welcome.terminals[0].raw_offset, 0);
+    assert_eq!(welcome.terminals[0].saved_offset, 5);
+    let (kind, _, tail) = proto::read(&mut crashed).unwrap().unwrap();
+    assert_eq!((kind, tail.as_slice()), (proto::TAIL, b"saved".as_slice()));
+    raw_send(&mut crashed, proto::json_frame(proto::GOODBYE, 0, &proto::Goodbye::Shutdown));
+    assert_eq!(proto::read(&mut crashed).unwrap().unwrap().0, proto::BYE);
 }
 
-fn raw_holder(s: &Session, name: &str) -> (RawHolder, std::path::PathBuf) {
-    let socket = s.root.join(format!("run/{name}.sock"));
-    let holder = s.cmd().env("HC_HOLDER_GRACE_MS", "60000").arg("hold").arg("--socket").arg(&socket).spawn().unwrap();
-    wait_until("holder listening", || std::os::unix::net::UnixStream::connect(&socket).is_ok());
-    (RawHolder(holder), socket)
-}
+#[test]
+fn handover_offsets_follow_tail_trimming() {
+    let s = Session::new();
+    let (_holder, socket) = raw_holder(&s, "trimmed-offsets");
+    let (mut core, _) = raw_hello(&socket);
+    let total = (1 << 20) + 5;
+    raw_spawn(&mut core, 1, &["sh", "-c", &format!("head -c {total} /dev/zero | tr '\\0' x; sleep 100")]);
+    let mut received = 0;
+    while received < total {
+        let (kind, _, payload) = proto::read(&mut core).unwrap().unwrap();
+        if kind == proto::OUTPUT {
+            received += payload.len();
+        }
+    }
+    raw_send(&mut core, proto::json_frame(proto::GOODBYE, 0, &proto::Goodbye::Handover));
+    assert_eq!(proto::read(&mut core).unwrap().unwrap().0, proto::BYE);
 
-fn raw_hello(socket: &std::path::Path) -> (std::os::unix::net::UnixStream, proto::Welcome) {
-    let mut core = std::os::unix::net::UnixStream::connect(socket).unwrap();
-    core.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-    raw_send(&mut core, proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION }));
-    let (kind, _, payload) = proto::read(&mut core).expect("a welcome within a second").unwrap();
-    assert_eq!(kind, proto::WELCOME);
-    (core, proto::parse(&payload).unwrap())
-}
-
-fn raw_spawn(core: &mut std::os::unix::net::UnixStream, id: u32, argv: &[&str]) {
-    let env = [("PATH".to_string(), std::env::var("PATH").unwrap())].into();
-    let argv = argv.iter().map(|a| a.to_string()).collect();
-    let spawn = proto::Spawn { argv, env, cwd: "/".into(), cols: 80, rows: 24 };
-    raw_send(core, proto::json_frame(proto::SPAWN, id, &spawn));
-}
-
-fn raw_send(core: &mut std::os::unix::net::UnixStream, frame: Vec<u8>) {
-    std::io::Write::write_all(core, &frame).unwrap();
+    let (mut next, welcome) = raw_hello(&socket);
+    let held = &welcome.terminals[0];
+    assert_eq!((held.raw_offset, held.saved_offset), (5, total as u64));
+    let (kind, _, tail) = proto::read(&mut next).unwrap().unwrap();
+    assert_eq!(kind, proto::TAIL);
+    assert_eq!(tail.len(), 1 << 20);
+    assert_eq!(held.saved_offset - held.raw_offset, tail.len() as u64);
+    raw_send(&mut next, proto::json_frame(proto::GOODBYE, 0, &proto::Goodbye::Shutdown));
+    assert_eq!(proto::read(&mut next).unwrap().unwrap().0, proto::BYE);
 }
 
 fn holder_pid(s: &Session) -> i64 {

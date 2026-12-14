@@ -72,6 +72,7 @@ fn an_install_in_a_read_only_folder_explains_how_to_update_it() {
     std::fs::create_dir(&dir).unwrap();
     s.bin = dir.join("herdr-core");
     std::fs::copy(BIN, &s.bin).unwrap();
+    s.env.push(("PATH".into(), format!("{}:/usr/bin:/bin", dir.display())));
     s.json(&["server", "start"]);
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     let status = s.cmd().args(["server", "status"]).output().unwrap();
@@ -94,7 +95,9 @@ fn update_from_a_file_swaps_hc_and_keeps_everything_running() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(BIN, dir.join("herdr-core")).unwrap();
     std::os::unix::fs::symlink("herdr-core", dir.join("hc")).unwrap();
+    s.env.push(("PATH".into(), format!("{}:/usr/bin:/bin", dir.display())));
     s.bin = dir.join("hc"); // run as `hc`, the way people do
+    s.json(&["server", "start"]);
     let t = run(&s, &["sh", "-c", "echo before; while read l; do echo got-$l; done"]);
     let pid = s.json(&["server", "status"])["pid"].clone();
 
@@ -146,4 +149,73 @@ fn update_from_a_file_swaps_hc_and_keeps_everything_running() {
         std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".new")),
         "no leftovers"
     );
+}
+
+#[test]
+fn running_the_new_binary_with_from_itself_updates_installed_hc_or_refuses() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut s = Session::new();
+    let fake_bin = s.root.join("fake-bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let unrelated_path = fake_bin.join("hc");
+    std::fs::write(&unrelated_path, "#!/bin/sh\necho not-hc\n").unwrap();
+    std::fs::set_permissions(&unrelated_path, PermissionsExt::from_mode(0o755)).unwrap();
+    s.env.push(("PATH".into(), format!("{}:/usr/bin:/bin", fake_bin.display())));
+
+    let installed_dir = s.root.join(".local/bin");
+    std::fs::create_dir_all(&installed_dir).unwrap();
+    let unrelated_local = installed_dir.join("hc");
+    std::fs::write(&unrelated_local, "#!/bin/sh\necho also-not-hc\n").unwrap();
+    std::fs::set_permissions(&unrelated_local, PermissionsExt::from_mode(0o755)).unwrap();
+
+    let staged = s.root.join("new/herdr-core");
+    std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    std::fs::copy(BIN, &staged).unwrap();
+    s.bin = staged.clone();
+
+    // Case 1: no running core and no real hc in $HOME/.local/bin -> refuses (never overwrites --from or unrelated hc).
+    let (_, refused) = s.err(&["--json", "update", "--from", staged.to_str().unwrap()]);
+    assert_eq!(refused["error"]["kind"], "refused", "{refused}");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("refusing to replace it in place"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&unrelated_path).unwrap(), "#!/bin/sh\necho not-hc\n");
+    assert_eq!(std::fs::read_to_string(&unrelated_local).unwrap(), "#!/bin/sh\necho also-not-hc\n");
+
+    // Case 2: a core runs from a custom folder -> redirects via the running core's exe, restarts from it,
+    // and deleting --from afterward does not break spawning new terminals.
+    let custom = s.root.join("custom/herdr-core");
+    std::fs::create_dir_all(custom.parent().unwrap()).unwrap();
+    std::fs::copy(BIN, &custom).unwrap();
+    s.bin = custom.clone();
+    s.json(&["server", "start"]);
+    let pid_before = s.json(&["server", "status"])["pid"].clone();
+
+    s.bin = staged.clone();
+    let updated = s.json(&["update", "--from", staged.to_str().unwrap(), "--force"]);
+    assert_eq!(updated["path"], custom.canonicalize().unwrap().display().to_string(), "{updated}");
+    assert_eq!(updated["restarted"], true, "{updated}");
+    assert_ne!(updated["pid"], pid_before);
+    assert!(staged.is_file(), "source file must remain intact");
+    assert_eq!(std::fs::read_to_string(&unrelated_path).unwrap(), "#!/bin/sh\necho not-hc\n");
+    assert_eq!(std::fs::read_to_string(&unrelated_local).unwrap(), "#!/bin/sh\necho also-not-hc\n");
+
+    std::fs::remove_file(&staged).unwrap();
+    s.bin = custom;
+    let run_out = s.hc(&["run", "sh", "-c", "echo after-delete"]);
+    assert!(run_out.status.success(), "{}", String::from_utf8_lossy(&run_out.stderr));
+    assert!(String::from_utf8_lossy(&run_out.stdout).contains("after-delete"));
+    s.json(&["server", "stop"]);
+
+    // Case 3: core stopped, real hc exists in $HOME/.local/bin -> updates that binary and starts core from it.
+    let installed = installed_dir.join("herdr-core");
+    std::fs::copy(BIN, &installed).unwrap();
+    std::fs::copy(BIN, &staged).unwrap();
+    s.bin = staged.clone();
+    let updated = s.json(&["update", "--from", staged.to_str().unwrap(), "--force"]);
+    assert_eq!(updated["path"], installed.canonicalize().unwrap().display().to_string(), "{updated}");
+    assert_eq!(updated["restarted"], false, "{updated}");
+    std::fs::remove_file(&staged).unwrap();
+    s.bin = installed;
+    let run_out = s.hc(&["run", "sh", "-c", "echo after-stopped-update"]);
+    assert!(run_out.status.success(), "{}", String::from_utf8_lossy(&run_out.stderr));
+    assert!(String::from_utf8_lossy(&run_out.stdout).contains("after-stopped-update"));
 }

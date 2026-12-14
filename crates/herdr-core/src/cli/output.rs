@@ -251,7 +251,10 @@ pub(super) fn line_state(m: &Value) -> String {
                 m["name"].as_str().unwrap_or("?")
             )
         }
-        Some("needs_update") => format!("needs an hc update: hc machine update {}", m["name"].as_str().unwrap_or("?")),
+        Some("needs_update") => {
+            let hint = crate::machines::update_hint(m["name"].as_str().unwrap_or("?"), m["network"] == true);
+            format!("needs an hc update: {hint}")
+        }
         Some(state) => format!("{state}{}{why}", since.unwrap_or_default()),
         None => "?".into(),
     }
@@ -302,4 +305,47 @@ pub(super) fn exec_out(r: &Value) -> ! {
     };
     let _ = err.flush();
     std::process::exit(code)
+}
+
+pub(super) struct RenderedQr {
+    pub text: String,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+/// Renders a QR code using Unicode half-block characters so two rows fit per
+/// terminal line, with a 2-module quiet zone and black-on-bright-white ANSI
+/// cells so phone cameras scan reliably on both dark and light terminal themes.
+pub(super) fn render_qr(data: &str) -> Option<RenderedQr> {
+    let code = qrcode::QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::L).ok()?;
+    let width = code.width();
+    let margin = 2;
+    let total = width + 2 * margin;
+    let dark = |x: usize, y: usize| -> bool {
+        x >= margin
+            && y >= margin
+            && x < margin + width
+            && y < margin + width
+            && code[(x - margin, y - margin)] == qrcode::Color::Dark
+    };
+    let mut lines = Vec::with_capacity(total.div_ceil(2));
+    for y in (0..total).step_by(2) {
+        let mut line = String::with_capacity(total * 3 + 16);
+        line.push_str("\x1b[30;107m");
+        for x in 0..total {
+            let top = dark(x, y);
+            let bot = y + 1 < total && dark(x, y + 1);
+            let ch = match (top, bot) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            };
+            line.push(ch);
+        }
+        line.push_str("\x1b[0m");
+        lines.push(line);
+    }
+    let rows = lines.len();
+    Some(RenderedQr { text: lines.join("\n"), cols: total, rows })
 }

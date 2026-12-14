@@ -14,12 +14,14 @@ use std::io::{IsTerminal, Read};
 
 mod file;
 mod machine;
+mod network;
 mod output;
 mod run;
 mod server;
 mod update;
 use file::*;
 use machine::*;
+use network::*;
 use output::*;
 use run::*;
 use server::*;
@@ -40,7 +42,13 @@ enum Cmd {
     /// Start a program, or a template by name with its task: hc run reviewer "review src/x.rs".
     Run(RunParams),
     /// List live terminals.
-    Ls(ListParams),
+    Ls {
+        #[command(flatten)]
+        params: ListParams,
+        /// Print a table even when output is piped.
+        #[arg(long)]
+        table: bool,
+    },
     /// Show one terminal.
     Get(TerminalParams),
     /// End a terminal's program (hangup, then escalate).
@@ -77,10 +85,25 @@ enum Cmd {
         #[command(subcommand)]
         action: ServerCmd,
     },
-    /// Other machines, reached over ssh.
+    /// Other machines.
     Machine {
         #[command(subcommand)]
         action: MachineCmd,
+    },
+    /// Sign in to Herdr Cloud to start or attach your encrypted device network.
+    #[command(hide = true)]
+    Login(LoginArgs),
+    /// Invite another device to join your network (or list/cancel pending invites).
+    #[command(hide = true)]
+    Invite(InviteArgs),
+    /// Join an existing network with an invite code.
+    #[command(hide = true)]
+    Join(JoinArgs),
+    /// Inspect, leave, create, or configure your device network.
+    #[command(hide = true)]
+    Network {
+        #[command(subcommand)]
+        action: NetworkCmd,
     },
     /// Follow fact changes as they happen (one JSON line each when piped).
     Events(SubscribeParams),
@@ -121,7 +144,6 @@ enum Cmd {
 
 const HELP: &str = include_str!("help.txt");
 const SKILL: &str = include_str!("SKILL.md");
-
 /// Every command a person or agent can type (for checking the help names them all).
 pub fn command_names() -> Vec<String> {
     use clap::CommandFactory;
@@ -133,6 +155,9 @@ pub fn command_names() -> Vec<String> {
 }
 
 pub fn main() -> i32 {
+    if let Some(code) = crate::platform::dump_login_environment() {
+        return code;
+    }
     let daemon = crate::platform::daemon_startup();
     client::remember_exe();
     let args: Vec<_> = if daemon { vec!["serve".into()] } else { std::env::args_os().skip(1).collect() };
@@ -148,6 +173,10 @@ pub fn main() -> i32 {
         [Some("--licenses")] => {
             print!("{}", include_str!("../THIRD-PARTY-NOTICES"));
             return 0;
+        }
+        [Some("__resume"), Some(file)] => return crate::resume::helper(std::path::Path::new(file), false),
+        [Some("__resume"), Some(file), Some("--first")] => {
+            return crate::resume::helper(std::path::Path::new(file), true);
         }
         _ => {}
     }
@@ -166,9 +195,19 @@ pub fn main() -> i32 {
         },
         cmd => (cmd, cli.json),
     };
-    let json = asked || piped;
+    let table = matches!(&cmd, Some(Cmd::Ls { table: true, .. }));
+    if table && asked {
+        return fail(
+            &RpcError::new("usage", "--table and --json cannot be used together", "choose one output format"),
+            true,
+        );
+    }
+    let json = (asked || piped) && !table;
     match run(cmd, json, asked) {
-        Ok(Some(out)) => {
+        Ok(Some(mut out)) => {
+            if table && piped {
+                out.human = picker::plain(&out.human);
+            }
             print(&out, json);
             0
         }
@@ -192,16 +231,15 @@ struct Out {
     human: String,
 }
 
+/// A reader that stops early (`| head`) is fine.
 fn print(out: &Out, json: bool) {
-    if json {
-        println!("{}", out.json);
-    } else {
-        println!("{}", out.human);
-    }
+    use std::io::Write;
+    let _ =
+        if json { writeln!(std::io::stdout(), "{}", out.json) } else { writeln!(std::io::stdout(), "{}", out.human) };
 }
 
 fn fail(err: &RpcError, json: bool) -> i32 {
-    if err.kind == "cancelled" {
+    if err.kind == "cancelled" && err.message.is_empty() {
         // Esc in the picker: nothing to report.
     } else if json {
         let body = json!({"error": {"kind": err.kind, "message": err.message, "hint": err.hint}});
@@ -330,7 +368,16 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
     let pick = |given: String| target((!given.is_empty()).then_some(given));
     let pick_finished = |given: String| crate::cli::target(&paths, (!given.is_empty()).then_some(given), json, true);
     Ok(Some(match cmd {
+        Cmd::Login(args) => login(&paths, args)?,
+        Cmd::Invite(args) => {
+            let tty_size = (!json && std::io::stdout().is_terminal()).then(crate::attach::window_size);
+            invite(args, call, tty_size)?
+        }
+        Cmd::Join(args) => join(&paths, args)?,
+        Cmd::Network { action } => network(&paths, action, call)?,
         Cmd::Serve => {
+            // Serving starts single-threaded. Never pass this core's parent pane token on.
+            unsafe { std::env::remove_var(crate::resume::TOKEN) };
             crate::platform::prepare_core();
             crate::server::serve().map_err(|e| RpcError::internal(e.to_string()))?;
             return Ok(None);
@@ -410,8 +457,8 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             }
             Out { json, human }
         }
-        Cmd::Ls(p) => {
-            let r = call("terminal.list", to(&p))?;
+        Cmd::Ls { params, .. } => {
+            let r = call("terminal.list", to(&params))?;
             let human = table(&r);
             let rows: Vec<Value> = r["terminals"].as_array().into_iter().flatten().map(short).collect();
             let mut json = json!({"terminals": rows, "hidden_finished": r["hidden_finished"]});
@@ -465,12 +512,18 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             } else if let Some(state @ ("blocked" | "error")) = r["why"].as_str() {
                 human
                     .push_str(&format!("\n[hc] only its screen: it is {state}; history is not scrolled in this state"));
+            } else if r["why"] == "gap" {
+                human.push_str(
+                    "\n[hc] incomplete: it scrolled past blank rows (like a picture); rows there may be missing",
+                );
+            } else if r["why"] == "unaligned" {
+                human.push_str("\n[hc] incomplete: it lost its place scrolling up; older output is missing");
             } else if r["complete"] == false {
                 human.push_str("\n[hc] incomplete: older output may be missing");
             }
             // Its output is text: plain even when piped, JSON only when asked.
             if !asked {
-                println!("{human}");
+                print(&Out { json: Value::Null, human }, false);
                 return Ok(None);
             }
             Out { json: r, human }
@@ -544,16 +597,12 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             if let ServerCmd::Restart { fresh } = action {
                 restart(&paths, fresh)?;
             }
-            let r = if crate::platform::status_may_start_core() {
-                call("server.status", json!({}))?
-            } else {
-                let stream = if matches!(action, ServerCmd::Status) {
-                    client::require_existing(&paths)?
-                } else {
-                    client::connect_or_start_explicit(&paths)?
-                };
-                client::call(&stream, "server.status", json!({}))?
+            let stream = match action {
+                ServerCmd::Start | ServerCmd::Restart { fresh: true } => client::connect_or_start_explicit(&paths)?,
+                ServerCmd::Status if !crate::platform::status_may_start_core() => client::require_existing(&paths)?,
+                _ => client::connect_or_start(&paths)?,
             };
+            let r = client::call(&stream, "server.status", json!({})).map_err(|e| client::explain_closed(&paths, e))?;
             let id = r["core"]["id"].as_str().unwrap_or("?");
             let human = format!(
                 "core {} ({}) running, pid {}, up {}s",
@@ -707,9 +756,9 @@ fn connect(paths: &Paths) -> Result<(), RpcError> {
         forward(&mut std::io::BufReader::new(&mut *crate::platform::console::stdin()), &mut to_core, &input);
         let mut owed = input.lock().unwrap();
         owed.input_done = true;
-        // A pipe can't half-close, so on Windows the core never sees this end:
-        // close once every plain request has its reply.
-        if cfg!(unix) || owed.replies == 0 {
+        // Transports without half-close (Windows pipes, loopback TCP) cannot
+        // distinguish SHUT_WR from disconnect: close once plain replies finish.
+        if to_core.supports_half_close() || owed.replies == 0 {
             let _ = to_core.shutdown(std::net::Shutdown::Write);
         }
     });
@@ -730,7 +779,7 @@ fn connect(paths: &Paths) -> Result<(), RpcError> {
             owed.replies = owed.replies.saturating_sub(1);
             counting = !(owed.plain_ended && owed.replies == 0);
         }
-        if cfg!(windows) && owed.input_done && owed.replies == 0 {
+        if !stream.supports_half_close() && owed.input_done && owed.replies == 0 {
             break;
         }
     }
@@ -823,11 +872,22 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("server status", "server.status"),
     ("server stop", "server.stop"),
     ("server restart", "server.restart"),
+    ("invite", "network.invite.create"),
+    ("invite", "network.invite.list"),
+    ("invite", "network.invite.cancel"),
+    ("network login start", "network.login.start"),
+    ("network login wait", "network.login.wait"),
+    ("network login cancel", "network.login.cancel"),
+    ("network status", "network.status"),
+    ("network leave", "network.leave"),
+    ("network relays", "network.relays"),
     ("machine add", "machine.add"),
     ("machine ls", "machine.list"),
     ("machine login", "machine.connect"),
     ("machine rename", "machine.rename"),
     ("machine rm", "machine.rm"),
+    ("machine access", "machine.access"),
+    ("machine block", "machine.block"),
 ];
 /// Methods without a command: handshake, opaque document storage, and the
 /// pieces of a put between cores.

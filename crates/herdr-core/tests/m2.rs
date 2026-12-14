@@ -155,7 +155,7 @@ fn in_band_resize_reports_belong_to_the_viewer_not_the_core() {
 }
 
 #[test]
-fn size_follows_the_last_active_typing_viewer() {
+fn size_stays_at_the_last_active_viewers_grid() {
     let s = Session::new();
     let t = run(&s, &["sh", "-c", "trap 'stty size' WINCH; while :; do sleep 0.05; done"]);
     assert_eq!(size(&s, &t), (200, 120));
@@ -173,10 +173,251 @@ fn size_follows_the_last_active_typing_viewer() {
     b.conn.send(b.channel, wire::RESIZE, &[90, 0, 20, 0]);
     wait_until("b resized", || size(&s, &t) == (90, 20));
 
-    drop(a);
-    drop(b);
-    wait_until("headless again", || size(&s, &t) == (200, 120));
+    a.conn.send(a.channel, wire::CLOSE, b"");
+    a.until("the follower detached", |v| v.closed.is_some());
+    assert_eq!(size(&s, &t), (90, 20));
+    b.conn.send(b.channel, wire::CLOSE, b"");
+    b.until("the leader detached", |v| v.closed.is_some());
+    assert_eq!(size(&s, &t), (90, 20));
     drop(observer);
+}
+
+#[test]
+fn passive_fit_and_same_size_handoff_on_a_silent_terminal() {
+    let s = Session::new();
+    let t = run(&s, &["sh", "-c", "stty -echo; printf ready; exec sleep 100"]);
+    let negotiated = json!({"size_control": true, "resumed": true});
+    let mut a = Viewer::attach(&s, &t, 100, 30, negotiated.clone());
+    a.shows("ready");
+    assert_eq!(a.leads, Some(true), "first notice precedes paint");
+    let mut b = Viewer::attach(&s, &t, 45, 15, negotiated);
+    b.shows("ready");
+    assert_eq!((b.leads, b.screen.size()), (Some(false), (100, 30)));
+
+    b.conn.send(b.channel, wire::FACTS, br#"{"size":{"cols":90,"rows":20}}"#);
+    b.conn.call("terminal.get", json!({"terminal": t}));
+    assert_eq!(size(&s, &t), (100, 30), "a background layout must not take control");
+
+    let paint_bytes = a.received;
+    a.conn.send(a.channel, wire::FACTS, br#"{"size":{"cols":90,"rows":20}}"#);
+    a.until("silent resize", |v| v.screen.size() == (90, 20));
+    b.until("follower resized", |v| v.screen.size() == (90, 20));
+    b.conn.send(b.channel, wire::FOCUS, &[1]);
+    b.until("b leads at the same size", |v| v.leads == Some(true));
+    a.until("a follows at the same size", |v| v.leads == Some(false));
+    assert_eq!(a.screen.size(), (90, 20));
+
+    a.conn.send(a.channel, wire::FACTS, br#"{"size":{"cols":105,"rows":28}}"#);
+    assert_eq!(a.conn.call("terminal.get", json!({"terminal": t}))["result"]["cols"], 90);
+    a.typed(b"x");
+    a.until("typing claimed the preferred grid", |v| v.leads == Some(true) && v.screen.size() == (105, 28));
+    assert_eq!(a.received, paint_bytes, "ordinary resizes and handoffs did not repaint");
+}
+
+#[test]
+fn size_control_and_passive_preferences_cross_two_relays() {
+    let end = Session::new();
+    let mut middle = Session::new();
+    middle.env.push(fake_ssh(&middle, &[("end", &end)]));
+    middle.json(&["machine", "add", "end"]);
+    let mut front = Session::new();
+    front.env.push(fake_ssh(&front, &[("middle", &middle)]));
+    front.json(&["machine", "add", "middle"]);
+    let t = run(&end, &["sh", "-c", "printf ready; exec sleep 100"]);
+    let mut local = Viewer::attach(&end, &t, 80, 24, json!({"size_control":true}));
+    let address = format!("middle/end/{t}");
+    let mut remote = Viewer::attach(&front, &address, 50, 15, json!({"size_control":true, "resumed":true}));
+    remote.shows("ready");
+    assert_eq!((remote.leads, remote.screen.size()), (Some(false), (80, 24)));
+
+    remote.conn.send(remote.channel, wire::FACTS, br#"{"size":{"cols":90,"rows":20}}"#);
+    assert_eq!(remote.conn.call("terminal.get", json!({"terminal":address}))["result"]["cols"], 80);
+    remote.conn.send(remote.channel, wire::FOCUS, &[1]);
+    remote.until("relayed claim", |v| v.leads == Some(true) && v.screen.size() == (90, 20));
+    local.until("local viewer follows", |v| v.leads == Some(false) && v.screen.size() == (90, 20));
+    local.conn.send(local.channel, wire::FOCUS, &[1]);
+    remote.until("relayed follower", |v| v.leads == Some(false) && v.screen.size() == (80, 24));
+
+    middle.json(&["server", "restart"]);
+    // The remote stream stays open and receives a notice before its new paint.
+    remote.raw.clear();
+    remote.until("recovery paint", |v| v.raw.windows(5).any(|w| w == b"ready"));
+    assert_eq!((remote.leads, remote.screen.size()), (Some(false), (80, 24)));
+    remote.conn.send(remote.channel, wire::FOCUS, &[1]);
+    remote.until("same preference after resume", |v| v.leads == Some(true) && v.screen.size() == (90, 20));
+}
+
+#[test]
+fn negotiated_mode_2048_reports_the_leaders_geometry() {
+    let s = Session::new();
+    let received = s.root.join("geometry");
+    let t = run(
+        &s,
+        &[
+            "sh",
+            "-c",
+            &script(&s, &format!("w go; stty raw -echo; printf '\\033[?2048hready'; cat > {}", received.display())),
+        ],
+    );
+    let attach = |cell| {
+        Viewer::attach(
+            &s,
+            &t,
+            80,
+            24,
+            json!({
+                "size_control": true, "resumed": true, "display": {"cell": cell}
+            }),
+        )
+    };
+    let mut a = attach([9, 18]);
+    let mut b = attach([7, 14]);
+    go(&s);
+    a.shows("ready");
+    let replies = || std::fs::read(&received).unwrap_or_default();
+    wait_until("initial geometry", || replies() == b"\x1b[48;24;80;432;720t");
+    b.conn.send(b.channel, wire::AUTOMATIC_INPUT, b"\x1b[48;24;80;336;560t");
+    b.conn.send(b.channel, wire::FOCUS, &[1]);
+    wait_until("same-grid handoff updates geometry", || replies() == b"\x1b[48;24;80;432;720t\x1b[48;24;80;336;560t");
+    b.conn.send(b.channel, wire::FACTS, br#"{"size":{"cols":90,"rows":20}}"#);
+    wait_until("new grid reports once", || {
+        replies() == b"\x1b[48;24;80;432;720t\x1b[48;24;80;336;560t\x1b[48;20;90;280;630t"
+    });
+    b.until("new grid", |v| v.leads == Some(true) && v.screen.size() == (90, 20));
+    b.conn.send(b.channel, wire::FACTS, br#"{"cell":[8,16]}"#);
+    wait_until("cell-only geometry report", || replies().ends_with(b"\x1b[48;20;90;320;720t"));
+    assert!(b.conn.read(Duration::from_millis(100)).is_none(), "the viewer's grid and leadership stayed the same");
+}
+
+#[test]
+fn mode_2048_stays_quiet_on_same_geometry_handoffs() {
+    let s = Session::new();
+    let received = s.root.join("geometry");
+    let probe = script(
+        &s,
+        &format!(
+            r"stty raw -echo; printf ready; (w go; printf '\033[?2048hsubscribed') & cat > {}",
+            received.display()
+        ),
+    );
+    let t = run(&s, &["sh", "-c", &probe]);
+    let negotiating = |resumed| json!({"size_control": true, "resumed": resumed, "display": {"cell": [8, 16]}});
+    let mut leader = Viewer::attach(&s, &t, 52, 38, negotiating(false));
+    leader.shows("ready");
+    let mut desktop = Viewer::attach(&s, &t, 140, 45, negotiating(true));
+    desktop.shows("ready");
+    assert_eq!(desktop.leads, Some(false));
+    desktop.conn.send(desktop.channel, wire::FACTS, br#"{"cell":[9,18]}"#);
+    desktop.conn.call("terminal.get", json!({"terminal": t}));
+
+    leader.conn.send(leader.channel, wire::CLOSE, b"");
+    leader.until("leader closed", |v| v.closed.is_some());
+    go(&s);
+    desktop.shows("subscribed");
+    assert_eq!((desktop.leads, desktop.screen.size()), (Some(false), (52, 38)));
+    let geometry = b"\x1b[48;38;52;608;416t";
+    wait_until("initial mode 2048 report while ownership is vacant", || {
+        std::fs::read(&received).is_ok_and(|bytes| bytes == geometry)
+    });
+
+    let mut phone = Viewer::attach(&s, &t, 52, 38, negotiating(true));
+    phone.shows("subscribed");
+    assert_eq!((phone.leads, phone.screen.size()), (Some(true), (52, 38)));
+    let mut replacement = Viewer::attach(&s, &t, 52, 38, negotiating(false));
+    phone.until("same-size active handoff", |v| v.leads == Some(false));
+
+    desktop.conn.send(desktop.channel, wire::FOCUS, &[1]);
+    desktop.until("desktop claims its grid", |v| v.leads == Some(true) && v.screen.size() == (140, 45));
+    replacement.until("replacement follows the new grid", |v| v.leads == Some(false) && v.screen.size() == (140, 45));
+    replacement.conn.send(replacement.channel, wire::AUTOMATIC_INPUT, b"done");
+    wait_until("program received input", || std::fs::read(&received).is_ok_and(|bytes| bytes.ends_with(b"done")));
+    assert_eq!(std::fs::read(&received).unwrap(), b"\x1b[48;38;52;608;416t\x1b[48;45;140;810;1260tdone");
+}
+
+#[test]
+fn mode_2048_reports_once_after_enabling_with_no_viewers() {
+    let s = Session::new();
+    let received = s.root.join("geometry");
+    let probe = script(
+        &s,
+        &format!(
+            r"stty raw -echo; printf ready; (w go; printf '\033[?2048hsubscribed') & cat > {}",
+            received.display()
+        ),
+    );
+    let t = run(&s, &["sh", "-c", &probe]);
+    let phone = |resumed| {
+        Viewer::attach(&s, &t, 52, 38, json!({"size_control": true, "resumed": resumed, "display": {"cell": [8,16]}}))
+    };
+    let close = |viewer: &mut Viewer| {
+        viewer.conn.send(viewer.channel, wire::CLOSE, b"");
+        viewer.until("viewer detached", |v| v.closed.is_some());
+    };
+    let mut initial = phone(false);
+    initial.shows("ready");
+    close(&mut initial);
+    go(&s);
+    wait_until("program subscribed while nobody was attached", || text(&s, &t).contains("subscribed"));
+    assert!(std::fs::read(&received).unwrap_or_default().is_empty());
+
+    let mut first = phone(true);
+    first.shows("subscribed");
+    assert_eq!(first.leads, Some(true));
+    first.conn.send(first.channel, wire::AUTOMATIC_INPUT, b"first");
+    let replies = || std::fs::read(&received).unwrap_or_default();
+    wait_until("first viewer's input", || replies().ends_with(b"first"));
+    assert_eq!(replies(), b"\x1b[48;38;52;608;416tfirst");
+    close(&mut first);
+
+    let mut second = phone(true);
+    second.shows("subscribed");
+    assert_eq!(second.leads, Some(true));
+    second.conn.send(second.channel, wire::AUTOMATIC_INPUT, b"second");
+    wait_until("second viewer's input", || replies().ends_with(b"second"));
+    assert_eq!(replies(), b"\x1b[48;38;52;608;416tfirstsecond");
+}
+
+#[test]
+fn invalid_attach_sizes_do_not_lock_the_initial_grid() {
+    let s = Session::new();
+    for resumed in [true, false] {
+        let t = run(&s, &["sh", "-c", "printf ready; exec sleep 100"]);
+        let mut invalid = Viewer::attach(&s, &t, 0, 0, json!({"size_control": true, "resumed": resumed}));
+        invalid.shows("ready");
+        assert_eq!((invalid.leads, invalid.screen.size()), (Some(!resumed), (200, 120)));
+        invalid.conn.send(invalid.channel, wire::CLOSE, b"");
+        invalid.until("invalid viewer detached", |v| v.closed.is_some());
+
+        let mut desktop = Viewer::attach(&s, &t, 140, 45, json!({"size_control": true, "resumed": true}));
+        desktop.shows("ready");
+        assert_eq!((desktop.leads, desktop.screen.size()), (Some(true), (140, 45)));
+    }
+}
+
+#[test]
+fn a_passive_viewer_preserves_explicit_and_previously_claimed_grids_after_restart() {
+    let s = Session::new();
+    s.json(&["server", "start"]);
+    let explicit = s.connect().call(
+        1,
+        "terminal.run",
+        json!({
+            "argv": ["sh", "-c", "printf ready; exec sleep 100"], "size": {"cols": 200, "rows": 120}
+        }),
+    );
+    let explicit = explicit["result"]["address"].as_str().unwrap();
+    let claimed = run(&s, &["sh", "-c", "printf ready; exec sleep 100"]);
+    let virgin = run(&s, &["sh", "-c", "printf ready; exec sleep 100"]);
+    let mut initial = Viewer::attach(&s, &claimed, 200, 120, json!({"size_control": true}));
+    initial.shows("ready");
+    assert_eq!(initial.leads, Some(true));
+
+    s.json(&["server", "restart"]);
+    for (t, leads) in [(explicit, false), (&claimed, false), (&virgin, true)] {
+        let mut viewer = Viewer::attach(&s, t, 140, 45, json!({"size_control": true, "resumed": true}));
+        viewer.shows("ready");
+        assert_eq!((viewer.leads, viewer.screen.size()), (Some(leads), if leads { (140, 45) } else { (200, 120) }));
+    }
 }
 
 #[test]
@@ -232,8 +473,10 @@ fn observers_receive_the_terminal_grid_and_a_repaint_when_it_changes() {
     check(60, 20);
     active.conn.send(active.channel, wire::RESIZE, &[100, 0, 30, 0]);
     check(100, 30);
-    drop(active);
-    check(200, 120);
+    active.conn.send(active.channel, wire::CLOSE, b"");
+    active.until("the last typing viewer detached", |v| v.closed.is_some());
+    assert_eq!(size(&s, &t), (100, 30));
+    assert!(observer.conn.read(Duration::from_millis(100)).is_none());
     assert!(
         initial.iter().any(|(_, kind, p)| *kind == wire::RESIZE && p == &[200, 0, 120, 0]),
         "first paint must also announce the actual grid"
@@ -277,9 +520,9 @@ fn a_stalled_viewer_blocks_nobody_and_catches_up_with_a_repaint() {
     let s = Session::new();
     let flood = after_go(&s, "head -c 8000000 /dev/zero | tr '\\0' x; echo; echo DONE; sleep 100");
     let t = run(&s, &["sh", "-c", &flood]);
-    let mut stalled = Viewer::attach(&s, &t, 80, 24, json!({}));
+    let mut stalled = Viewer::attach(&s, &t, 80, 24, json!({"size_control": true}));
     stalled.credit = false;
-    let mut live = Viewer::attach(&s, &t, 80, 24, json!({"observe": true}));
+    let mut live = Viewer::attach(&s, &t, 88, 24, json!({}));
     go(&s);
     live.shows("DONE");
 
@@ -295,6 +538,7 @@ fn a_stalled_viewer_blocks_nobody_and_catches_up_with_a_repaint() {
     stalled.credit = true;
     stalled.conn.send(stalled.channel, wire::CREDIT, &(64u32 << 20).to_le_bytes());
     stalled.shows("DONE");
+    assert_eq!((stalled.leads, stalled.screen.size()), (Some(false), (88, 24)));
     assert!(stalled.received < 6 << 20, "replayed the whole backlog: {} bytes", stalled.received);
 }
 
@@ -419,7 +663,7 @@ fn without_a_target_pipes_get_candidates_and_terminals_get_a_picker() {
 fn bare_hc_in_a_terminal_can_start_a_new_shell() {
     let s = Session::new();
     let bin = s.bin.display().to_string();
-    let outer = run(&s, &[&bin]);
+    let outer = run(&s, &["env", "SHELL=/bin/sh", &bin]);
     let mut v = Viewer::attach(&s, &outer, 80, 24, json!({}));
     v.shows("new");
     v.typed(b"\r");
@@ -547,5 +791,5 @@ fn hc_attach_relays_both_ways_and_detaches_on_ctrl_backslash() {
     assert!(s.json(&["read", &outer])["text"].as_str().unwrap().contains("detached"));
     let rec: Value = s.json(&["get", &inner]);
     assert_eq!(rec["state"], "live");
-    wait_until("headless after detach", || size(&s, &inner) == (200, 120));
+    assert_eq!(size(&s, &inner), (90, 25));
 }
