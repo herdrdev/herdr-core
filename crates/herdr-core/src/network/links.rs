@@ -103,7 +103,8 @@ impl Shared {
 
 #[derive(Clone)]
 pub(crate) struct Peer {
-    pub(super) conn: Connection,
+    pub(crate) conn: Connection,
+    pub(crate) session: Option<String>,
     network: Arc<Network>,
     outgoing: bool,
     incoming_allowed_at_admission: bool,
@@ -373,6 +374,7 @@ impl Network {
         view.lines.retain(|line| line.ended.strong_count() != 0);
         view.lines.push(Line { conn: conn.weak_handle(), outgoing, policy, ended: Arc::downgrade(&ended) });
         Ok(Peer {
+            session: None,
             conn,
             network: self.clone(),
             outgoing,
@@ -552,38 +554,6 @@ impl Network {
                 return Ok(conn);
             }
         }
-    }
-
-    pub(super) async fn serve_shared(self: Arc<Self>, core: Arc<Core>, conn: Connection) {
-        let mut tasks = tokio::task::JoinSet::new();
-        let mut previous: Option<Arc<watch::Sender<bool>>> = None;
-        loop {
-            tokio::select! {
-                accepted = conn.accept_bi(), if tasks.len() < 2 => {
-                    let Ok((tx, rx)) = accepted else { break };
-                    if let Ok(peer) = self.keep(conn.clone(), false) {
-                        if let Some(previous) = previous.replace(peer.ended.clone()) {
-                            previous.send_replace(true);
-                        }
-                        let (network, core) = (self.clone(), core.clone());
-                        tasks.spawn(async move { network.serve_stream(&core, &peer, rx, tx).await });
-                    }
-                }
-                _ = tasks.join_next(), if !tasks.is_empty() => {}
-            }
-        }
-        while tasks.join_next().await.is_some() {}
-    }
-
-    async fn serve_stream(
-        &self,
-        core: &Arc<Core>,
-        peer: &Peer,
-        rx: iroh::endpoint::RecvStream,
-        tx: iroh::endpoint::SendStream,
-    ) {
-        let identity = self.lock_view().peer_cores.get(&peer.conn.remote_id()).cloned();
-        let _ = crate::server::serve_network_peer(core.clone(), peer, identity.as_ref(), rx, tx).await;
     }
 }
 
@@ -966,19 +936,7 @@ mod tests {
             let mut tasks = tokio::task::JoinSet::new();
             for _ in 0..2 {
                 let conn = serve_ep.accept().await.unwrap().await.unwrap();
-                let (tx, rx) = conn.accept_bi().await.unwrap();
-                let peer = Peer {
-                    conn,
-                    network: serve_net.clone(),
-                    outgoing: false,
-                    incoming_allowed_at_admission: true,
-                    expires_at: None,
-                    ended: Arc::new(watch::channel(false).0),
-                };
-                let c = serve_core.clone();
-                tasks.spawn(async move {
-                    let _ = crate::server::serve_network_peer(c, &peer, None, rx, tx).await;
-                });
+                tasks.spawn(serve_net.clone().serve_shared(serve_core.clone(), conn));
             }
             while tasks.join_next().await.is_some() {}
         });
@@ -989,15 +947,25 @@ mod tests {
             host_addr: EndpointAddr,
         ) -> (iroh::endpoint::Connection, iroh::endpoint::SendStream, BufReader<iroh::endpoint::RecvStream>) {
             let conn = ep.connect(host_addr, SHARED_CORE_ALPN).await.unwrap();
+            let hello = serde_json::json!({"jsonrpc":"2.0","id":0,"method":"hello","params":{"framed":true,"core":{"id":ep.id().to_string(),"name":"test"}}});
+            let (mut late, mut old) = conn.open_bi().await.unwrap();
+            late.write_all(hello.to_string().as_bytes()).await.unwrap();
             let (mut tx, rx) = conn.open_bi().await.unwrap();
-            tx.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n")
-                .await
-                .unwrap();
+            crate::stream::line(&mut tx, &hello).await.unwrap();
             let mut reader = BufReader::new(rx);
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
             let hello: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert_eq!(hello["result"]["framed"], true);
+            assert_eq!(hello["result"]["stream_session"].as_str().unwrap().len(), 32);
+            // Neither a late older hello nor a wrong session can evict this line.
+            late.write_all(b"\n").await.unwrap();
+            assert!(!matches!(old.read(&mut [0]).await, Ok(Some(_))));
+            let (mut bad, mut denied) = conn.open_bi().await.unwrap();
+            crate::stream::line(&mut bad, &serde_json::json!({"stream":1,"session":"stale","kind":"tcp","port":1}))
+                .await
+                .unwrap();
+            assert!(!matches!(denied.read(&mut [0]).await, Ok(Some(_))));
             (conn, tx, reader)
         }
         async fn rpc_call(

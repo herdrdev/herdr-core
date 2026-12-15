@@ -5,6 +5,7 @@ mod cloud;
 #[path = "../common/mod.rs"]
 mod common;
 mod self_hosted;
+mod streams;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;

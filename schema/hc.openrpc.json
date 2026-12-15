@@ -361,6 +361,13 @@
             },
             "type": "array"
           },
+          "stream_session": {
+            "description": "Only on a verified network control line.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "version": {
             "type": "string"
           }
@@ -1731,6 +1738,23 @@
         },
         "required": [
           "stopped"
+        ],
+        "type": "object"
+      },
+      "StreamReady": {
+        "properties": {
+          "ready": {
+            "type": "boolean"
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ready"
         ],
         "type": "object"
       },
@@ -4499,6 +4523,166 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "description": "Local plain socket after hello only. Check a Herdr Network line and hold the connection until that session ends or the caller disconnects.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "stream.check",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "on",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/StreamReady"
+        }
+      }
+    },
+    {
+      "description": "Local plain socket after hello only. Upgrade to binary frames (32 KiB maximum). Channel 1 DATA for stdin/stdout or TCP, empty CLOSE for EOF, 2 DATA for stderr, 0 CLOSE for JSON exit status or error.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        }
+      ],
+      "name": "stream.open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "argv",
+          "required": false,
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        {
+          "name": "cwd",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "tcp (port) or exec (argv or shell line, optional cwd).",
+          "name": "kind",
+          "required": true,
+          "schema": {
+            "description": "tcp (port) or exec (argv or shell line, optional cwd).",
+            "type": "string"
+          }
+        },
+        {
+          "name": "line",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "name": "on",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "port",
+          "required": false,
+          "schema": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Pin a previously checked control session.",
+          "name": "session",
+          "required": false,
+          "schema": {
+            "description": "Pin a previously checked control session.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/StreamReady"
         }
       }
     },

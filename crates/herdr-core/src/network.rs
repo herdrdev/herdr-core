@@ -3,6 +3,7 @@
 
 pub mod chain;
 pub(crate) mod client;
+mod dispatch;
 mod invites;
 mod join;
 mod links;
@@ -687,7 +688,7 @@ impl Network {
                 ));
             }
         };
-        let peer = self.keep(conn, true).map_err(|e| unavailable(e.to_string()))?;
+        let mut peer = self.keep(conn, true).map_err(|e| unavailable(e.to_string()))?;
         let peer_err = |e: &dyn std::fmt::Display| {
             links::close_reason_text(&peer.conn)
                 .map_or_else(|| unavailable(e.to_string()), |r| RpcError::new("unreachable", r, "hc machine ls"))
@@ -716,17 +717,26 @@ impl Network {
             let peer_info: crate::api::CoreInfo = serde_json::from_value(reply["result"]["core"].clone())
                 .map_err(|_| unavailable("network peer hello missing core identity".into()))?;
             self.bind_peer_core(core, key, &peer_info).map_err(unavailable)?;
+
             Ok((tx, output, reply["result"].clone()))
         };
         match tokio::time::timeout(Duration::from_secs(5), result).await {
-            Ok(Ok((tx, output, hello))) => Ok(Dialed {
-                child: None,
-                stdin: Box::new(tx),
-                stdout: output,
-                stderr: None,
-                hello,
-                network: Some(peer),
-            }),
+            Ok(Ok((tx, output, hello))) => {
+                if crate::stream::supports(&hello) {
+                    peer.session = hello["stream_session"]
+                        .as_str()
+                        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .map(str::to_owned);
+                }
+                Ok(Dialed {
+                    child: None,
+                    stdin: Box::new(tx),
+                    stdout: output,
+                    stderr: None,
+                    hello,
+                    network: Some(peer),
+                })
+            }
             failure => {
                 peer.finish();
                 match failure {

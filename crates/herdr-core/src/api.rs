@@ -26,6 +26,7 @@ pub const FEATURES: &[&str] = &[
     "restart_environment",
     "put_chunks",
     crate::network::FEATURE,
+    crate::stream::FEATURE,
 ];
 
 pub const FINISHED_LINES: usize = 1000;
@@ -170,6 +171,12 @@ methods! { Ctx<'_>;
     "terminal.put_abort" => terminal_put_abort, PutTransferParams => Empty,
         "Between cores: give up a put; what came is removed. Also happens when its connection or terminal goes.",
         errors ["invalid_params", "unavailable", "needs_framed"];
+    "stream.check" => local_stream, StreamCheck => StreamReady,
+        "Local plain socket after hello only. Check a Herdr Network line and hold the connection until that session ends or the caller disconnects.",
+        errors ["denied","unavailable","needs_update"];
+    "stream.open" => local_stream, StreamOpen => StreamReady,
+        "Local plain socket after hello only. Upgrade to binary frames (32 KiB maximum). Channel 1 DATA for stdin/stdout or TCP, empty CLOSE for EOF, 2 DATA for stderr, 0 CLOSE for JSON exit status or error.",
+        errors ["denied","unavailable","needs_update","spawn_failed"];
     "machine.exec" => machine_exec, ExecParams => ExecResult,
         "Run one program here or on a machine (`on`) without a terminal; return its exit code and exactly what it wrote (base64). `argv` runs as given, `line` in that machine's shell. Everything it started ends with it: at its exit, at `timeout` (default 60 s), or when the caller goes away. A nonzero exit or a timeout is a result, not an error.",
         errors ["invalid_params", "spawn_failed", "machine_unknown", "unavailable", "needs_update", "denied"];
@@ -242,6 +249,7 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
     }
     let (keeps_running_after_logout, logout_linger_user) = crate::platform::logout_linger();
     Ok(HelloResult {
+        stream_session: None,
         generation: GENERATION,
         version: version(),
         core: core.info.clone(),
@@ -577,6 +585,10 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
     };
     core.flush_observed().await?;
     Ok(SendResult { status: sent.status, turn: sent.turn, started: sent.started, wait: wait? })
+}
+
+async fn local_stream<T>(_: Ctx<'_>, _: T) -> Result<StreamReady, RpcError> {
+    Err(RpcError::new("denied", "streams require a fresh local unframed connection", ""))
 }
 
 async fn machine_exec(core: Ctx<'_>, p: ExecParams) -> Result<ExecResult, RpcError> {

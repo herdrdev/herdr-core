@@ -109,7 +109,7 @@ async fn removing_or_replacing_a_machine_drops_its_status_poll() {
 async fn a_send_on_an_already_closed_line_fails_without_waiting() {
     for writer_gone in [false, true] {
         let (frames, mut rx) = mpsc::unbounded_channel();
-        let line = Line::new(frames, &json!({}));
+        let line = Line::new(frames, &json!({}), None);
         if writer_gone {
             rx.close();
         } else {
@@ -130,7 +130,7 @@ async fn a_send_on_an_already_closed_line_fails_without_waiting() {
 fn automatic_input_requires_support_at_every_hop() {
     for features in [json!([]), json!(["automatic_input"])] {
         let (frames, _rx) = mpsc::unbounded_channel();
-        let line = Line::new(frames, &json!({"features": features}));
+        let line = Line::new(frames, &json!({"features": features}), None);
         for reply in [json!({}), json!({"automatic_input": false}), json!({"automatic_input": true})] {
             assert_eq!(
                 automatic_input(&line, &reply),
@@ -177,7 +177,7 @@ async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
             Relayed {
                 active_at: std::time::Instant::now(),
                 automatic_input: true,
-                line: Line::new(old_frames, &json!({"features": ["automatic_input"]})),
+                line: Line::new(old_frames, &json!({"features": ["automatic_input"]}), None),
                 there: 9,
                 conn: conn.clone(),
                 machine: machine.id.clone(),
@@ -190,7 +190,8 @@ async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
         let frame = old_rx.recv().await.unwrap();
         assert_eq!(frame, wire::encode(9, wire::AUTOMATIC_INPUT, b"\x1b"));
         let (frames, mut rx) = mpsc::unbounded_channel();
-        let line = Line::new(frames, &json!({"features": if feature { vec!["automatic_input"] } else { vec![] }}));
+        let line =
+            Line::new(frames, &json!({"features": if feature { vec!["automatic_input"] } else { vec![] }}), None);
         let task = tokio::spawn(reattach(core.clone(), machine, line.clone()));
         let request = rx.recv().await.unwrap();
         let request: Value = serde_json::from_slice(&request[wire::HEADER..]).unwrap();
@@ -232,7 +233,7 @@ async fn detaching_a_relay_drops_output_waiting_for_credit() {
         assert_eq!(out.queued(7), 1);
     });
     let (frames, mut rx) = mpsc::unbounded_channel();
-    let line = Line::new(frames, &json!({}));
+    let line = Line::new(frames, &json!({}), None);
     lock(&line.streams).insert(17, Stream { sink: (conn.clone(), 7), remote_cols: None, size_control: false });
     core.lock().relayed.insert(
         (conn_key(&conn), 7),
@@ -276,9 +277,9 @@ async fn reattach_applies_missed_sizes_without_replaying_delivered_activity() {
     .unwrap();
     let conn = Arc::new(Conn::default());
     let (old_frames, _old_rx) = mpsc::unbounded_channel();
-    let old = Line::new(old_frames, &json!({}));
+    let old = Line::new(old_frames, &json!({}), None);
     let (frames, mut rx) = mpsc::unbounded_channel();
-    let line = Line::new(frames, &json!({}));
+    let line = Line::new(frames, &json!({}), None);
     let now = std::time::Instant::now();
     for (ch, active_at, target, via) in
         [(7, now - Duration::from_secs(1), "t1", &old), (8, now, "t1", &old), (9, now, "t2", &line)]
@@ -338,7 +339,7 @@ async fn reconnect_rejects_downgrade_before_mapping_fallback_data() {
     {
         // The immediate relay is capable, but its deeper path has downgraded.
         let (frames, mut rx) = mpsc::unbounded_channel();
-        let line = Line::new(frames, &json!({"features": [feature]}));
+        let line = Line::new(frames, &json!({"features": [feature]}), None);
         let conn = Arc::new(Conn::default());
         conn.with(|out| {
             out.open(7);
@@ -414,7 +415,7 @@ async fn failed_reattach_drains_pending_data_before_close() {
         assert!(out.next_frame().is_none(), "pending output must wait for credit");
     });
     let (old_frames, old_rx) = mpsc::unbounded_channel();
-    let old_line = Line::new(old_frames, &json!({}));
+    let old_line = Line::new(old_frames, &json!({}), None);
     core.lock().relayed.insert(
         (conn_key(&conn), 7),
         Relayed {
@@ -431,7 +432,7 @@ async fn failed_reattach_drains_pending_data_before_close() {
     );
     drop(old_rx); // The viewer survives its old line.
     let (frames, mut rx) = mpsc::unbounded_channel();
-    let line = Line::new(frames, &json!({}));
+    let line = Line::new(frames, &json!({}), None);
     let task = tokio::spawn(reattach(core.clone(), machine, line.clone()));
     let request = rx.recv().await.unwrap();
     let request: Value = serde_json::from_slice(&request[wire::HEADER..]).unwrap();
@@ -493,7 +494,7 @@ fn remote_misses_and_renames_keep_subscribers_on_the_current_machine() {
         );
     }
     let (frames, _rx) = mpsc::unbounded_channel();
-    let line = Line::new(frames, &json!({}));
+    let line = Line::new(frames, &json!({}), None);
     mirror_events(&core, &machine, &line, b"{\"method\":\"missed\",\"params\":{\"seq\":9999,\"terminals\":[]}}\n");
     let msg: Value = serde_json::from_str(&rx.try_recv().expect("local missed notification")).unwrap();
     assert_eq!(msg["method"], "missed");
@@ -678,7 +679,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
     }
 
     let (frames, mut rx) = mpsc::unbounded_channel();
-    let line = Line::new(frames, &json!({}));
+    let line = Line::new(frames, &json!({}), None);
     let call_reply = |rx: &mut mpsc::UnboundedReceiver<Vec<u8>>| -> Value {
         let frame = rx.try_recv().expect("reply frame");
         serde_json::from_slice(&frame[wire::HEADER..]).unwrap()
@@ -936,7 +937,7 @@ async fn tell_peer_frames_each_child_note_separately() {
     paths.create_dirs().unwrap();
     let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
     let (ptx, mut prx) = mpsc::unbounded_channel();
-    let pline = Line::new(ptx, &json!({}));
+    let pline = Line::new(ptx, &json!({}), None);
     {
         let mut st = core.lock();
         st.peers.insert(
