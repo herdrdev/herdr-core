@@ -867,8 +867,11 @@ mod tests {
     #[test]
     fn programs_get_the_desktop_the_manager_has_now() {
         let mut env = map(&[("SSH_AUTH_SOCK", "/tmp/ssh-x/agent.1"), ("DISPLAY", ":1"), ("PATH", "/usr/bin")]);
-        super::apply_session(&mut env, &map(&[("PATH", "/x"), ("SSH_AUTH_SOCK", "/run/user/1/my keys/ssh")]));
+        let manager =
+            map(&[("PATH", "/x"), ("SSH_AUTH_SOCK", "/run/user/1/my keys/ssh"), ("KDE_SESSION_VERSION", "6")]);
+        super::apply_session(&mut env, &manager);
         assert_eq!(env["SSH_AUTH_SOCK"], "/run/user/1/my keys/ssh");
+        assert_eq!(env.get("KDE_SESSION_VERSION").map(String::as_str), Some("6"), "xdg-open needs it on KDE");
         assert_eq!((env["PATH"].as_str(), env["DISPLAY"].as_str()), ("/usr/bin", ":1"), "only what the manager has");
     }
 }
