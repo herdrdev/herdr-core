@@ -123,7 +123,9 @@ impl Config {
         let key = spec.strip_prefix("ctrl+").and_then(|k| {
             let mut chars = k.chars();
             let c = chars.next()?.to_ascii_lowercase();
-            (chars.next().is_none() && (c.is_ascii_lowercase() || "@[\\]^_".contains(c))).then_some(c)
+            // Not the chords that are keys of their own: Esc, Tab, Enter, Backspace.
+            (chars.next().is_none() && (c.is_ascii_lowercase() || "@\\]^_".contains(c)) && !"hijm".contains(c))
+                .then_some(c)
         });
         let c = key.ok_or_else(|| {
             invalid(format!("detach_key {spec:?}: use a ctrl chord like \"ctrl+\\\\\" or \"ctrl+]\""))
@@ -157,7 +159,8 @@ mod tests {
         assert_eq!(Config::default().detach_key().unwrap(), DetachKey { byte: 0x1c, code: 92 });
         assert_eq!(key("ctrl+]").unwrap(), DetachKey { byte: 0x1d, code: 93 });
         assert_eq!(key("ctrl+A").unwrap(), DetachKey { byte: 0x01, code: 97 });
-        for bad in ["alt+x", "ctrl+", "ctrl+ab", "ctrl+1", "x"] {
+        // Esc, Tab, Enter and Backspace are these chords: every arrow key or line would detach.
+        for bad in ["alt+x", "ctrl+", "ctrl+ab", "ctrl+1", "x", "ctrl+[", "ctrl+i", "ctrl+J", "ctrl+m", "ctrl+h"] {
             assert_eq!(key(bad).unwrap_err().kind, "config", "{bad}");
         }
     }
