@@ -129,6 +129,18 @@ fn rows_say_where_a_terminal_lives_else_its_folder_and_no_other_labels() {
 }
 
 #[test]
+fn rows_line_up_by_screen_columns_and_show_no_control_characters() {
+    let wide = json!({"address": "t1", "name": "\u{9879}\u{76ee}", "argv": ["pi"], "cwd": "/a", "state": "live"});
+    let labels = json!({"where": "x\u{1b}]52;c;aGk=\u{7}y"});
+    let sly = json!({"address": "t2", "name": "ab", "argv": ["pi"], "cwd": "/a", "state": "live", "labels": labels});
+    let rows = items(&[wide, sly], false);
+    let agent_at = |i: usize| picker::width(rows[i].rest.split("pi").next().unwrap());
+    assert_eq!(agent_at(0), agent_at(1), "a wide name takes two columns a character");
+    assert!(rows[1].rest.contains("x\u{fffd}]52;c;aGk=\u{fffd}y"), "{:?}", rows[1].rest);
+    assert!(!rows[1].short.contains(char::is_control), "{:?}", rows[1].short);
+}
+
+#[test]
 fn human_folders_follow_the_foreground_but_json_keeps_the_launch_folder() {
     for foreground in [json!({"cwd": "/current/work"}), json!({"cwd": null}), Value::Null] {
         let t = json!({"address": "t1", "argv": ["bash"], "cwd": "/launch/start", "foreground": foreground});

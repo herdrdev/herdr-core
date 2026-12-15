@@ -86,6 +86,9 @@ pub(super) fn place(t: &Value) -> Option<String> {
 /// picker's rows speak for themselves).
 pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
     const TITLES: [&str; 4] = ["NAME", "AGENT", "TEMPLATE", "WHERE"];
+    // A label, an agent's name for itself or a folder can hold anything: its
+    // control characters never reach the screen.
+    let clean = |s: String| s.replace(char::is_control, "\u{fffd}");
     let cells: Vec<[String; 4]> = terminals
         .iter()
         .map(|t| {
@@ -96,10 +99,11 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
                 t["template"].as_str().unwrap_or_default().into(),
                 place,
             ]
+            .map(clean)
         })
         .collect();
     let widths: Vec<usize> = (0..4)
-        .map(|c| match cells.iter().map(|row| row[c].chars().count()).max().unwrap_or(0) {
+        .map(|c| match cells.iter().map(|row| picker::width(&row[c])).max().unwrap_or(0) {
             0 => 0,
             w if header => w.max(TITLES[c].len()),
             w => w,
@@ -109,7 +113,7 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
     let line = |row: &[String], dim: [bool; 4], last: &str| {
         let mut rest = String::new();
         for (c, cell) in row.iter().enumerate().filter(|(c, _)| widths[*c] > 0) {
-            let pad = " ".repeat(widths[c] - cell.chars().count());
+            let pad = " ".repeat(widths[c] - picker::width(cell));
             let (on, off) = if dim[c] { ("\x1b[2m", "\x1b[22m") } else { ("", "") };
             rest.push_str(&format!("{on}{cell}{off}{pad}  "));
         }
@@ -127,7 +131,7 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
     });
     let rows = terminals.iter().zip(cells).map(|(t, row)| {
         let (word, dot) = status(t);
-        let place = place(t).unwrap_or_else(|| format!("{} \u{b7} {}", row[1], row[3]));
+        let place = if place(t).is_some() { row[3].clone() } else { format!("{} \u{b7} {}", row[1], row[3]) };
         let short =
             [row[0].as_str(), &place].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" \u{b7} ");
         picker::Item {
