@@ -14,7 +14,9 @@ use std::str::Bytes;
 
 /// What the login session decides. Programs get it from the user manager as
 /// it is now; a service takes the caller's only when the caller isn't an ssh
-/// login (desktops that don't share theirs with systemd: i3, startx).
+/// login (desktops that don't share theirs with systemd: i3, startx). The
+/// desktop markers after DESKTOP_SESSION are what xdg-open reads to pick its
+/// opener: without KDE_SESSION_VERSION it opens nothing on Plasma 5 and 6.
 pub(super) const SESSION: &[&str] = &[
     "DISPLAY",
     "WAYLAND_DISPLAY",
@@ -27,6 +29,11 @@ pub(super) const SESSION: &[&str] = &[
     "XDG_SESSION_ID",
     "XDG_CURRENT_DESKTOP",
     "DESKTOP_SESSION",
+    "KDE_FULL_SESSION",
+    "KDE_SESSION_VERSION",
+    "GNOME_DESKTOP_SESSION_ID",
+    "MATE_DESKTOP_SESSION_ID",
+    "LXQT_SESSION_CONFIG",
 ];
 
 /// What systemd sets for a service: not a program's business, and a service
