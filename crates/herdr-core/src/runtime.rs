@@ -20,7 +20,7 @@ use tokio::sync::{Notify, oneshot};
 mod holder_log;
 mod holders;
 mod persistence;
-use persistence::RegistryWriter;
+use persistence::StateWriter;
 
 pub struct Core {
     pub info: CoreInfo,
@@ -47,13 +47,15 @@ pub struct Core {
     dirty: std::sync::atomic::AtomicBool,
     save_due: Notify,
     pub(crate) image_due: Notify,
-    registry_writer: RegistryWriter,
+    registry_writer: StateWriter,
+    docs_writer: StateWriter,
 }
 
 #[derive(Default)]
 pub struct State {
     pub reg: Registry,
-    pub docs: std::collections::BTreeMap<String, crate::api::DocGetResult>,
+    /// Shared so a save snapshots them under the lock without copying values.
+    pub docs: std::collections::BTreeMap<String, Arc<crate::api::DocGetResult>>,
     pub screens: HashMap<u32, Screen>,
     pub relays: HashMap<u32, Relay>,
     /// One deadline per terminal; image streams replace it instead of spawning timers.
@@ -228,13 +230,14 @@ impl Core {
         let mut reg: Registry = read_state(&paths.state.join("terminals.json"))?;
         crate::resume::prepare_state(&paths.state, &mut reg);
         let docs_path = paths.state.join("docs.json");
-        let docs = read_state(&docs_path).unwrap_or_else(|e| {
-            let _ = writeln!(io::stderr(), "core: cannot load documents, starting empty: {e}");
-            if let Err(e) = std::fs::rename(&docs_path, paths.state.join("docs.json.bad")) {
-                let _ = writeln!(io::stderr(), "core: cannot quarantine documents: {e}");
-            }
-            Default::default()
-        });
+        let docs: std::collections::BTreeMap<String, crate::api::DocGetResult> =
+            read_state(&docs_path).unwrap_or_else(|e| {
+                let _ = writeln!(io::stderr(), "core: cannot load documents, starting empty: {e}");
+                if let Err(e) = std::fs::rename(&docs_path, paths.state.join("docs.json.bad")) {
+                    let _ = writeln!(io::stderr(), "core: cannot quarantine documents: {e}");
+                }
+                Default::default()
+            });
         std::fs::create_dir_all(paths.state.join("screens"))?;
         let mut machines: Vec<crate::machines::Machine> = read_state(&paths.state.join("machines.json"))?;
         machines.retain(|machine| !machine.is_network());
@@ -249,9 +252,16 @@ impl Core {
             started: Instant::now(),
             stop: Notify::new(),
             restart: Default::default(),
-            registry_writer: RegistryWriter::new(paths.state.join("terminals.json"))?,
+            registry_writer: StateWriter::new(paths.state.join("terminals.json"))?,
+            docs_writer: StateWriter::new(docs_path)?,
             paths,
-            state: Mutex::new(State { reg, docs, machines, peers, ..Default::default() }),
+            state: Mutex::new(State {
+                reg,
+                docs: docs.into_iter().map(|(name, doc)| (name, Arc::new(doc))).collect(),
+                machines,
+                peers,
+                ..Default::default()
+            }),
             changed: Notify::new(),
             jobs,
             jobs_rx: Mutex::new(Some(jobs_rx)),
@@ -297,8 +307,27 @@ impl Core {
 
     pub fn save(&self, st: &State) {
         self.dirty.store(false, std::sync::atomic::Ordering::SeqCst);
-        let bytes = serde_json::to_vec(&st.reg).expect("registry serializes");
-        self.registry_writer.save(bytes);
+        let reg = st.reg.clone();
+        self.registry_writer.save(move || serde_json::to_vec(&reg).expect("registry serializes"));
+    }
+
+    /// Queue the documents for disk; `flush_docs` waits for them without the lock.
+    pub fn save_docs(&self, st: &State) {
+        let docs = st.docs.clone();
+        self.docs_writer.save(move || {
+            let docs: std::collections::BTreeMap<_, _> = docs.iter().map(|(name, doc)| (name, &**doc)).collect();
+            serde_json::to_vec(&docs).expect("documents serialize")
+        });
+    }
+
+    pub async fn flush_docs(&self) -> Result<(), crate::rpc::RpcError> {
+        Self::wait_for_writer(&self.docs_writer).await?.map_err(|e| {
+            crate::rpc::RpcError::new(
+                "unavailable",
+                format!("cannot save documents: {e}; the change is applied and saving is retried"),
+                "check the disk before retrying",
+            )
+        })
     }
 
     /// Acknowledged mutations wait here without holding the state lock or blocking the executor.
@@ -320,10 +349,14 @@ impl Core {
     }
 
     async fn wait_for_save(&self) -> Result<io::Result<()>, crate::rpc::RpcError> {
-        tokio::time::timeout(Duration::from_secs(10), self.registry_writer.flush()).await.map_err(|_| {
+        Self::wait_for_writer(&self.registry_writer).await
+    }
+
+    async fn wait_for_writer(writer: &StateWriter) -> Result<io::Result<()>, crate::rpc::RpcError> {
+        tokio::time::timeout(Duration::from_secs(10), writer.flush()).await.map_err(|_| {
             crate::rpc::RpcError::new(
                 "unavailable",
-                "registry persistence timed out; the operation may already have completed",
+                "state persistence timed out; the operation may already have completed",
                 "check the terminal and disk before retrying",
             )
         })

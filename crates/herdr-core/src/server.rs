@@ -135,13 +135,16 @@ pub fn serve() -> io::Result<()> {
     })
 }
 
-/// Finish queued registry work before the runtime cancels its tasks (which still own Core).
+/// Finish queued registry and document work before the runtime cancels its tasks (which still own Core).
 pub(crate) async fn finish(core: &Core) -> io::Result<()> {
     if core.restart.load(std::sync::atomic::Ordering::SeqCst) {
         core.handover().await?;
     }
     if let Err(e) = core.flush_saved().await {
         let _ = writeln!(io::stderr(), "core: final registry flush failed: {}", e.message);
+    }
+    if let Err(e) = core.flush_docs().await {
+        let _ = writeln!(io::stderr(), "core: final documents flush failed: {}", e.message);
     }
     Ok(())
 }
