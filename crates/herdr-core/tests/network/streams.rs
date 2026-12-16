@@ -58,8 +58,8 @@ fn streams_share_a_live_terminal_line() {
     assert_eq!(args.stdout, b"--literal value");
     let pwd = a.hc(&["stream", "--on", "box-b", "--cwd", "state", "pwd"]);
     assert_eq!(
-        String::from_utf8_lossy(&pwd.stdout).trim(),
-        b.root.join("state").canonicalize().unwrap().to_string_lossy()
+        std::path::Path::new(String::from_utf8_lossy(&pwd.stdout).trim()).canonicalize().unwrap(),
+        b.root.join("state").canonicalize().unwrap()
     );
     let t = common::run(&a, &["--on", "box-b", "cat"]);
     let mut viewer = common::framed::Viewer::attach(&a, &t, 80, 24, json!({}));
