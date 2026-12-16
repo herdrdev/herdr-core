@@ -483,6 +483,61 @@ fn a_machine_reached_through_any_command_works_like_one_over_ssh() {
     s.json(&["machine", "rm", "box"]);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_connection_command_that_exits_early_is_reaped_while_its_line_lasts() {
+    let rohan = Session::new();
+    let s = Session::new();
+    let (_, command) = fake_ssh(&s, &[("rohan", &rohan)]);
+    // The command hands the line to a process of its own and exits at once
+    // (fd 3: a background job's stdin would be /dev/null).
+    let via = format!("exec 3<&0; f() {{ {command} rohan \"$@\" <&3 3<&- & }}; f");
+    s.json(&["machine", "add", "--via", &via, "--name", "box", "--temp"]);
+    let core = s.json(&["server", "status"])["pid"].as_i64().unwrap();
+    let zombies = || {
+        let list = format!("/proc/{core}/task/{core}/children");
+        let children = std::fs::read_to_string(&list).unwrap_or_else(|e| panic!("cannot read {list}: {e}"));
+        children
+            .split_whitespace()
+            .filter(|pid| {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z')
+            })
+            .count()
+    };
+    wait_until("connected", || s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(zombies(), 0, "the core reaps the command it started");
+    s.json(&["machine", "rm", "box"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn removing_a_machine_ends_its_connection_command() {
+    let rohan = Session::new();
+    let s = Session::new();
+    let (_, command) = fake_ssh(&s, &[("rohan", &rohan)]);
+    let pids = s.root.join("via-pids");
+    let linger = s.root.join("linger");
+    // Once told to, the command outlives its line, like a wrapper that tidies up after its transport.
+    let via = format!(
+        "f() {{ echo $$ >> '{}'; {command} rohan \"$@\"; r=$?; [ -e '{}' ] && exec sleep 30; exit $r; }}; f",
+        pids.display(),
+        linger.display()
+    );
+    s.json(&["machine", "add", "--via", &via, "--name", "box", "--temp"]);
+    wait_until("connected", || s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
+    std::fs::write(&linger, "").unwrap();
+    s.json(&["machine", "rm", "box"]);
+    let started = std::fs::read_to_string(&pids).unwrap();
+    for pid in started.split_whitespace() {
+        wait_until("the connection command ended", || {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            stat.is_empty() || stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z')
+        });
+    }
+}
+
 #[test]
 fn a_login_banner_does_not_get_in_the_way() {
     let rohan = Session::new();

@@ -504,6 +504,13 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     }
     core.changed.notify_waiters();
     tokio::spawn(reattach(core.clone(), m.clone(), line.clone()));
+    // Waited on while the line lasts: a connection command may hand the line
+    // to a process of its own and exit, and an exit nobody waits for stays a zombie.
+    // The set aborts the wait when dropped, so a removed machine's command is killed too.
+    let mut reaper = tokio::task::JoinSet::new();
+    if let Some(mut child) = d.child.take() {
+        reaper.spawn(async move { child.wait().await });
+    }
     let network = d.network.is_some();
     let refresh = refresh_status(core, m, &line, Duration::from_secs(if network { 300 } else { 3 }));
     tokio::pin!(refresh);
@@ -676,10 +683,9 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
         });
     }
     // Killed, not waited for: a Mac core once never heard the old ssh had
-    // died and stayed "connecting" for good. It is reaped in the background.
-    if let Some(mut child) = d.child {
-        let _ = child.start_kill();
-    }
+    // died and stayed "connecting" for good. Dropping it kills it, and it is
+    // reaped in the background.
+    reaper.abort_all();
     if let Some(peer) = &d.network {
         peer.finish();
     }
