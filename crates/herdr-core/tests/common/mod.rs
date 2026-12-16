@@ -6,7 +6,7 @@ pub mod holder;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -248,6 +248,30 @@ fn procs_with(needle: &str) -> Vec<i32> {
         .collect()
 }
 
+/// The tools the remote install and probe scripts need. A private folder keeps
+/// `/usr/bin` and `/bin` off fake-host PATH, so a system `herdr-core` cannot
+/// answer a probe or shadow the binary that a test installs.
+const FAKE_TOOLS: &[&str] =
+    &["sh", "uname", "id", "mkdir", "mktemp", "rm", "head", "wc", "tar", "readlink", "chmod", "mv", "ln"];
+
+fn fake_tools(root: &Path) -> PathBuf {
+    let dir = root.join("fake-tools");
+    std::fs::create_dir_all(&dir).unwrap();
+    for tool in FAKE_TOOLS {
+        let link = dir.join(tool);
+        if link.exists() {
+            continue;
+        }
+        let source = ["/bin", "/usr/bin"]
+            .iter()
+            .map(|base| Path::new(base).join(tool))
+            .find(|path| path.exists())
+            .unwrap_or_else(|| panic!("fake ssh needs {tool}"));
+        std::os::unix::fs::symlink(source, &link).unwrap();
+    }
+    dir
+}
+
 /// The env that points `local`'s core at a fake `ssh`: a target containing a host's name
 /// runs the remote command as that session's machine would (its own HOME and
 /// XDG dirs, `herdr-core` on PATH, nothing else from here); `nohc` is a
@@ -257,13 +281,22 @@ fn procs_with(needle: &str) -> Vec<i32> {
 /// `<local root>/down` exists, nothing can be reached. HC_TEST_SSH_DELAY
 /// (seconds) makes every login take that long, like a real one.
 pub fn fake_ssh(local: &Session, hosts: &[(&str, &Session)]) -> (String, String) {
+    let tools = fake_tools(&local.root);
+    let nohc = local.root.join("nohc");
+    for dir in ["home", "bin", "run", "state", "config"] {
+        std::fs::create_dir_all(nohc.join(dir)).unwrap();
+    }
+    let sh = nohc.join("bin/sh");
+    if !sh.exists() {
+        std::os::unix::fs::symlink("/bin/sh", sh).unwrap();
+    }
     let mut cases = String::new();
     for (host, s) in hosts {
         let r = s.root.display();
         // `<root>/fakebin` first: a test can give a machine its own `uname`.
-        let bin_dir = format!("{r}/fakebin:{}", s.bin.parent().unwrap().display());
+        let bin_dir = format!("{r}/fakebin:{}:{}", s.bin.parent().unwrap().display(), tools.display());
         cases.push_str(&format!(
-            "  *{host}*) exec env -i HOME={r} PATH={bin_dir}:/usr/bin:/bin HC_SESSION=test HC_TEST_ISOLATED=1 HC_SETTLE_MS=0 \
+            "  *{host}*) exec env -i HOME={r} PATH={bin_dir} HC_SESSION=test HC_TEST_ISOLATED=1 HC_SETTLE_MS=0 \
              XDG_RUNTIME_DIR={r}/run XDG_STATE_HOME={r}/state XDG_CONFIG_HOME={r}/config sh -c \"$*\" ;;\n"
         ));
     }
@@ -272,9 +305,11 @@ pub fn fake_ssh(local: &Session, hosts: &[(&str, &Session)]) -> (String, String)
          [ -e {root}/down ] && {{ echo \"ssh: connect to host $target port 22: Connection refused\" >&2; exit 255; }}\ncase \"$target\" in otp-*)\n  \
          if [ \"$*\" = exit ]; then printf 'Verification code: '; read c; [ \"$c\" = 123456 ] || exit 255; touch $ok; exit 0; fi\n  \
          [ -e $ok ] || {{ echo \"$target: Permission denied (keyboard-interactive).\" >&2; exit 255; }} ;;\nesac\n\
-         case \"$target\" in noisy-*) echo 'Welcome to rohan!' ;; esac\ncase \"$target\" in\n{cases}  *nohc*) exec env -i HOME=/nonexistent PATH=/usr/bin:/bin sh -c \"$*\" ;;\n  \
+         case \"$target\" in noisy-*) echo 'Welcome to rohan!' ;; esac\ncase \"$target\" in\n{cases}  *nohc*) exec env -i HOME={nohc}/home PATH={nohc}/bin HC_SESSION=test HC_TEST_ISOLATED=1 HC_SETTLE_MS=0 \
+         XDG_RUNTIME_DIR={nohc}/run XDG_STATE_HOME={nohc}/state XDG_CONFIG_HOME={nohc}/config sh -c \"$*\" ;;\n  \
          *) echo \"ssh: Could not resolve hostname $target: Name or service not known\" >&2; exit 255 ;;\nesac\n",
-        root = local.root.display()
+        root = local.root.display(),
+        nohc = nohc.display()
     );
     let path = local.root.join("fake-ssh");
     std::fs::write(&path, script).unwrap();
