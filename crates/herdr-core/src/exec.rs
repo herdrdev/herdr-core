@@ -213,11 +213,16 @@ pub async fn run(core: &Arc<Core>, p: ExecParams, from_afar: bool) -> Result<Exe
     if core.lock().stopping {
         return Err(RpcError::new("unavailable", "the core stopped during the exec", ""));
     }
+    // Encoding 8 MB takes about 15 ms: not on the thread that serves every connection.
+    let (stdout, stderr) =
+        tokio::task::spawn_blocking(move || (crate::put::encode(&stdout), crate::put::encode(&stderr)))
+            .await
+            .map_err(|e| RpcError::internal(e.to_string()))?;
     Ok(ExecResult {
         code: status.and_then(|s| s.code()),
         signal: status.as_ref().and_then(crate::platform::exit_signal),
-        stdout: crate::put::encode(&stdout),
-        stderr: crate::put::encode(&stderr),
+        stdout,
+        stderr,
         truncated: cut_out || cut_err,
         timed_out,
         ms: started.elapsed().as_millis() as u64,
