@@ -1,4 +1,4 @@
-Source: https://raw.githubusercontent.com/n0-computer/iroh/ea3bbb6ab41fa23816d7f9e3220ab77d444435b2/LICENSE-MIT
+Source: https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-MIT
 
 Copyright 2025 N0, INC.
 

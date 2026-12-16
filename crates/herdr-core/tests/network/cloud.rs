@@ -10,7 +10,9 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode, header};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use iroh::{EndpointId, SecretKey, Signature};
-use iroh_relay::server::http_server::{BytesBody, Handlers, RelayService};
+use iroh_relay::http::ProtocolVersion;
+use iroh_relay::server::RelayUrls;
+use iroh_relay::server::http_server::{BytesBody, RelayService};
 use iroh_relay::server::streams::MaybeTlsStream;
 use iroh_relay::server::{Access, AccessControl, ClientRequest, ConnectionId, Metrics};
 use serde::{Deserialize, Serialize};
@@ -106,14 +108,15 @@ impl HostedRelay {
         let (addr, relay, task) = handle.block_on(async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let relay = RelayService::new(
-                Handlers::default(),
-                Default::default(),
-                None,
-                iroh_relay::KeyCache::new(1024),
-                access,
-                Arc::new(Metrics::default()),
-            );
+            let relay_urls = RelayUrls::new([format!("http://{addr}").parse().unwrap()]).unwrap();
+            let relay = RelayService::builder()
+                .key_cache(iroh_relay::KeyCache::new(1024))
+                .access(access)
+                .metrics(Arc::new(Metrics::default()))
+                .relay_urls(relay_urls)
+                .min_protocol_version(ProtocolVersion::V3)
+                .build()
+                .unwrap();
             let accept_relay = relay.clone();
             let task = tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
