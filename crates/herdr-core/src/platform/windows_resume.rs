@@ -172,7 +172,7 @@ pub(crate) fn resume_shell(shell: &[String], helper: &Path, file: &Path, first: 
     Some(argv)
 }
 
-pub(crate) fn run_resume(argv: &[String], cwd: &str) -> io::Result<i32> {
+pub(crate) fn run_resume(argv: &[String], _cwd: &str) -> io::Result<i32> {
     let path = std::env::var("PATH").unwrap_or_default();
     let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
     let path = super::windows::resolve(&argv[0], &path, &exts).ok_or(io::ErrorKind::NotFound)?;
@@ -183,7 +183,7 @@ pub(crate) fn run_resume(argv: &[String], cwd: &str) -> io::Result<i32> {
         // Command quotes the script path, but cmd.exe still expands percent expressions there.
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    wait_for_program(std::process::Command::new(path).args(&argv[1..]).env("PWD", cwd))
+    wait_for_program(std::process::Command::new(path).args(&argv[1..]))
 }
 
 fn wait_for_program(command: &mut std::process::Command) -> io::Result<i32> {

@@ -74,7 +74,7 @@ fn program(p: &ExecParams) -> Result<Vec<String>, RpcError> {
 }
 
 /// The core's environment without hc's own marks, plus `extra`, plus its
-/// token; `PWD` is its folder as the caller named it (as for terminals).
+/// token; on Unix, `PWD` is its folder as the caller named it (as for terminals).
 fn env(
     base: BTreeMap<String, String>,
     extra: BTreeMap<String, String>,
@@ -89,8 +89,9 @@ fn env(
     if let Some(lang) = crate::locale::for_programs(&env) {
         env.insert("LANG".into(), lang);
     }
-    env.insert("PWD".into(), cwd.into());
-    env.extend(extra);
+    crate::platform::drop_inherited_pwd(&mut env);
+    crate::platform::set_cwd_env(&mut env, cwd);
+    crate::platform::merge_env(&mut env, extra);
     env.retain(|key, _| !crate::platform::resume_env(key.as_ref()));
     env.insert(crate::sweep::VAR.into(), token.into());
     env
@@ -329,5 +330,23 @@ impl Drop for Tree {
             self.group.end();
             std::thread::spawn(ender);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_env_handles_pwd_per_platform() {
+        let base = BTreeMap::from([("PWD".into(), "/ambient".into()), ("pwd".into(), "/lower".into())]);
+        let env = super::env(base.clone(), BTreeMap::new(), "tok", "/launch");
+        if cfg!(windows) {
+            assert!(!env.keys().any(|key| key.eq_ignore_ascii_case("PWD")), "{env:?}");
+        } else {
+            assert_eq!(env.get("PWD").map(String::as_str), Some("/launch"));
+        }
+        let explicit = super::env(base, BTreeMap::from([("PWD".into(), "/explicit".into())]), "tok", "/launch");
+        assert_eq!(explicit.get("PWD").map(String::as_str), Some("/explicit"));
     }
 }

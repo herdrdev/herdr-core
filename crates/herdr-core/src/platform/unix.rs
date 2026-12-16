@@ -109,6 +109,13 @@ pub fn merge_env(
     env.extend(extra);
 }
 
+/// Sets `PWD` to the requested spelling (preserving symlinks); Unix shells update it on `cd`.
+pub(crate) fn set_cwd_env(env: &mut std::collections::BTreeMap<String, String>, cwd: &str) {
+    env.insert("PWD".into(), cwd.into());
+}
+
+pub(crate) fn drop_inherited_pwd(_env: &mut std::collections::BTreeMap<String, String>) {}
+
 // --- Files -----------------------------------------------------------------
 
 /// Default homes for state and config (XDG_STATE_HOME / XDG_CONFIG_HOME win).
