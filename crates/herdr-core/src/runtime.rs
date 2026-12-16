@@ -68,8 +68,8 @@ pub struct State {
     pub output_watch: HashMap<u32, Vec<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
     /// The turn of each caller's last send to a terminal, until a bare wait reports it.
     pub last_send: HashMap<(String, u32), u64>,
-    /// Waits in progress by (caller, terminal): a parent waiting needs no note.
-    pub waiting: HashMap<(String, u32), usize>,
+    /// Waits in progress by (caller, terminal), or None for all its current and future children.
+    pub waiting: HashMap<(String, Option<u32>), usize>,
     /// Waited runs holding their `--rm` terminal through output collection.
     pub waited_removals: HashSet<u32>,
     /// A message was typed into this agent while it worked (so it sits in its
@@ -136,6 +136,11 @@ pub struct Link {
 }
 
 impl State {
+    pub fn waiting_for(&self, caller: &str, id: u32) -> bool {
+        self.waiting.contains_key(&(caller.to_string(), Some(id)))
+            || self.waiting.contains_key(&(caller.to_string(), None))
+    }
+
     /// The holder that runs terminal `id`.
     pub fn link(&self, id: u32) -> Option<&Link> {
         let instance = self.reg.terminals.get(&id)?.holder.as_deref()?;
@@ -415,7 +420,7 @@ impl Core {
             !t.is_live()
                 && t.rm
                 && !st.waited_removals.contains(&id)
-                && !t.parent.as_ref().is_some_and(|p| st.waiting.contains_key(&(p.clone(), id)))
+                && !t.parent.as_ref().is_some_and(|p| st.waiting_for(p, id))
         });
         if rm {
             self.remove(st, id);

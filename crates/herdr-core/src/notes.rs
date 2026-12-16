@@ -18,7 +18,7 @@ pub enum Job {
     NotesAfar(String),
 }
 
-fn parent_id(t: &Terminal) -> Option<u32> {
+pub(crate) fn parent_id(t: &Terminal) -> Option<u32> {
     t.parent.as_deref().and_then(parse_id)
 }
 
@@ -28,6 +28,17 @@ fn says(t: &Terminal, word: &str) -> bool {
 
 fn blocked(t: &Terminal) -> bool {
     says(t, "blocked")
+}
+
+/// Moves `t` under `parent`. Earlier healthy turns belong to the old parent;
+/// only news it never saw that is stuck or an exit follows.
+pub(crate) fn rehome(t: &mut Terminal, parent: String) {
+    t.parent = Some(parent);
+    t.told_parent = false;
+    t.seen_ms = None;
+    if t.is_live() && !stuck(t) {
+        t.seen = t.news;
+    }
 }
 
 /// Blocked or errored: stuck in a way it can't report itself.
@@ -223,7 +234,7 @@ impl Core {
             .values()
             .filter(|t| t.parent.as_deref() == Some(address.as_str()) && t.notify)
             .filter(|t| t.news > t.seen.max(t.noted) && (stuck(t) || !t.is_live()))
-            .filter(|t| !st.waited_removals.contains(&t.id()) && !st.waiting.contains_key(&(address.clone(), t.id())))
+            .filter(|t| !st.waited_removals.contains(&t.id()) && !st.waiting_for(&address, t.id()))
             .map(Terminal::id)
             .collect()
     }

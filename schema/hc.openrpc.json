@@ -1,6 +1,21 @@
 {
   "components": {
     "schemas": {
+      "AdoptResult": {
+        "properties": {
+          "terminals": {
+            "description": "The named terminals with their new parent.",
+            "items": {
+              "$ref": "#/components/schemas/Terminal"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "terminals"
+        ],
+        "type": "object"
+      },
       "AttachResult": {
         "properties": {
           "automatic_input": {
@@ -1420,7 +1435,7 @@
           },
           "parent": {
             "default": null,
-            "description": "The terminal that started it (`t3`), set once at start.",
+            "description": "Its current parent (`t3`), initially the terminal that started it; changed by `hc adopt`.",
             "type": [
               "string",
               "null"
@@ -1901,7 +1916,7 @@
           },
           "parent": {
             "default": null,
-            "description": "The terminal that started it (`t3`), set once at start.",
+            "description": "Its current parent (`t3`), initially the terminal that started it; changed by `hc adopt`.",
             "type": [
               "string",
               "null"
@@ -3174,6 +3189,99 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/Terminal"
+        }
+      }
+    },
+    {
+      "description": "Move local terminals under a new live parent (default: the caller), even if their old parent finished. Refuses a cycle or an unknown terminal without moving any. Each keeps its lifetime and notify choices. Blocked, error or exit news the old parent never saw goes to the new one; earlier healthy turns do not.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_target"
+          },
+          "message": "needs_target"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "finished"
+          },
+          "message": "finished"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.adopt",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling (HC_TERMINAL_ID inside a terminal).",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "description": "Who is calling (HC_TERMINAL_ID inside a terminal).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "New live parent (default: the calling terminal). Refused if it is one of them or under one.",
+          "name": "parent",
+          "required": false,
+          "schema": {
+            "description": "New live parent (default: the calling terminal). Refused if it is one of them or under one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Terminals to move (addresses or names), live or finished. Local terminals only.",
+          "name": "terminals",
+          "required": true,
+          "schema": {
+            "description": "Terminals to move (addresses or names), live or finished. Local terminals only.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AdoptResult"
         }
       }
     },
@@ -5171,7 +5279,7 @@
       }
     },
     {
-      "description": "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
+      "description": "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, parent, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
       "errors": [
         {
           "code": -32000,

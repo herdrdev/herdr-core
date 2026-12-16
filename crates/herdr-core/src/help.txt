@@ -8,6 +8,7 @@ Terminals
   ls                          list live terminals (--all: finished too)
                               --table prints a table even when piped
   get <t>                     show one terminal
+  adopt <t>...                move terminals under you (--parent <t>: under it)
   attach [t]                  put this terminal on it (ctrl+\ detaches)
   read <t>                    print its screen and history
   kill <t>                    end its program

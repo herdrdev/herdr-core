@@ -51,6 +51,8 @@ enum Cmd {
     },
     /// Show one terminal.
     Get(TerminalParams),
+    /// Move local terminals under a new parent.
+    Adopt(crate::api::AdoptParams),
     /// End a terminal's program (hangup, then escalate).
     Kill(TerminalParams),
     /// Remove a finished terminal.
@@ -479,6 +481,11 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             let human = describe(&r);
             Out { json: r, human }
         }
+        Cmd::Adopt(mut p) => {
+            p.caller = Some(caller());
+            let r = call("terminal.adopt", to(&p))?;
+            Out { human: table(&r), json: r }
+        }
         Cmd::Kill(mut p) => {
             (p.terminal, p.caller) = (pick(p.terminal)?, Some(caller()));
             let r = call("terminal.kill", to(&p))?;
@@ -849,6 +856,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("run", "terminal.run"),
     ("ls", "terminal.list"),
     ("get", "terminal.get"),
+    ("adopt", "terminal.adopt"),
     ("kill", "terminal.kill"),
     ("rm", "terminal.rm"),
     ("label", "terminal.label"),
