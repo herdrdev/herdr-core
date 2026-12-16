@@ -148,7 +148,7 @@ Read, write or edit a file here or on a machine: an agent's hands there
 Usage: hc file [OPTIONS] <COMMAND>
 
 Commands:
-  read   Print a text file, or lines of it (--offset, --limit)
+  read   Print text or lines (--offset, --limit), or raw bytes (--binary)
   write  Write what is piped in as the file, making missing folders
   edit   Replace exact text found once (--old X --new Y, repeatable); all or none
   help   Print this message or the help of the given subcommand(s)
@@ -180,7 +180,7 @@ Options:
 ## hc file read
 
 ```text
-Print a text file, or lines of it (--offset, --limit)
+Print text or lines (--offset, --limit), or raw bytes (--binary)
 
 Usage: hc file read [OPTIONS] <PATH>
 
@@ -191,6 +191,7 @@ Options:
       --json             JSON output even in a terminal
       --on <MACHINE>     On another machine (see `hc machine ls`)
       --cwd <CWD>        Where a relative path starts (default: where hc runs; through the API, the core's; with --on, that machine's home)
+      --binary           Read raw bytes, up to 8 MB (JSON: base64 in `data`). No line options
       --offset <OFFSET>  The first line to give, from 1
       --limit <LIMIT>    At most this many lines (default: all, up to 8 MB)
   -h, --help             Print help

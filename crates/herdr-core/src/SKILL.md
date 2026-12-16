@@ -109,6 +109,13 @@ hc exec --on vps git status             # short command, exact output
 hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
 ```
 
+`file read` defaults to UTF-8 text. For PNGs or other bytes, use
+`hc file read --binary --on vps /srv/app/image.png > image.png` (up to 8 MB;
+larger files fail, and line options are invalid). `--json` returns base64 in
+`data`. This needs a supporting core on the file's machine. With an older core,
+use `hc exec --on vps cat /srv/app/image.png > image.png`; check its exit code
+and stderr for errors or the 8 MB output-cap warning.
+
 ## Clean up and stay safe
 
 - Kill and remove only terminals you started, once you have their results.

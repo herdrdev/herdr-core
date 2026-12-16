@@ -5,7 +5,7 @@ use crate::api::{Edit, FileAt, FileEditParams, FileReadParams, FileWriteParams};
 
 #[derive(Subcommand)]
 pub(super) enum FileCmd {
-    /// Print a text file, or lines of it (--offset, --limit).
+    /// Print text or lines (--offset, --limit), or raw bytes (--binary).
     Read(FileReadParams),
     /// Write what is piped in as the file, making missing folders.
     Write(FileWriteParams),
@@ -43,8 +43,25 @@ pub(super) fn file(
         FileCmd::Read(mut p) => {
             here_unless_on(&mut p.at);
             let r = call("file.read", to(&p))?;
+            let bytes = if p.binary {
+                let data = r["data"].as_str().ok_or_else(|| {
+                    RpcError::new(
+                        "needs_update",
+                        "this core does not support binary file reads",
+                        "use a core with file read --binary",
+                    )
+                })?;
+                Some(crate::put::decode(data).ok_or_else(|| RpcError::internal("file.read returned invalid base64"))?)
+            } else {
+                None
+            };
             if asked {
                 return Ok(Some(Out { json: r, human: String::new() }));
+            }
+            if let Some(bytes) = bytes {
+                use std::io::Write;
+                std::io::stdout().write_all(&bytes).map_err(|e| RpcError::internal(e.to_string()))?;
+                return Ok(None);
             }
             // Text, even when piped, as `hc read` does.
             use std::io::Write;

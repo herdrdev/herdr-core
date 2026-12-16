@@ -96,3 +96,35 @@ fn a_write_swaps_the_file_in_whole_and_keeps_what_it_was() {
     let big = s.hc_input(&["--json", "file", "write", "--cwd", &cwd, "big"], &vec![b'x'; (8 << 20) + 1]);
     assert!(String::from_utf8_lossy(&big.stderr).contains("invalid_params"), "8 MB at most");
 }
+
+#[test]
+fn binary_reads_preserve_bytes_here_and_on_a_machine() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    s.json(&["machine", "add", "rohan"]);
+    let here = s.root.display().to_string();
+    let bytes: Vec<u8> = (0..=255).cycle().take(100_000).collect();
+    for (on, home) in [(&["--cwd", &here][..], &s), (&["--on", "rohan"][..], &rohan)] {
+        std::fs::write(home.root.join("binary"), &bytes).unwrap();
+        std::fs::write(home.root.join("empty"), []).unwrap();
+        let read = |args: &[&'static str]| [&["file", "read", "--binary"], on, args].concat();
+        let out = s.hc(&read(&["binary"]));
+        assert!(out.status.success(), "{on:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, bytes, "raw bytes, without a newline");
+        assert!(out.stderr.is_empty());
+        let r = s.json(&read(&["binary"]));
+        assert_eq!(
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, r["data"].as_str().unwrap()).unwrap(),
+            bytes
+        );
+        let empty = s.hc(&read(&["empty"]));
+        assert!(empty.status.success() && empty.stdout.is_empty() && empty.stderr.is_empty());
+        assert_eq!(s.err(&[&["file", "read"], on, &["binary"]].concat()).1["error"]["kind"], "not_text");
+        for option in ["--offset", "--limit"] {
+            assert!(!s.hc(&read(&["binary", option, "1"])).status.success(), "binary has no lines");
+        }
+        std::fs::File::create(home.root.join("large")).unwrap().set_len((8 << 20) + 1).unwrap();
+        assert_eq!(s.err(&read(&["large"])).1["error"]["kind"], "invalid_params", "no silent truncation");
+    }
+}
