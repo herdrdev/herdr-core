@@ -110,6 +110,24 @@ Reverse sends allow at least the default 60-second draft hold.
 A parent configured above 60 seconds can still outwait a child configured below
 that parent's limit and cause its reverse send to time out.
 
+## Run labels
+
+Labels for every terminal `hc run` starts with no parent: from a script,
+over ssh, or with `--no-parent`. A run from inside a terminal is that
+terminal's sub-agent and gets none. In the same config.toml:
+
+```toml
+[run_labels]
+team = "infra"
+project = "{folder}" # the name of the terminal's folder ("home" with --on and no --cwd)
+```
+
+A run's own `--label` with the same key wins; `--label project=` leaves that
+one off. An app that places terminals by label can show plain `hc run`
+terminals this way; the Herdr app, for example, adopts any terminal labeled
+`herdr.space=<id>` (`"herdr.space" = "hc-{folder}"` gives a space per folder).
+Changes apply to the next run.
+
 ## Agents run agents
 
 Give an agent `hc --skill`. It prints the agent docs in one read, including how to delegate, wait, report back, and clean up.
