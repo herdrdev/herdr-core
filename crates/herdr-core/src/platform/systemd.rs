@@ -238,6 +238,7 @@ pub(super) fn service_env(mut env: BTreeMap<String, String>) -> BTreeMap<String,
         valid(k)
             && (!ssh || !SESSION.contains(&k.as_str()))
             && !SERVICE.contains(&k.as_str())
+            && k != "WSL_INTEROP"
             && !super::SSH_LOGIN.contains(&k.as_str())
     });
     env
@@ -667,8 +668,15 @@ mod tests {
             ("BASH_FUNC_f%%", "() { :; }"),
         ]));
         assert_eq!(ssh.keys().collect::<Vec<_>>(), ["HC_SESSION", "PATH"]);
-        let desktop = super::service_env(map(&[("DISPLAY", ":0"), ("PATH", "/usr/bin")]));
+        let desktop = super::service_env(map(&[
+            ("DISPLAY", ":0"),
+            ("PATH", "/usr/bin"),
+            ("WSL_DISTRO_NAME", "Ubuntu"),
+            ("WSL_INTEROP", "/run/WSL/socket"),
+        ]));
         assert!(desktop.contains_key("DISPLAY"), "a desktop that doesn't tell systemd keeps its display");
+        assert_eq!(desktop.get("WSL_DISTRO_NAME").map(String::as_str), Some("Ubuntu"));
+        assert!(!desktop.contains_key("WSL_INTEROP"));
     }
 
     #[test]
