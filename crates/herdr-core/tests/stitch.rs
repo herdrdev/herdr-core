@@ -66,6 +66,19 @@ fn a_full_screen_agent_is_read_whole_and_left_where_it_was() {
 }
 
 #[test]
+fn a_read_past_the_line_cap_is_not_called_complete() {
+    let s = session();
+    // A tall screen: the 1000 lines a read scrolls take a few pages, not a hundred.
+    std::fs::write(s.root.join("config/herdr-core/config.toml"), "headless = \"40x200\"\n").unwrap();
+    let t = app(&s, &["--lines", "1250"]);
+    // Asked for more than a read scrolls while more is above: some is missing.
+    let r = s.json(&["read", &t, "--lines", "2000"]);
+    let text = r["text"].as_str().unwrap();
+    assert_eq!((r["how"].as_str(), r["complete"].as_bool()), (Some("stitched"), Some(false)), "{}", &text[..40]);
+    assert!(text.contains("line 1250") && !text.contains("line 001"), "{}", &text[..40]);
+}
+
+#[test]
 fn a_picture_taller_than_the_screen_is_crossed_and_marked_as_a_gap() {
     let s = session();
     let t = app(&s, &["--lines", "40", "--picture", "30"]);
