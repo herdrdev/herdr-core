@@ -44,6 +44,19 @@ after its reply. Use framed mode for `terminal.attach` and the four upload
 methods `terminal.put_begin`, `terminal.put_chunk`, `terminal.put_finish` and
 `terminal.put_abort`. Other methods work in both modes.
 
+An opted-in Unix destination advertises `ssh_agent_forwarding` in the hello
+reply's features. Its SSH-launched `hc connect` may add `ssh_agent_socket` to
+the first request if it is a framed hello: an absolute, destination-local socket
+path from the bridge's own `SSH_AUTH_SOCK`. The bridge discards any path in that
+request supplied by the caller. The core ignores offers on subsequent requests
+and from Herdr Network peers. Other hello fields and subsequent frames stay
+unchanged. Registration belongs to that connection, ends on disconnect or
+peer silence, and is never saved. Plain clients and old peers
+can still connect without this field. This is not a path on the viewing laptop
+and not an instruction to enable SSH forwarding. See
+[machines](../docs/machines.md#forward-an-ssh-agent-into-persistent-terminals)
+and [security](../docs/security.md#opt-in-forwarded-ssh-agents).
+
 ## Framed mode
 
 Every frame: `[channel u32 LE][kind u8][len u32 LE][payload]`, payload at

@@ -87,6 +87,7 @@ pub fn serve() -> io::Result<()> {
 
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut listener = AsyncListener::serve(bound)?;
+        core.ssh_agent.start()?;
         platform::start_logout_linger();
         crate::restart::discard(&core.paths);
         let kept = core.clone();
@@ -130,6 +131,7 @@ pub fn serve() -> io::Result<()> {
                 }
             }
         }
+        core.ssh_agent.stop();
         platform::remove_endpoint(&socket);
         finish(&core).await
     })
@@ -206,6 +208,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     let mut line = String::new();
     let plain = std::sync::Mutex::new(None);
     let mut ahead = Vec::new(); // what came while an exec ran
+    let mut first = true;
     loop {
         line.clear();
         match ahead.iter().position(|b| *b == b'\n') {
@@ -222,7 +225,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         }
         let handling = handle(&core, None, None, Some(&plain), line.as_bytes());
         // An exec ends when its caller goes away.
-        let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
+        let mut request = serde_json::from_str::<Value>(&line).unwrap_or_default();
         let handled = match request["method"].as_str() {
             Some("machine.exec") => tokio::select! {
                 handled = handling => handled,
@@ -250,6 +253,24 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
                 None => handling.await,
             },
         };
+        // The bridge may already be copying raw bytes after a rejected upgrade.
+        // Only the very first local request can offer a path. Finish before acknowledging it.
+        let framed = if handled.framed {
+            let conn = Conn::default();
+            let mut agent = None;
+            if first && let Some(path) = request["params"]["ssh_agent_socket"].as_str() {
+                match core.ssh_agent.register(&conn, path).await {
+                    Ok(offer) => agent = offer,
+                    Err(error) => {
+                        let _ = writeln!(io::stderr(), "core: cannot register forwarded SSH agent: {error}");
+                    }
+                }
+            }
+            Some((conn, agent))
+        } else {
+            None
+        };
+        first = false;
         let wrote = match &handled.reply {
             Some(reply) => write.write_all(format!("{reply}\n").as_bytes()).await,
             None => Ok(()),
@@ -262,13 +283,14 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         if let Some(sub) = sub {
             return plain_events(&core, sub, read, write).await;
         }
-        if handled.framed {
-            break;
+        if let Some((conn, agent)) = framed {
+            let hello = request["params"].take();
+            return match agent {
+                Some(offer) => framed_connection(core, conn, None, hello, offer.heard.watch(&mut read), write).await,
+                None => framed_connection(core, conn, None, hello, read, write).await,
+            };
         }
     }
-    // Another core dialing in says who it is in its hello.
-    let hello: Value = serde_json::from_str(&line).unwrap_or_default();
-    framed_connection(core, None, hello["params"].clone(), read, write).await
 }
 
 pub(crate) async fn serve_network_peer(
@@ -333,17 +355,18 @@ pub(crate) async fn serve_network_peer(
     if let Some(identity) = verified_identity {
         params["core"] = serde_json::to_value(identity)?;
     }
-    framed_connection(core, Some(peer), params, read, tx).await
+    framed_connection(core, Conn::for_network(), Some(peer), params, read, tx).await
 }
 
 async fn framed_connection(
     core: Arc<Core>,
+    conn: Conn,
     network: Option<&crate::network::Peer>,
     hello: Value,
     mut read: impl tokio::io::AsyncRead + Unpin,
     write: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
 ) -> io::Result<()> {
-    let conn = Arc::new(if network.is_some() { Conn::for_network() } else { Conn::default() });
+    let conn = Arc::new(conn);
     let register = || crate::remote::peer_joined(&core, &conn, &hello);
     if !network.map_or_else(register, |peer| peer.while_trusted(register).unwrap_or(false)) {
         return Ok(());

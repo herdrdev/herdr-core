@@ -18,6 +18,7 @@ mod network;
 mod output;
 mod run;
 mod server;
+mod ssh_agent;
 mod update;
 use file::*;
 use machine::*;
@@ -745,14 +746,16 @@ fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcErro
     Ok(())
 }
 
-/// Copies bytes between stdin/stdout and the core: plain or framed, untouched.
+/// Bridges stdin/stdout and the core; an opted-in SSH bridge augments its framed hello.
 fn connect(paths: &Paths) -> Result<(), RpcError> {
     let stream = crate::platform::connect_for_app(paths)?;
     let mut to_core = stream.try_clone().map_err(|e| RpcError::internal(e.to_string()))?;
+    let agent = ssh_agent::forwarded_socket(paths);
     let owed = std::sync::Arc::new(std::sync::Mutex::new(Owed::default()));
     let input = owed.clone();
     std::thread::spawn(move || {
-        forward(&mut std::io::BufReader::new(&mut *crate::platform::console::stdin()), &mut to_core, &input);
+        let mut stdin = crate::platform::console::stdin();
+        forward(&mut std::io::BufReader::new(&mut *stdin), &mut to_core, &input, agent.as_deref());
         let mut owed = input.lock().unwrap();
         owed.input_done = true;
         // Transports without half-close (Windows pipes, loopback TCP) cannot
@@ -795,7 +798,12 @@ struct Owed {
 }
 
 /// Forwards the caller's input, counting the plain-mode lines the core answers.
-fn forward(from: &mut impl std::io::BufRead, to: &mut impl std::io::Write, owed: &std::sync::Mutex<Owed>) {
+fn forward(
+    from: &mut impl std::io::BufRead,
+    to: &mut impl std::io::Write,
+    owed: &std::sync::Mutex<Owed>,
+    agent: Option<&str>,
+) {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -806,7 +814,7 @@ fn forward(from: &mut impl std::io::BufRead, to: &mut impl std::io::Write, owed:
         if line.last() != Some(&b'\n') {
             line.push(b'\n');
         }
-        let (answered, last) = plain_line(&line);
+        let (answered, last) = plain_line(&mut line, agent);
         {
             let mut owed = owed.lock().unwrap();
             owed.replies += usize::from(answered);
@@ -822,16 +830,26 @@ fn forward(from: &mut impl std::io::BufRead, to: &mut impl std::io::Write, owed:
 }
 
 /// Whether the core answers this plain-mode line, and whether plain mode ends after it.
-fn plain_line(line: &[u8]) -> (bool, bool) {
+fn plain_line(line: &mut Vec<u8>, agent: Option<&str>) -> (bool, bool) {
     let text = String::from_utf8_lossy(line);
     if text.trim().is_empty() {
         return (false, false);
     }
-    let Ok(request) = serde_json::from_str::<Value>(&text) else { return (true, false) };
+    let Ok(mut request) = serde_json::from_str::<Value>(&text) else { return (true, false) };
     let method = request["method"].as_str();
     // A notification (a method, no id) is the one message without a reply.
     let answered = method.is_none() || request.get("id").is_some();
-    let last = method == Some("events.subscribe") || (method == Some("hello") && request["params"]["framed"] == true);
+    let framed = method == Some("hello") && request["params"]["framed"] == true;
+    let last = method == Some("events.subscribe") || framed;
+    // Only the destination bridge knows the local path. Never forward a caller's path.
+    if framed && (agent.is_some() || request["params"].get("ssh_agent_socket").is_some()) {
+        if let Some(path) = agent {
+            request["params"]["ssh_agent_socket"] = path.into();
+        } else if let Some(params) = request["params"].as_object_mut() {
+            params.remove("ssh_agent_socket");
+        }
+        *line = format!("{request}\n").into_bytes();
+    }
     (answered, last)
 }
 

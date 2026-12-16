@@ -14,6 +14,13 @@ mod unix;
 pub use unix::*;
 
 #[cfg(unix)]
+mod ssh_agent;
+#[cfg(windows)]
+#[path = "ssh_agent_windows.rs"]
+mod ssh_agent;
+pub use ssh_agent::SshAgent;
+
+#[cfg(unix)]
 mod unix_resume;
 #[cfg(unix)]
 pub(crate) use unix_resume::*;

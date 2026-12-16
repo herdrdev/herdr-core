@@ -233,6 +233,6 @@ fn connect_counts_the_plain_lines_the_core_answers() {
         (r#"{"id":1,"method":"hello","params":{"framed":true}}"#, true, true),
         (r#"{"id":1,"method":"hello","params":{"framed":false}}"#, true, false),
     ] {
-        assert_eq!(plain_line(format!("{line}\n").as_bytes()), (answered, last), "{line}");
+        assert_eq!(plain_line(&mut format!("{line}\n").into_bytes(), None), (answered, last), "{line}");
     }
 }
