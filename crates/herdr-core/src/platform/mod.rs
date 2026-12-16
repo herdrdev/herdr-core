@@ -379,6 +379,8 @@ pub mod console;
 #[cfg(windows)]
 mod windows_pty;
 #[cfg(windows)]
+pub(crate) use windows_pty::batch_cmd_tail;
+#[cfg(windows)]
 pub use windows_pty::*;
 #[cfg(windows)]
 mod windows_exec;
