@@ -16,6 +16,8 @@ use std::time::Instant;
 #[cfg(test)]
 mod tests;
 
+mod pixels;
+
 /// What a viewer's own terminal looks like, reported by the client.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Default, Debug, PartialEq)]
 pub struct Display {
@@ -240,10 +242,11 @@ impl Core {
                 paint.map(|paint| {
                     let mut paint = paint_state(st, id, paint);
                     paint.extend_from_slice(&out[at..]);
-                    paint
+                    pixels::keep_cells(&paint).into_owned()
                 })
             })
         });
+        let out = pixels::keep_cells(&out);
         let mut behind = Vec::new();
         for (index, v) in st.viewers.get_mut(&id).into_iter().flatten().enumerate().filter(|_| !scrolling) {
             if v.repaint_pending {
@@ -252,9 +255,9 @@ impl Core {
             let bytes = if v.recovering {
                 let Some(paint) = &recovered[v.paint_slot()] else { continue };
                 v.recovering = false;
-                paint
+                &paint[..]
             } else {
-                &out
+                &out[..]
             };
             v.conn.with(|ob| {
                 if !ob.data(v.channel, bytes) {
@@ -356,6 +359,10 @@ impl Core {
 
     pub fn viewer_input(&self, conn: &Arc<Conn>, channel: u32, bytes: &[u8], automatic: bool) {
         let mut st = self.lock();
+        let cell = Self::viewer(&mut st, conn, channel).map(|(id, _, _)| id);
+        let cell = cell.and_then(|id| st.screens.get(&id)).filter(|s| s.dec_mode(1016)).map(|s| s.cell_size());
+        let converted = cell.map(|cell| pixels::to_pixels(bytes, cell));
+        let bytes: &[u8] = converted.as_deref().unwrap_or(bytes);
         let Some((id, index, viewer)) = Self::viewer(&mut st, conn, channel) else { return };
         if viewer.observe || bytes.is_empty() {
             return;
@@ -626,7 +633,7 @@ fn first_paint(st: &State, id: u32, history: usize, size_control: bool) -> Vec<u
     if let Some(continuation) = screen.continuation() {
         paint.extend(continuation);
     }
-    paint
+    pixels::keep_cells(&paint).into_owned()
 }
 
 fn paint_state(st: &State, id: u32, screen: Vec<u8>) -> Vec<u8> {
