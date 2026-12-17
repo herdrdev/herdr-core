@@ -3,6 +3,8 @@ use crate::events::{Filter, Sink};
 use crate::paths::Paths;
 use std::sync::atomic::AtomicBool;
 
+mod peers;
+
 #[tokio::test]
 async fn orphan_notifications_require_the_parent_cores_current_connection() {
     let root = crate::test_tmp().join(format!("hc-orphan-{}", crate::platform::random_hex()));
@@ -24,6 +26,8 @@ async fn orphan_notifications_require_the_parent_cores_current_connection() {
     assert!(orphaned(&core, Some(&parent), &notice).await.is_ok());
     let replacement = Arc::new(Conn::default());
     assert!(peer_joined(&core, &replacement, &json!({"core": {"id": "parent-id", "name": "parent"}})));
+    assert!(from_peer(&core, Some(&parent), json!({"caller":"parent-id/t1"}))["caller"].is_null());
+    tokio::time::timeout(Duration::from_secs(1), parent.end.notified()).await.unwrap();
     assert_eq!(orphaned(&core, Some(&parent), &notice).await.unwrap_err().kind, "denied");
     assert!(orphaned(&core, Some(&replacement), &notice).await.is_ok());
     for conn in [&neighbor, &replacement] {
@@ -849,7 +853,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
     .await;
     let reply = call_reply(&mut rx);
     assert!(reply.get("result").is_some(), "unrestricted send to parent should succeed: {reply}");
-    assert!(core.lock().last_send.contains_key(&("sandbox/t9".to_string(), parent_id)));
+    assert!(core.lock().last_send.contains_key(&(format!("{}/t9", sandbox.id), parent_id)));
 
     mirror_replace(
         &core,
@@ -944,7 +948,7 @@ async fn tell_peer_frames_each_child_note_separately() {
             "peer-1".into(),
             Peer { name: "desk".into(), calls_me: "box".into(), outbox: Vec::new(), network: true },
         );
-        st.peer_lines.insert("peer-1".into(), (1, pline));
+        st.peer_lines.insert("peer-1".into(), (Arc::new(Conn::default()), pline));
         route::tell_peer(&core, &mut st, "desk/t1", &["<hc>note-1</hc>".into(), "<hc>note-2</hc>".into()]);
     }
     let f1 = prx.try_recv().expect("first child note frame");

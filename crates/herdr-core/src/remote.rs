@@ -999,7 +999,7 @@ async fn from_machine(
                 Err(RpcError::new("denied", "remote callbacks cannot use --force", ""))
             } else {
                 if let Some(caller) = params["caller"].as_str() {
-                    params["caller"] = format!("{}/{caller}", m.name).into();
+                    params["caller"] = format!("{}/{caller}", m.id).into();
                 }
                 let call = crate::api::Call { core: &core, conn: None, peer: None, plain: None, can_wait: !restricted };
                 crate::api::dispatch(&call, method, params).await

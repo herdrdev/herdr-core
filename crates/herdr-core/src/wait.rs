@@ -2,13 +2,19 @@
 //! quick flicker counts. Already not working: it returns at once.
 
 use crate::events::{Filter, Sink};
-use crate::runtime::Core;
+use crate::runtime::{Core, State};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Output kept for `output` matching.
 const SEEN_MAX: usize = 64 * 1024;
+
+impl State {
+    pub(crate) fn take_message(&mut self, waiter: u32) -> Option<Option<String>> {
+        self.messages.remove(&waiter).map(|from| from.map(|address| crate::remote::display_address(self, &address)))
+    }
+}
 
 pub struct WaitSpec {
     /// Ends when output produced after the wait started contains this; then
@@ -182,7 +188,7 @@ impl Core {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let Some(from) = waiter.and_then(|w| self.lock().messages.remove(&w)) {
+            if let Some(from) = waiter.and_then(|w| self.lock().take_message(w)) {
                 return WaitResult { from, ..result(false, "message", None) };
             }
             tokio::select! {
