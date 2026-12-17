@@ -499,13 +499,21 @@ impl Core {
     }
 
     /// Paste + Enter, after a person has paused typing. Refuses a blocked
-    /// program (typing would answer its dialog) unless `force`.
-    pub async fn send(&self, id: u32, text: &str, force: bool, only_if: Option<&str>) -> Result<Sent, RpcError> {
-        self.send_message(id, text, force, only_if, false).await
+    /// program (typing would answer its dialog) unless `force`, and a person's
+    /// unsent draft (kind `draft`) when `refuse_draft`.
+    pub async fn send(
+        &self,
+        id: u32,
+        text: &str,
+        force: bool,
+        only_if: Option<&str>,
+        refuse_draft: bool,
+    ) -> Result<Sent, RpcError> {
+        self.send_message(id, text, force, only_if, false, refuse_draft).await
     }
 
     pub(crate) async fn send_first_task(&self, id: u32, text: &str) -> Result<Sent, RpcError> {
-        self.send_message(id, text, false, None, true).await
+        self.send_message(id, text, false, None, true, false).await
     }
 
     async fn send_message(
@@ -515,13 +523,28 @@ impl Core {
         force: bool,
         only_if: Option<&str>,
         first_task: bool,
+        refuse_draft: bool,
     ) -> Result<Sent, RpcError> {
         if let Some(t) = self.lock().reg.terminals.get(&id) {
             t.check_program()?;
         }
+        let draft_refusal = |id: u32, chars: usize| {
+            RpcError::new(
+                "draft",
+                format!("{} has an unsent draft ({chars} characters)", crate::terminals::address(id)),
+                "nothing was typed; send again after the person sends or clears it",
+            )
+        };
+        if refuse_draft && let Some(chars) = self.lock().gates.get(&id).map(|g| g.draft).filter(|&n| n > 0) {
+            return Err(draft_refusal(id, chars));
+        }
         self.settle(id).await?;
         let (status, turn, reported) = self
             .type_in(id, quiet(), true, |st, t| {
+                // A person who began typing while this send waited for quiet.
+                if refuse_draft && let Some(chars) = st.gates.get(&id).map(|g| g.draft).filter(|&n| n > 0) {
+                    return Err(draft_refusal(id, chars));
+                }
                 let word = state_word(t);
                 if word.as_deref() == Some("blocked") && !force {
                     return Err(RpcError::new(
