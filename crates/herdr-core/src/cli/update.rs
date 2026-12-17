@@ -37,7 +37,7 @@ pub(super) fn up_to_date(paths: &Paths, release: &str, human: String) -> Result<
         let status = client::call(&stream, "server.status", json!({}))?;
         if older(&format!("hc {}", status["version"].as_str().unwrap_or_default()), &this) {
             client::call(&stream, "server.restart", json!({}))?;
-            wait_closed(&stream);
+            wait_closed(&stream)?;
             let status = call(paths, "server.status", json!({}))?;
             out.json["restarted"] = true.into();
             out.json["pid"] = status["pid"].clone();
@@ -123,7 +123,7 @@ pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Resu
     let restarted = match client::connect_existing(paths) {
         Some(stream) => {
             client::call(&stream, "server.restart", json!({}))?;
-            wait_closed(&stream);
+            wait_closed(&stream)?;
             true
         }
         None => false,
