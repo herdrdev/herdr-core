@@ -851,6 +851,11 @@ pub fn spawn_pty(
         });
     }
     let child = cmd.spawn()?;
+    #[cfg(target_os = "linux")]
+    {
+        let pid = child.id();
+        let _ = std::thread::Builder::new().spawn(move || super::systemd::own_scope(pid));
+    }
     Ok((Pty { master, stop, _stop_sender: stop_sender, signaled_foreground: AtomicI32::new(0) }, child))
 }
 
