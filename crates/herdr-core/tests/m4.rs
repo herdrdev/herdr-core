@@ -130,6 +130,11 @@ fn a_bad_timeout_is_refused_before_anything_is_typed() {
     assert_eq!(r["error"]["data"]["kind"], "invalid_params", "{r}");
     let r = conn.call(2, "terminal.interrupt", json!({"terminal": t, "timeout": -1}));
     assert_eq!(r["error"]["data"]["kind"], "invalid_params", "{r}");
+    // Finite, but past what a clock can add: refused, not a crashed core.
+    let r = conn.call(3, "terminal.wait", json!({"terminal": t, "output": "never", "timeout": 1e19}));
+    assert_eq!(r["error"]["data"]["kind"], "invalid_params", "{r}");
+    let r = conn.call(4, "terminal.interrupt", json!({"terminal": t, "timeout": 1e19}));
+    assert_eq!(r["error"]["data"]["kind"], "invalid_params", "{r}");
     s.json(&["send", &t, "after"]);
     shows(&s, &t, "got:after");
     assert!(!text(&s, &t).contains("got:hello"), "nothing typed for a refused send");
