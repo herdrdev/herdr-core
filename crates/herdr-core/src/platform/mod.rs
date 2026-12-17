@@ -232,10 +232,15 @@ pub fn daemon_startup() -> bool {
     }
 }
 
-/// A parsed serve may have come from an older updater's direct spawn.
+/// Before serving starts any threads. A parsed serve may have come from an
+/// older updater's direct spawn.
 pub fn prepare_core() {
     #[cfg(target_os = "macos")]
     macos_launchd::prepare_core();
+    #[cfg(windows)]
+    unsafe {
+        std::env::remove_var(OPENSSH_FD_STATE)
+    };
 }
 
 /// Complete the holder's background-app registration before starting threads or terminals.
@@ -412,6 +417,13 @@ pub fn host_shutdown_in_progress() -> bool {
 /// What marks a process as an ssh login's.
 pub const SSH_LOGIN: &[&str] = &["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"];
 
+/// Windows OpenSSH passes its direct child descriptor state in this variable
+/// (w32fd.c). An OpenSSH program further down decodes it as its own and can
+/// hang after the remote command exits, so neither programs nor a restarted
+/// core get it.
+#[cfg(windows)]
+const OPENSSH_FD_STATE: &str = "c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE";
+
 /// This process's environment, without what isn't UTF-8.
 pub fn utf8_vars() -> impl Iterator<Item = (String, String)> {
     std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
@@ -472,6 +484,10 @@ pub(crate) fn restored_environment(
     let discarded = |key: &OsStr| {
         #[cfg(target_os = "macos")]
         if named(key, "XPC_FLAGS") {
+            return true;
+        }
+        #[cfg(windows)]
+        if named(key, OPENSSH_FD_STATE) {
             return true;
         }
         [
