@@ -75,6 +75,8 @@ FOCUS and FACTS as it changes. An active attach, typing, a resize or gaining
 focus claims control of the grid and display facts. Detaching leaves the
 applied grid and display facts in place. If the leader leaves, control stays
 vacant until another viewer claims it. Observers never type or resize.
+A size a program's terminal cannot take leaves the grid unchanged: zero, and on
+Windows a single column, which its ConPTY cannot reflow wide characters into.
 Automatic query answers (including mode 2048 reports, kitty graphics and XTGETTCAP
 replies) use AUTOMATIC_INPUT, not DATA. These replies do not take size/display ownership
 or reset the human quiet period. They follow the same input serialization as DATA.
