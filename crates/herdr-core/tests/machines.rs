@@ -161,6 +161,30 @@ fn localized_windows_shells_connect_to_an_installed_core() {
 }
 
 #[test]
+fn a_shell_error_quoting_the_line_still_tries_the_windows_line() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    let (_, ssh) = fake_ssh(&s, &[("rohan", &rohan)]);
+    let wrapper = s.root.join("broken-shim-ssh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+case "$2" in sh\ *) printf '%s\n' "Shim: Could not create process with command '$2'." >&2; exit 1;; esac
+exec {ssh} rohan '{} connect'
+"#,
+            rohan.bin.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    s.env.push(("HC_SSH".into(), wrapper.display().to_string()));
+    let added = s.json(&["machine", "add", "windows-broken-shim"]);
+    assert_eq!(added["id"], rohan.json(&["server", "status"])["core"]["id"], "{added}");
+    s.json(&["machine", "rm", "windows-broken-shim"]);
+}
+
+#[test]
 fn a_missing_unix_core_does_not_try_the_windows_line() {
     let mut s = Session::new();
     let wrapper = s.root.join("missing-unix-ssh");
