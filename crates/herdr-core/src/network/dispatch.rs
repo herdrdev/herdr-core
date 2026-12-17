@@ -11,13 +11,17 @@ use tokio::task::JoinSet;
 #[derive(Default)]
 struct Current {
     sequence: u64,
-    line: Option<(Peer, CoreInfo)>,
+    line: Option<(Peer, Option<CoreInfo>)>,
 }
 
 impl Current {
-    fn install(&mut self, sequence: u64, peer: &Peer, identity: CoreInfo) -> bool {
-        // An earlier accepted hello may have finished reading later.
-        if sequence <= self.sequence || !peer.trusted() {
+    fn install(&mut self, sequence: u64, peer: &Peer, identity: Option<CoreInfo>) -> bool {
+        // An earlier accepted hello may have finished reading later, and a
+        // concurrent client-only hello must not replace a bound core line.
+        if sequence <= self.sequence
+            || !peer.trusted()
+            || (identity.is_none() && self.line.as_ref().is_some_and(|(_, id)| id.is_some()))
+        {
             return false;
         }
         self.sequence = sequence;
@@ -32,7 +36,7 @@ impl Current {
         if peer.session.as_deref() != Some(session) || !peer.trusted() {
             return None;
         }
-        Some((peer.clone(), id.clone()))
+        Some((peer.clone(), id.clone()?))
     }
 }
 
@@ -58,8 +62,10 @@ impl Header {
     async fn control(mut self, core: Arc<Core>, mut peer: Peer, known: Option<CoreInfo>, current: Arc<Mutex<Current>>) {
         let hello = server::network_hello(&core, &peer, known.as_ref(), self.message, &mut self.tx).await;
         let Ok((params, mut reply, identity)) = hello else { return };
-        peer.session = Some(crate::platform::random_hex());
-        reply["result"]["stream_session"] = serde_json::json!(peer.session);
+        if identity.is_some() {
+            peer.session = Some(crate::platform::random_hex());
+            reply["result"]["stream_session"] = serde_json::json!(peer.session);
+        }
         if !current.lock().unwrap().install(self.sequence, &peer, identity) {
             return;
         }
@@ -100,12 +106,23 @@ impl Network {
             if header.message["stream"] == 1 {
                 let line = header.message["session"].as_str().and_then(|s| current.lock().unwrap().lookup(s));
                 let Some((peer, identity)) = line else {
-                    let _ = header.tx.reset(1u32.into());
+                    tasks.spawn(async move {
+                        let err = crate::rpc::RpcError::new("unavailable", "no stream session", "");
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            stream::line(&mut header.tx, &serde_json::json!({"error": err.to_json()})),
+                        )
+                        .await;
+                        let _ = header.tx.finish();
+                    });
                     continue;
                 };
                 tasks.spawn(stream::serve(core, peer, identity, header.message, header.read, header.tx));
             } else if header.message["method"] == "hello" {
-                let Ok(slot) = controls.clone().try_acquire_owned() else { continue };
+                let Ok(slot) = controls.clone().try_acquire_owned() else {
+                    let _ = header.tx.reset(1u32.into());
+                    continue;
+                };
                 let Ok(peer) = self.keep(conn.clone(), false) else { continue };
                 let known = self.lock_view().peer_cores.get(&conn.remote_id()).cloned();
                 let current = current.clone();

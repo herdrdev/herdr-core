@@ -286,7 +286,7 @@ pub(crate) async fn network_hello(
     identity: Option<&CoreInfo>,
     message: Value,
     tx: &mut iroh::endpoint::SendStream,
-) -> io::Result<(Value, Value, CoreInfo)> {
+) -> io::Result<(Value, Value, Option<CoreInfo>)> {
     let params = message["params"].clone();
     if !peer.trusted() || message["method"] != "hello" || params["framed"] != true {
         return Err(io::Error::other("invalid network hello"));
@@ -299,6 +299,12 @@ pub(crate) async fn network_hello(
     if !handled.framed {
         crate::stream::line(tx, &reply).await?;
         return Err(io::Error::other("network hello rejected"));
+    }
+    if params["core"].is_null() {
+        return match identity {
+            Some(_) => Err(io::Error::other("network hello missing core identity")),
+            None => Ok((params, reply, None)),
+        };
     }
     let incoming: CoreInfo = serde_json::from_value(params["core"].clone())
         .map_err(|_| io::Error::other("invalid network peer core identity"))?;
@@ -324,7 +330,7 @@ pub(crate) async fn network_hello(
     if !crate::network::identity_available(core, &incoming) {
         return Err(io::Error::other("identity unavailable"));
     }
-    Ok((params, reply, incoming))
+    Ok((params, reply, Some(incoming)))
 }
 
 pub(crate) async fn framed_connection(

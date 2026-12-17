@@ -730,12 +730,7 @@ impl Network {
         };
         match tokio::time::timeout(Duration::from_secs(5), result).await {
             Ok(Ok((tx, output, hello))) => {
-                if crate::stream::supports(&hello) {
-                    peer.session = hello["stream_session"]
-                        .as_str()
-                        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                        .map(str::to_owned);
-                }
+                peer.session = stream_session(&hello);
                 Ok(Dialed {
                     child: None,
                     stdin: Box::new(tx),
@@ -793,6 +788,16 @@ pub(super) fn mirror_client_for(mode: &store::NetworkMode) -> io::Result<client:
             client::HttpClient::relay(mirror_url, pin).map_err(io::Error::from)
         }
     }
+}
+
+fn stream_session(hello: &Value) -> Option<String> {
+    if !crate::stream::supports(hello) {
+        return None;
+    }
+    hello["stream_session"]
+        .as_str()
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -862,5 +867,33 @@ mod tests {
             ca_sha256: None,
         };
         assert_eq!(relay_endpoints_for(&self_hosted, &state), state.relays);
+    }
+
+    #[test]
+    fn stream_session_requires_feature_and_valid_session() {
+        let valid = "a".repeat(32);
+        assert_eq!(
+            stream_session(&serde_json::json!({
+                "features": ["network_stream_v1"],
+                "stream_session": valid,
+            })),
+            Some(valid.clone())
+        );
+        assert_eq!(stream_session(&serde_json::json!({"stream_session": valid})), None);
+        assert_eq!(stream_session(&serde_json::json!({"features": ["network_stream_v1"]})), None);
+        assert_eq!(
+            stream_session(&serde_json::json!({
+                "features": ["network_stream_v1"],
+                "stream_session": "too-short",
+            })),
+            None
+        );
+        assert_eq!(
+            stream_session(&serde_json::json!({
+                "features": ["network_stream_v1"],
+                "stream_session": "g".repeat(32),
+            })),
+            None
+        );
     }
 }
