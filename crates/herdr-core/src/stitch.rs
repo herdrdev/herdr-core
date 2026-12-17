@@ -356,7 +356,8 @@ impl Core {
         let core = Arc::clone(self);
         let handle = tokio::spawn(async move {
             let _turn = turn;
-            let result = core.scroll_and_read(id, lines, &cancelled).await;
+            // It scrolls at most FINISHED_LINES; asked for more, the answer says what may be missing.
+            let result = core.scroll_and_read(id, lines.min(crate::api::FINISHED_LINES), &cancelled).await;
             let (held, seq) = guard.finish();
             let capture = result?;
             let answer = capture.answer(lines);
