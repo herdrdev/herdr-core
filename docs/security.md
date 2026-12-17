@@ -80,6 +80,16 @@ State includes terminal records, saved screens and history, machine connections,
 Core and holder logs also live there. Treat the whole directory as private: terminal output and saved screens may contain secrets.
 State is not encrypted by core. Removing state is destructive, not a way to stop running programs safely.
 
+### Copied state
+
+State that shows up under another machine id (`/etc/machine-id` on Linux, the hardware UUID on macOS) counts as a copy: a snapshot or an image.
+Core then gets a new identity and forgets the old machine's terminals, screens and peers. It keeps machine connections and API documents.
+If your host is replaced while your home folder is kept, as in some cloud workspaces, set `keep_identity = true` in config.
+Core then keeps its identity across hosts, kept terminals come back with fresh shells, and machines that added it still reach it.
+Copies of that state can no longer be told apart. The setting applies at the next core start.
+After you turn it off, core takes the current machine id and checks for copies again.
+While the config is invalid, core keeps its identity and state as they are.
+
 ## Updates and signing
 
 ```sh
