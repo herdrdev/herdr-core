@@ -14,6 +14,24 @@ mod unix;
 pub use unix::*;
 
 #[cfg(unix)]
+mod unix_connect_startup;
+#[cfg(unix)]
+pub(crate) use unix_connect_startup::ConnectStartup;
+
+#[cfg(windows)]
+pub(crate) struct ConnectStartup;
+#[cfg(windows)]
+impl ConnectStartup {
+    pub(crate) fn watch() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+}
+#[cfg(windows)]
+impl Drop for ConnectStartup {
+    fn drop(&mut self) {}
+}
+
+#[cfg(unix)]
 mod unix_resume;
 #[cfg(unix)]
 pub(crate) use unix_resume::*;
