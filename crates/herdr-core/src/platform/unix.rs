@@ -996,8 +996,9 @@ pub mod console {
         std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(1) })
     }
 
-    pub fn out(bytes: &[u8]) {
-        let _ = stdout().write_all(bytes);
+    /// False once nobody reads stdout anymore (a closed pipe).
+    pub fn out(bytes: &[u8]) -> bool {
+        !matches!(stdout().write_all(bytes), Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
     }
 
     pub fn window_size() -> (u16, u16) {

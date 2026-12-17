@@ -82,8 +82,9 @@ pub fn stdout() -> std::mem::ManuallyDrop<File> {
     std::mem::ManuallyDrop::new(unsafe { File::from_raw_handle(std(STD_OUTPUT_HANDLE) as RawHandle) })
 }
 
-pub fn out(bytes: &[u8]) {
-    let _ = stdout().write_all(bytes);
+/// False once nobody reads stdout anymore (a closed pipe).
+pub fn out(bytes: &[u8]) -> bool {
+    !matches!(stdout().write_all(bytes), Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
 }
 
 pub fn window_size() -> (u16, u16) {

@@ -90,22 +90,43 @@ pub(crate) fn incomplete_tail(input: &[u8]) -> usize {
 /// (they pick the active viewer; the core passes them on only if the program
 /// asked), so a repaint or program turning them off turns them back on.
 fn shown(payload: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    use std::borrow::Cow;
-    const OFF: &[u8] = b"\x1b[?1004l";
-    let mut out = Cow::Borrowed(payload);
-    // ConPTY asks its viewer for win32-input-mode. A Windows console hosting
-    // hc would obey and send keys as key-event codes: no detach key, no replies.
-    for mode in [&b"\x1b[?9001h"[..], b"\x1b[?9001l"] {
-        while let Some(at) = out.windows(mode.len()).position(|w| w == mode) {
-            out.to_mut().drain(at..at + mode.len());
+    const START: &[u8] = b"\x1b[?";
+    let mut out = std::borrow::Cow::Borrowed(payload);
+    let mut at = 0;
+    // Each `CSI ? modes h` or `l`; a program may set several modes in one.
+    while let Some(start) = out[at..].windows(START.len()).position(|w| w == START).map(|p| at + p) {
+        let modes = start + START.len();
+        let Some(end) = out[modes..].iter().position(|b| !b.is_ascii_digit() && *b != b';').map(|p| modes + p) else {
+            break;
+        };
+        at = end + 1;
+        let off = out[end] == b'l';
+        // ConPTY asks its viewer for win32-input-mode (9001). A Windows console hosting
+        // hc would obey and send keys as key-event codes: no detach key, no replies.
+        let ours = |mode: &&[u8]| *mode == b"9001" || off && *mode == b"1004";
+        if !(off || out[end] == b'h') || !out[modes..end].split(|b| *b == b';').any(|m| ours(&m)) {
+            continue;
         }
-    }
-    // Turned back on where it was turned off, not at the end: a payload can
-    // end partway through a character that the next payload finishes.
-    while let Some(at) = out.windows(OFF.len()).position(|w| w == OFF) {
-        out.to_mut()[at + OFF.len() - 1] = b'h';
+        let kept = out[modes..end].split(|b| *b == b';').filter(|m| !ours(m)).collect::<Vec<_>>().join(&b';');
+        let mut new = if kept.is_empty() { Vec::new() } else { [START, &kept, &out[end..=end]].concat() };
+        // Turned back on where it was turned off, not at the end: a payload can
+        // end partway through a character that the next payload finishes.
+        if off && out[modes..end].split(|b| *b == b';').any(|m| m == b"1004") {
+            new.extend(b"\x1b[?1004h");
+        }
+        at = start + new.len();
+        out.to_mut().splice(start..=end, new);
     }
     out
+}
+
+/// `payload` after what was held back, without a sequence cut off at its end:
+/// that waits in `held` for its rest, so `shown` sees it whole.
+fn whole(held: &mut Vec<u8>, payload: &[u8]) -> Vec<u8> {
+    let mut all = std::mem::take(held);
+    all.extend(payload);
+    *held = all.split_off(incomplete_tail(&all));
+    all
 }
 
 /// Pulls replies to `ASK_DISPLAY` out of input. Returns the rest and whether DA1 arrived.
@@ -117,9 +138,9 @@ fn take_replies(input: &[u8], facts: &mut Display) -> (Vec<u8>, bool) {
         let tail = &input[i..];
         let osc = [b"\x1b]10;", b"\x1b]11;", b"\x1b]12;"].iter().position(|p| tail.starts_with(*p));
         if let Some(which) = osc {
-            let end = tail.windows(2).position(|w| w == b"\x1b\\").map(|p| (p, p + 2));
-            let end = end.or_else(|| tail.iter().position(|b| *b == 0x07).map(|p| (p, p + 1)));
-            if let Some((body_end, len)) = end {
+            let st = tail.windows(2).position(|w| w == b"\x1b\\").map(|p| (p, p + 2));
+            let bel = tail.iter().position(|b| *b == 0x07).map(|p| (p, p + 1));
+            if let Some((body_end, len)) = [st, bel].into_iter().flatten().min() {
                 let color = parse_rgb(&tail[5..body_end]);
                 match which {
                     0 => facts.fg = color,
@@ -131,7 +152,8 @@ fn take_replies(input: &[u8], facts: &mut Display) -> (Vec<u8>, bool) {
             }
         }
         if let Some(body) = tail.strip_prefix(b"\x1b[6;")
-            && let Some(t) = body.iter().position(|b| *b == b't')
+            && let Some(t) = body.iter().position(|b| !b.is_ascii_digit() && *b != b';')
+            && body[t] == b't'
         {
             let nums: Vec<u32> =
                 std::str::from_utf8(&body[..t]).unwrap_or("").split(';').filter_map(|n| n.parse().ok()).collect();
@@ -238,10 +260,14 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
         std::thread::spawn(move || {
             let mut frames =
                 early_frames.into_iter().map(Some).chain(std::iter::from_fn(|| Some(read_frame(&mut reader))));
+            let mut held = Vec::new();
             while let Some(Some((ch, kind, payload))) = frames.next() {
                 match (ch == channel, kind) {
                     (true, wire::DATA) => {
-                        out(&shown(&payload));
+                        // Nobody reads what we show anymore (`| head` left): we leave too.
+                        if !out(&shown(&whole(&mut held, &payload))) {
+                            break;
+                        }
                         send(channel, wire::CREDIT, &(payload.len() as u32).to_le_bytes());
                     }
                     (true, wire::CLOSE) => {
@@ -256,7 +282,8 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
     };
 
     let mut size = (cols, rows);
-    let mut detached = !tty; // a piped observer ends when its input does
+    let mut detached = !tty; // a piped observer has no detach key: however it ends, it detached
+    let mut open = true; // stdin
     let mut asking: Option<Instant> = None;
     let mut sent = facts.clone();
     let (mut pending, mut carry) = (early, Vec::new());
@@ -266,7 +293,13 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
         let wait = if carry.is_empty() { 100 } else { 50 };
         let mut input = std::mem::take(&mut carry);
         input.extend(std::mem::take(&mut pending));
-        match read_stdin(wait) {
+        let chunk = if open {
+            read_stdin(wait)
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+            Some(Vec::new())
+        };
+        match chunk {
             Some(chunk) if chunk.is_empty() => {}
             Some(chunk) => {
                 input.extend(chunk);
@@ -276,7 +309,8 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
                 detached = true; // the window closed
                 break;
             }
-            None => {}
+            // A piped observer whose input ended watches on, without asking again.
+            None => open = false,
         }
         if terminated() {
             detached = true;
@@ -416,6 +450,26 @@ mod tests {
     #[test]
     fn conpty_never_switches_our_keys_to_win32_input_mode() {
         assert_eq!(&*shown(b"\x1b[?9001h\x1b[?1004hhi\x1b[?9001l"), b"\x1b[?1004hhi");
+    }
+
+    #[test]
+    fn modes_we_keep_are_found_among_others_and_across_payloads() {
+        assert_eq!(&*shown(b"a\x1b[?1004;2004lb"), b"a\x1b[?2004l\x1b[?1004hb");
+        assert_eq!(&*shown(b"\x1b[?1049;9001h\x1b[?25l"), b"\x1b[?1049h\x1b[?25l");
+        let mut held = Vec::new();
+        assert_eq!(shown(&whole(&mut held, b"x\x1b[?10")), &b"x"[..]);
+        assert_eq!(shown(&whole(&mut held, b"04ly")), &b"\x1b[?1004hy"[..]);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn a_key_that_starts_like_a_reply_is_typed_input() {
+        let mut facts = Display::default();
+        // ctrl+PageDown, then typing with a `t` in it, all in one read.
+        assert_eq!(take_replies(b"\x1b[6;5~echo test\r", &mut facts).0, b"\x1b[6;5~echo test\r");
+        // A reply ended by BEL ends there, whatever comes later.
+        assert_eq!(take_replies(b"\x1b]11;rgb:00/00/00\x07abc\x1b\\", &mut facts).0, b"abc\x1b\\");
+        assert_eq!((facts.bg.as_deref(), facts.cell), (Some("#000000"), None));
     }
     #[test]
     fn detach_chord_is_found_in_every_keyboard_encoding() {

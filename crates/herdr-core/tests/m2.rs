@@ -773,6 +773,31 @@ fn the_picker_takes_text_and_enter_in_one_read() {
 }
 
 #[test]
+fn a_piped_observer_without_input_watches_quietly_and_leaves_with_its_reader() {
+    use std::io::Read;
+    use std::process::Stdio;
+    let s = Session::new();
+    let t = run(&s, &["sh", "-c", &format!("echo watched; {}", after_go(&s, "echo more; sleep 100"))]);
+    let mut observer =
+        s.cmd().args(["attach", "--observe", &t]).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdout = observer.stdout.take().unwrap();
+    assert!(stdout.read(&mut [0; 4096]).unwrap() > 0, "the first paint");
+    // Its input ended before it started: time to spin on that, if it would.
+    std::thread::sleep(Duration::from_millis(400));
+    drop(stdout);
+    go(&s);
+    let (mut status, mut usage, mut reaped) = (0, unsafe { std::mem::zeroed::<libc::rusage>() }, 0);
+    wait_until("the observer to leave once nobody reads it", || {
+        reaped = unsafe { libc::wait4(observer.id() as i32, &mut status, libc::WNOHANG, &mut usage) };
+        reaped != 0
+    });
+    assert_eq!((reaped, status), (observer.id() as i32, 0), "left on its own, cleanly");
+    let _ = observer.wait(); // already reaped above, for its CPU time
+    let cpu = [usage.ru_utime, usage.ru_stime].map(|t| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000));
+    assert!(cpu[0] + cpu[1] < Duration::from_millis(200), "waited by spinning: {cpu:?} of CPU");
+}
+
+#[test]
 fn hc_attach_relays_both_ways_and_detaches_on_ctrl_backslash() {
     let s = Session::new();
     let inner = run(&s, &["sh", "-c", "echo inner-ready; while read l; do echo inner-got-$l; done"]);

@@ -41,9 +41,14 @@ enum Row {
 /// under its parent, and a child whose parent isn't shown is a root. With
 /// `fold`, parents not in it fold their children.
 fn layout(items: &[Item], shown: &[usize], fold: Option<&HashSet<usize>>) -> Vec<(Row, String)> {
-    let kids = |i: usize| -> Vec<usize> {
-        shown.iter().copied().filter(|&k| items[k].parent.as_deref() == Some(items[i].value.as_str())).collect()
-    };
+    let mut up = vec![None; items.len()];
+    for &i in shown {
+        up[i] = items[i].parent.as_deref().and_then(|p| shown.iter().copied().find(|&s| items[s].value == p));
+    }
+    // Parents that loop (bad data) would never be reached from a root: such items are roots.
+    let ends = |mut i: usize| (0..shown.len()).any(|_| up[i].map(|p| i = p).is_none());
+    let up: Vec<Option<usize>> = (0..items.len()).map(|i| up[i].filter(|_| ends(i))).collect();
+    let kids = |i: usize| -> Vec<usize> { shown.iter().copied().filter(|&k| up[k] == Some(i)).collect() };
     fn count(k: usize, kids: &dyn Fn(usize) -> Vec<usize>) -> usize {
         1 + kids(k).into_iter().map(|c| count(c, kids)).sum::<usize>()
     }
@@ -73,8 +78,7 @@ fn layout(items: &[Item], shown: &[usize], fold: Option<&HashSet<usize>>) -> Vec
     }
     let mut out = Vec::new();
     for &i in shown {
-        let root = items[i].parent.as_deref().is_none_or(|p| !shown.iter().any(|&s| items[s].value == p));
-        if root {
+        if up[i].is_none() {
             walk(i, String::new(), String::new(), &kids, fold, &mut out);
         }
     }
@@ -88,7 +92,7 @@ fn draw(items: &[Item], rows: &[(Row, String)], cols: usize) -> Vec<String> {
     let width = rows
         .iter()
         .filter_map(|(row, prefix)| match row {
-            Row::Item(i) => Some(head(*i, prefix).chars().count()),
+            Row::Item(i) => Some(width(&head(*i, prefix))),
             Row::More { .. } => None,
         })
         .max()
@@ -98,7 +102,7 @@ fn draw(items: &[Item], rows: &[(Row, String)], cols: usize) -> Vec<String> {
             .map(|(row, prefix)| match row {
                 Row::Item(i) => {
                     let head = head(*i, prefix);
-                    let pad = width - head.chars().count();
+                    let pad = width - self::width(&head);
                     format!("{} {head}{}  {}", items[*i].mark, " ".repeat(pad), rest(&items[*i])).trim_end().to_string()
                 }
                 Row::More { hidden, .. } => format!("  {prefix}\x1b[2m{hidden} more\x1b[22m"),
@@ -106,17 +110,17 @@ fn draw(items: &[Item], rows: &[(Row, String)], cols: usize) -> Vec<String> {
             .collect()
     };
     let wide = lines(&|item| item.rest.clone());
-    if wide.iter().all(|line| plain(line).chars().count() <= cols) {
+    if wide.iter().all(|line| self::width(line) <= cols) {
         return wide;
     }
     lines(&|item| {
-        let tail = plain(&item.tail).chars().count();
+        let tail = self::width(&item.tail);
         let room = cols.saturating_sub(width + 4 + tail + 2 * usize::from(tail > 0));
-        let short = match item.short.chars().count() {
+        let short = match self::width(&item.short) {
             n if n <= room => item.short.clone(),
             _ => clip(&item.short, room.saturating_sub(1)).trim_end().to_string() + "\u{2026}",
         };
-        let gap = room.saturating_sub(plain(&short).chars().count());
+        let gap = room.saturating_sub(self::width(&short));
         let sep = if tail > 0 { "  " } else { "" };
         format!("{short}{}{sep}{}", " ".repeat(gap), item.tail)
     })
@@ -137,7 +141,8 @@ fn visible(items: &[Item], query: &str) -> Vec<usize> {
             continue;
         }
         let mut parent = items[i].parent.as_deref();
-        while let Some(p) = parent.and_then(|p| items.iter().position(|it| it.value == p)) {
+        // A parent already kept has its own parents kept too, or will: parents that loop end here.
+        while let Some(p) = parent.and_then(|p| items.iter().position(|it| it.value == p)).filter(|p| !keep[*p]) {
             keep[p] = true;
             parent = items[p].parent.as_deref();
         }
@@ -160,12 +165,29 @@ pub fn plain(label: &str) -> String {
     shown_chars(label).filter(|(shown, _)| *shown).map(|(_, c)| c).collect()
 }
 
-/// The first `n` visible characters, color codes kept.
+/// Columns a character takes: two for East Asian wide ones and emoji, none
+/// for combining marks and joiners.
+fn cell(c: char) -> usize {
+    match c as u32 {
+        0x300..=0x36f | 0x200b..=0x200f | 0xfe00..=0xfe0f => 0,
+        0x1100..=0x115f | 0x2e80..=0x303e | 0x3041..=0x33ff | 0x3400..=0x4dbf | 0x4e00..=0xa4cf => 2,
+        0xac00..=0xd7a3 | 0xf900..=0xfaff | 0xfe30..=0xfe4f | 0xff00..=0xff60 | 0xffe0..=0xffe6 => 2,
+        0x1f300..=0x1f64f | 0x1f680..=0x1f6ff | 0x1f900..=0x1f9ff | 0x20000..=0x3fffd => 2,
+        _ => 1,
+    }
+}
+
+/// The columns the label takes on screen.
+pub fn width(label: &str) -> usize {
+    shown_chars(label).filter(|(shown, _)| *shown).map(|(_, c)| cell(c)).sum()
+}
+
+/// As much of the label as fits `n` columns, color codes kept.
 fn clip(label: &str, n: usize) -> String {
     let mut shown = 0;
     shown_chars(label)
-        .take_while(|(v, _)| {
-            shown += usize::from(*v);
+        .take_while(|(v, c)| {
+            shown += usize::from(*v) * cell(*c);
             shown <= n
         })
         .map(|(_, c)| c)
@@ -244,35 +266,41 @@ fn next_input(carry: &mut Vec<u8>) -> Option<Vec<u8>> {
     Some(input)
 }
 
-/// The whole screen: title, prompt with the order and match count, a rule,
+/// The whole screen: title, prompt with the order and match count (`tally`), a rule,
 /// the rows scrolled so `selected` shows, and key hints on the last line.
+/// Every line is cut to the screen (a wrapped one would push the rest down)
+/// and ends its own colors.
 fn screen(
+    (cols, rows): (usize, usize),
     title: &str,
     query: &str,
-    sort: &str,
-    count: (usize, usize),
+    tally: &str,
     lines: &[String],
     selected: usize,
     top: usize,
 ) -> String {
-    let (cols, rows) = window_size();
-    let (cols, rows) = (cols as usize, rows as usize);
-    let tally = format!("{sort}  {}/{}", count.0, count.1);
-    let gap = cols.saturating_sub(query.chars().count() + tally.len() + 6);
-    let mut s = format!("\x1b[H\x1b[2J \x1b[1m{title}\x1b[22m\r\n");
-    s.push_str(&format!(" \x1b[36m\u{203a}\x1b[39m {query}\u{258f}{}\x1b[2m{tally}\x1b[22m\r\n", " ".repeat(gap)));
+    // A query too long for its line shows its end, where typing goes.
+    let room = cols.saturating_sub(width(tally) + 6);
+    let mut query = query;
+    while width(query) > room {
+        query = &query[query.chars().next().map_or(0, char::len_utf8)..];
+    }
+    let gap = " ".repeat(room - width(query));
+    let prompt = format!(" \x1b[36m\u{203a}\x1b[39m {query}\u{258f}{gap}\x1b[2m{tally}");
+    let mut s = format!("\x1b[H\x1b[2J{}\x1b[0m\r\n", clip(&format!(" \x1b[1m{title}"), cols));
+    s.push_str(&format!("{}\x1b[0m\r\n", clip(&prompt, cols)));
     s.push_str(&format!("\x1b[2m{}\x1b[22m\r\n", "\u{2500}".repeat(cols)));
     for (i, line) in lines.iter().enumerate().skip(top).take(rows.saturating_sub(4)) {
         let line = clip(line, cols.saturating_sub(2));
         if i == selected {
-            let pad = cols.saturating_sub(plain(&line).chars().count() + 2);
+            let pad = cols.saturating_sub(width(&line) + 2);
             s.push_str(&format!("\x1b[48;5;237m\x1b[36m\u{203a}\x1b[39m {line}{}\x1b[0m\r\n", " ".repeat(pad)));
         } else {
-            s.push_str(&format!("  {line}\r\n"));
+            s.push_str(&format!("  {line}\x1b[0m\r\n"));
         }
     }
-    s.push_str(&format!("\x1b[{rows};1H \x1b[2m\u{2191}\u{2193} move   enter choose   tab sort   esc quit\x1b[22m"));
-    s
+    let hints = clip(" \x1b[2m\u{2191}\u{2193} move   enter choose   tab sort   esc quit", cols);
+    s + &format!("\x1b[{rows};1H{hints}\x1b[22m")
 }
 
 /// Shows the items in the first of `orders` (Tab moves to the next); returns
@@ -289,10 +317,12 @@ pub fn pick(title: &str, orders: &[(&str, Vec<Item>)]) -> Option<String> {
         let shown = visible(items, &query);
         let rows = layout(items, &shown, query.is_empty().then_some(&open));
         selected = selected.min(rows.len().saturating_sub(1));
-        let height = (window_size().1 as usize).saturating_sub(4).max(1);
-        top = top.min(selected).max((selected + 1).saturating_sub(height));
-        let cols = (window_size().0 as usize).saturating_sub(2);
-        let now = screen(title, &query, name, (shown.len(), items.len()), &draw(items, &rows, cols), selected, top);
+        let size = window_size();
+        let size = (size.0 as usize, size.1 as usize);
+        top = top.min(selected).max((selected + 1).saturating_sub(size.1.saturating_sub(4).max(1)));
+        let lines = draw(items, &rows, size.0.saturating_sub(2));
+        let tally = format!("{name}  {}/{}", shown.len(), items.len());
+        let now = screen(size, title, &query, &tally, &lines, selected, top);
         if now != drawn {
             out(now.as_bytes());
             drawn = now;
@@ -370,6 +400,44 @@ mod tests {
             "{narrow}"
         );
         assert!(visible(std::slice::from_ref(&it), "review") == [0], "the short form is searched too");
+    }
+
+    #[test]
+    fn wide_characters_count_as_the_two_columns_they_take() {
+        assert_eq!(width("\x1b[2m\u{9879}\u{76ee}\x1b[22m a\u{301}"), 6, "two wide, a space, a letter with an accent");
+        assert_eq!(clip("\u{9879}\u{76ee}\u{5939}", 5), "\u{9879}\u{76ee}", "never half a character");
+        let mut it = item(
+            "t1",
+            "\u{9879}\u{76ee}\u{6587}\u{4ef6}\u{5939}\u{5f88}\u{957f}\u{7684}\u{540d}\u{5b57}  pi  done",
+            None,
+        );
+        (it.short, it.tail) =
+            ("\u{9879}\u{76ee}\u{6587}\u{4ef6}\u{5939}\u{5f88}\u{957f}\u{7684}\u{540d}\u{5b57}".into(), "done".into());
+        let rows = layout(std::slice::from_ref(&it), &[0], None);
+        let narrow = draw(std::slice::from_ref(&it), &rows, 24).remove(0);
+        assert!(width(&narrow) <= 24 && narrow.ends_with("  done"), "{narrow}");
+    }
+
+    #[test]
+    fn no_line_is_wider_than_the_screen_and_a_cut_one_ends_its_color() {
+        let lines = ["o t1  \x1b[2ma-template-name-far-too-long\x1b[22m".to_string(), "o t2".to_string()];
+        let drawn =
+            screen((20, 6), "a title far longer than the screen", "a long query: its end", "recent  2/2", &lines, 1, 0);
+        let rows: Vec<&str> = drawn.split("\r\n").collect();
+        assert_eq!(rows.len(), 6);
+        for row in &rows {
+            assert!(width(row.rsplit('H').next().unwrap()) <= 20, "{row:?}");
+        }
+        assert!(plain(rows[1]).contains(" end\u{258f}"), "the end of the query, where typing goes: {:?}", rows[1]);
+        assert!(rows[3].ends_with("a-template-n\x1b[0m"), "the cut row ends its dim: {:?}", rows[3]);
+    }
+
+    #[test]
+    fn parents_that_loop_are_shown_as_roots_and_searching_them_ends() {
+        let items =
+            [item("t1", "", None), item("t2", "", Some("t3")), item("t3", "", Some("t2")), item("t4", "", Some("t4"))];
+        assert_eq!(table(&items, usize::MAX), ["o t1", "o t2", "o t3", "o t4"]);
+        assert_eq!(visible(&items, "t3"), [1, 2]);
     }
 
     #[test]
