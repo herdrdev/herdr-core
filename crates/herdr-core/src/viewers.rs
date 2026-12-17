@@ -282,8 +282,12 @@ impl Core {
             self.report_status(st, id, &reports);
         }
         if let Some(title) = title {
-            st.reg.terminals.get_mut(&id).expect("live terminal").title = title.clone();
-            self.save_soon();
+            let t = st.reg.terminals.get_mut(&id).expect("live terminal");
+            // Shells and agents repeat their title often: only a new one is worth a rewrite.
+            if t.title != title {
+                t.title = title.clone();
+                self.save_soon();
+            }
             self.emit(st, "title", id, serde_json::json!({"title": title}));
         }
     }
@@ -291,6 +295,7 @@ impl Core {
     /// Applies 7501 reports and tells subscribers what changed.
     pub fn report_status(&self, st: &mut State, id: u32, reports: &[ghostty_vt::StatusReport]) {
         let word = |st: &State| crate::status::state(&st.reg.terminals[&id]).map(String::from);
+        let before = st.reg.terminals[&id].clone();
         let mut word_changed = false;
         for r in reports {
             let was = word(st);
@@ -300,8 +305,13 @@ impl Core {
             word_changed |= word(st) != was;
         }
         // Losing the holder too (a reboot) leaves no tail to replay: queue a new word,
-        // and with it a turn or news, for immediate persistence. Messages and progress can wait.
-        if word_changed { self.save(st) } else { self.save_soon() }
+        // and with it a turn or news, for immediate persistence. Messages and progress can wait;
+        // a repeated report changes nothing worth a rewrite.
+        if word_changed {
+            self.save(st)
+        } else if st.reg.terminals[&id] != before {
+            self.save_soon()
+        }
     }
 
     pub fn status_changed(&self, st: &mut State, id: u32, change: crate::status::Change) {

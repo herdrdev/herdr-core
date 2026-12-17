@@ -337,7 +337,7 @@ async fn server_exit_flushes_even_when_background_tasks_still_own_core() {
     let (mut core, root) = test_core();
     core.flush_saved().await.unwrap();
     let (release, blocked) = mpsc::channel();
-    Arc::get_mut(&mut core).unwrap().registry_writer = RegistryWriter::start(move |_| {
+    Arc::get_mut(&mut core).unwrap().registry_writer = StateWriter::start("test".into(), move |_| {
         blocked.recv_timeout(Duration::from_secs(5)).unwrap();
         Ok(())
     })
@@ -362,7 +362,7 @@ async fn server_stop_succeeds_even_when_the_registry_flush_times_out() {
     core.flush_saved().await.unwrap();
     let (release, blocked) = mpsc::channel();
     let mut first = true;
-    Arc::get_mut(&mut core).unwrap().registry_writer = RegistryWriter::start(move |_| {
+    Arc::get_mut(&mut core).unwrap().registry_writer = StateWriter::start("test".into(), move |_| {
         if first {
             first = false;
             blocked.recv_timeout(Duration::from_secs(15)).unwrap();
@@ -423,7 +423,7 @@ async fn label_and_kill_reply_with_the_record_observed_before_flushing() {
         let (mut core, root) = test_core();
         core.flush_saved().await.unwrap();
         let (release, blocked) = mpsc::channel();
-        Arc::get_mut(&mut core).unwrap().registry_writer = RegistryWriter::start(move |_| {
+        Arc::get_mut(&mut core).unwrap().registry_writer = StateWriter::start("test".into(), move |_| {
             blocked.recv_timeout(Duration::from_secs(5)).unwrap();
             Ok(())
         })
@@ -949,4 +949,63 @@ async fn cancelled_stitch_restores_viewport_before_releasing_busy_gate() {
     assert!(tui.join().unwrap(), "viewport restoration must complete before stitching releases");
     drop(core);
     remove_root(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_document_write_on_a_stalled_disk_leaves_the_core_lock_free() {
+    use std::os::unix::ffi::OsStrExt;
+    let (core, root) = test_core();
+    let tmp = core.paths.state.join("docs.tmp");
+    let name = std::ffi::CString::new(tmp.as_os_str().as_bytes()).unwrap();
+    // Opening this temporary file for writing waits for a reader, like a stalled disk.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (waited, unlocked, visible, reply) = {
+        let call = crate::api::Call { core: &core, conn: None, peer: None, plain: None, can_wait: true };
+        let request = crate::api::dispatch(&call, "doc.set", json!({"name": "app", "value": "x", "version": 0}));
+        tokio::pin!(request);
+        let waited = tokio::time::timeout(Duration::from_millis(50), &mut request).await.is_err();
+        let unlocked = core.state.try_lock().is_ok();
+        let visible = core.lock().docs.get("app").map(|doc| doc.version);
+        let reader = std::fs::File::open(&tmp).unwrap();
+        let reply = request.await.unwrap();
+        drop(reader);
+        (waited, unlocked, visible, reply)
+    };
+    let saved: Value = serde_json::from_slice(&std::fs::read(core.paths.state.join("docs.json")).unwrap()).unwrap();
+    drop(core);
+    remove_root(&root);
+    assert!(waited, "doc.set replies once the document is on disk");
+    assert!(unlocked, "saving a document to a stalled disk must leave output and input free to take the core lock");
+    assert_eq!(visible, Some(1));
+    assert_eq!(reply, json!({"version": 1}));
+    assert_eq!(saved, json!({"app": {"value": "x", "version": 1}}));
+}
+
+#[tokio::test]
+async fn a_repeated_title_or_status_report_queues_no_registry_rewrite() {
+    let (core, root) = test_core();
+    let id = {
+        let mut st = core.lock();
+        let id =
+            st.reg.create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0).unwrap();
+        st.screens.insert(id, Screen::new(80, 24, 1 << 20));
+        id
+    };
+    let dirty = |core: &Core| core.dirty.swap(false, std::sync::atomic::Ordering::SeqCst);
+    let report = |app: &str| format!("\x1b]2;agent\x07\x1b]7501;state=working:app={app}\x1b\\line\r\n");
+    core.output(&mut core.lock(), id, report("a").as_bytes());
+    let first = dirty(&core);
+    // Only `printed` moves: the next real change or the next save carries it.
+    core.output(&mut core.lock(), id, report("a").as_bytes());
+    let repeated = dirty(&core);
+    core.output(&mut core.lock(), id, report("b").as_bytes());
+    let changed = dirty(&core);
+    let printed = core.lock().reg.terminals[&id].printed;
+    drop(core);
+    remove_root(&root);
+    assert!(first, "a new title is saved soon");
+    assert!(!repeated, "the same title and status again are not");
+    assert!(changed, "a new status detail is");
+    assert_eq!(printed, 3);
 }
