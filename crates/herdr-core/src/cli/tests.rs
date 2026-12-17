@@ -186,6 +186,19 @@ fn a_command_line_becomes_the_api_request() {
 }
 
 #[test]
+fn run_labels_come_first_so_a_run_s_own_labels_win() {
+    use crate::api::Label;
+    use std::collections::BTreeMap;
+    let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+    let defaults = BTreeMap::from([pair("space", "hc-{folder}"), pair("seen", "0")]);
+    let given = vec![Label("seen".into(), "".into()), Label("role".into(), "x".into())];
+    let labels = crate::api::labels(&with_run_labels(&defaults, given, Some("/home/me/code/proj")));
+    assert_eq!(labels, BTreeMap::from([pair("space", "hc-proj"), pair("seen", ""), pair("role", "x")]));
+    let on_another_machine = with_run_labels(&defaults, vec![], None);
+    assert_eq!(on_another_machine[1], Label("space".into(), "hc-home".into()), "--on with no cwd");
+}
+
+#[test]
 fn a_wait_prints_what_happened() {
     let one = |reason: &str| json!({"terminal": "t1", "ended": reason != "timeout", "reason": reason, "status": "working", "turn": 2, "exit_code": 42, "children": []});
     assert!(describe_wait(&one("timeout")).starts_with("t1 still running: working"));

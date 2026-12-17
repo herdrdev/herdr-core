@@ -451,6 +451,12 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 p.cwd = from_here(p.cwd); // our folder means nothing on another machine
             }
             p.caller = Some(caller());
+            // Started from a terminal, it is that terminal's sub-agent: no run_labels.
+            if (p.no_parent || (p.parent.is_none() && client::terminal_id().is_none()))
+                && let Some(defaults) = crate::config::load(&paths.config)?.run_labels
+            {
+                p.labels = with_run_labels(&defaults, p.labels, p.cwd.as_deref());
+            }
             if let Some(line) = shell_line(&p.argv) {
                 (p.line, p.argv) = (Some(line), Vec::new());
             }
