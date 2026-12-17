@@ -14,6 +14,7 @@ Templates are shell commands and opening instructions, not isolation rules.
 
 Do not run core as root or as an administrator unless you intend to give its clients that access.
 A status of blocked can prevent a normal send, but it is not an access boundary against another client.
+A document version's actor is the writer's claim (`caller`), shown for attribution: core does not verify it and no permission decision reads it.
 
 ## Who can connect
 
