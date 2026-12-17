@@ -207,6 +207,12 @@ fn ssh(paths: &crate::paths::Paths, target: &str, extra: &[&str]) -> std::proces
     ssh
 }
 
+/// The shared login's own options. The master owns the TCP connection: only
+/// its keepalives can notice the link died. Lines riding it pass ServerAlive*
+/// too, but ssh ignores them in a mux client.
+const LOGIN_OPTIONS: [&str; 4] =
+    ["BatchMode=no", "ControlPersist=600", "ServerAliveInterval=15", "ServerAliveCountMax=4"];
+
 /// Logs in from this terminal, so ssh can ask for a password or a code. The
 /// login stays up for the core's connections (10 minutes once unused). A
 /// command (`via`) logs in its own way: nothing to do.
@@ -217,7 +223,7 @@ pub fn login(paths: &crate::paths::Paths, to: Reach) -> Result<(), RpcError> {
         return Ok(());
     }
     paths.create_dirs().map_err(|e| RpcError::internal(e.to_string()))?;
-    let mut cmd = ssh(paths, target, &["BatchMode=no", "ControlPersist=600"]);
+    let mut cmd = ssh(paths, target, &LOGIN_OPTIONS);
     cmd.env_remove("SSH_ASKPASS").env("SSH_ASKPASS_REQUIRE", "never").arg(target).arg("exit");
     match cmd.status() {
         Ok(s) if s.success() => Ok(()),
@@ -368,7 +374,14 @@ async fn dial_once(
     };
     let reply = tokio::time::timeout(Duration::from_secs(20), reply).await;
     let reply = match reply {
-        Err(_) => return Err(unreachable(to, "no answer within 20 s")),
+        Err(_) => {
+            // Most often a shared login whose connection died under it: it
+            // still takes new sessions but nothing comes back, so every redial
+            // hangs the same way. End it; the next dial goes straight.
+            // `-O exit` only talks to the local master socket: it returns at once.
+            logout(paths, to);
+            return Err(unreachable(to, "no answer within 20 s"));
+        }
         Ok(Some(reply)) => reply,
         Ok(None) => {
             // Bounded: something it started may hold stderr open, and a dial
@@ -648,6 +661,15 @@ fn install_windows(paths: &crate::paths::Paths, target: &str, session: Option<&s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shared_login_notices_a_dead_link() {
+        // Without keepalives on the master, a dead link keeps it up and every
+        // dial riding it hangs until someone ends it by hand.
+        assert!(LOGIN_OPTIONS.iter().any(|o| o.starts_with("ControlPersist")));
+        assert!(LOGIN_OPTIONS.contains(&"ServerAliveInterval=15"));
+        assert!(LOGIN_OPTIONS.contains(&"ServerAliveCountMax=4"));
+    }
 
     #[test]
     fn a_name_comes_from_the_target_host() {
