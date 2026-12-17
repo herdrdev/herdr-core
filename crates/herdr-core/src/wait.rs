@@ -61,13 +61,15 @@ fn stuck(word: Option<&str>) -> bool {
 }
 
 /// The text of a chunk of output after what the last one `held`: a character
-/// cut at the chunk's end waits there for the rest instead of becoming U+FFFD.
+/// or escape sequence cut at the chunk's end waits there for the rest instead
+/// of becoming U+FFFD or text.
 fn text_of(held: &mut Vec<u8>, bytes: &[u8]) -> String {
     held.extend_from_slice(bytes);
     // Only a start that more bytes could still make valid; anything else is U+FFFD now.
     let open =
         |at: usize| std::str::from_utf8(&held[at..]).is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none());
     let at = (held.len().saturating_sub(3)..held.len()).find(|at| open(*at)).unwrap_or(held.len());
+    let at = unfinished_escape(&held[..at]).unwrap_or(at);
     let rest = held.split_off(at);
     let text = strip(held);
     *held = rest;
@@ -99,10 +101,32 @@ fn strip(bytes: &[u8]) -> String {
                     }
                 }
             }
+            // ESC, intermediates (` ` to `/`), one final: `ESC ( B` picks a charset.
+            Some(' '..='/') => {
+                while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
+                chars.next();
+            }
             _ => {}
         }
     }
     out
+}
+
+/// Where an escape sequence that the end of `bytes` cut off starts. Only the
+/// last ESC can start one: an OSC, DCS or APC holds no ESC before its end.
+/// One longer than `HELD_MAX` is not waited for.
+fn unfinished_escape(bytes: &[u8]) -> Option<usize> {
+    const HELD_MAX: usize = 64 << 10;
+    let at = bytes.iter().rposition(|b| *b == 0x1b)?;
+    let rest = &bytes[at + 1..];
+    let done = match rest.first() {
+        None => false,
+        Some(b'[') => rest[1..].iter().any(|b| (b'@'..=b'~').contains(b)),
+        Some(b']' | b'P' | b'_') => rest.contains(&0x07),
+        Some(b' '..=b'/') => rest.iter().any(|b| !(b' '..=b'/').contains(b)),
+        Some(_) => true,
+    };
+    (!done && rest.len() < HELD_MAX).then_some(at)
 }
 
 /// A wait's subscription and output watch, gone with it however it returns.
@@ -271,6 +295,19 @@ mod tests {
         assert_eq!(text, "é 준비 ✓ 완료 🚀\n", "one byte at a time");
         for bad in [&b"a\xc0"[..], b"a\xe0\x80", b"a\xf4\x90"] {
             assert_eq!(text_of(&mut held, bad), String::from_utf8_lossy(bad), "{bad:?} can never become a character");
+            assert!(held.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_escape_cut_between_chunks_is_still_stripped() {
+        // `tput sgr0` on xterm-likes is ESC ( B ESC [ m: a charset pick has an intermediate byte.
+        let out = b"RE\x1b(B\x1b[mADY\x1b]0;title\x07\x1b#8!\n";
+        assert_eq!(strip(out), "READY!\n");
+        for cut in 0..=out.len() {
+            let mut held = Vec::new();
+            let text = text_of(&mut held, &out[..cut]) + &text_of(&mut held, &out[cut..]);
+            assert_eq!(text, "READY!\n", "cut at byte {cut}");
             assert!(held.is_empty());
         }
     }
