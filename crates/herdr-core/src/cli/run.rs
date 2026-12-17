@@ -78,16 +78,16 @@ pub(super) fn ran(r: &Value) -> Result<Option<Out>, RpcError> {
     }
     let w = &r["wait"];
     let status = w["status"].as_str().unwrap_or("no status");
-    let (note, code) = match w["reason"].as_str() {
-        Some("timeout") => (Some(format!("still running as {t}: hc wait {t}, hc read {t}")), 124),
+    let note = match w["reason"].as_str() {
+        Some("timeout") => Some(format!("still running as {t}: hc wait {t}, hc read {t}")),
         Some("exit") => match (w["exit_code"].as_i64(), w["signal"].as_i64()) {
-            (Some(0), _) => (None, 0),
-            (Some(c), _) => (Some(format!("{t} exited (exit {c})")), c as i32),
-            (_, Some(sig)) => (Some(format!("{t} ended by signal {sig}")), 128 + sig as i32),
-            _ => (Some(format!("{t} ended")), 1),
+            (Some(0), _) => None,
+            (Some(c), _) => Some(format!("{t} exited (exit {c})")),
+            (_, Some(sig)) => Some(format!("{t} ended by signal {sig}")),
+            _ => Some(format!("{t} ended")),
         },
-        _ if status == "blocked" => (Some(format!("{t} is blocked: read it, then answer with hc send or hc keys")), 0),
-        _ => (Some(format!("{t} is {status}: hc send {t} <text>")), 0),
+        _ if status == "blocked" => Some(format!("{t} is blocked: read it, then answer with hc send or hc keys")),
+        _ => Some(format!("{t} is {status}: hc send {t} <text>")),
     };
     let mut text = r["output"].as_str().unwrap_or_default().trim_end().to_string();
     if let Some(first) = r.get("first_message").filter(|f| f["sent"] != true) {
@@ -98,5 +98,19 @@ pub(super) fn ran(r: &Value) -> Result<Option<Out>, RpcError> {
     }
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{}", text.trim_start_matches('\n')).and_then(|_| out.flush());
-    std::process::exit(code);
+    std::process::exit(wait_code(w));
+}
+
+/// hc's exit code for how a wait ended (`hc run`, `hc wait --exit-code`): the
+/// program's own, 128+signal, 124 while it still runs, else 0.
+pub(super) fn wait_code(w: &Value) -> i32 {
+    match w["reason"].as_str() {
+        Some("timeout") => 124,
+        Some("exit") => match (w["exit_code"].as_i64(), w["signal"].as_i64()) {
+            (Some(c), _) => c as i32,
+            (_, Some(sig)) => 128 + sig as i32,
+            _ => 1,
+        },
+        _ => 0,
+    }
 }
