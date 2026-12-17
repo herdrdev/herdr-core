@@ -113,6 +113,11 @@ impl Parser {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Key(Vec<(u8, u32)>);
 
+/// A chunk with `m=1`: more of the same image follows.
+pub(super) fn more_chunks(sequence: &[u8]) -> bool {
+    header(sequence).is_some_and(|keys| keys.split(|b| *b == b',').any(|kv| kv == b"m=1"))
+}
+
 fn header(sequence: &[u8]) -> Option<&[u8]> {
     // Long uploads retain only their prefix; complete commands include ST.
     let sequence = sequence.strip_suffix(b"\x1b\\").unwrap_or(sequence);

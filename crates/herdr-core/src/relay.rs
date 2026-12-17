@@ -45,6 +45,11 @@ pub struct Relay {
     wait: u64,
     wait_started: bool,
     graphics: graphics::Parser,
+    /// Kitty image transmissions in the output since `take_images`.
+    images: Vec<(Option<usize>, Option<usize>)>,
+    /// Inside one (an APC, or `m=1` chunks with more to come): where it began
+    /// in this output, None if in an earlier one.
+    image: Option<Option<usize>>,
     query: u64,
     queries: Vec<(graphics::Key, std::sync::Arc<graphics::Query>)>,
     unanswered: Vec<u64>,
@@ -135,10 +140,19 @@ impl Relay {
         std::mem::take(&mut self.behind)
     }
 
+    /// Image transmissions in the output fed since the last call, as
+    /// (start, end) offsets: None start began in earlier output, None end goes on.
+    pub fn take_images(&mut self) -> Vec<(Option<usize>, Option<usize>)> {
+        std::mem::take(&mut self.images)
+    }
+
     /// Feeds program output; returns what viewers should get. Replies the
     /// screen produced are left in it for the caller to send to the program.
     pub fn feed(&mut self, screen: &mut Screen, input: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len());
+        if self.image.is_some() {
+            self.image = Some(None);
+        }
         let mut run = 0;
         for (i, &b) in input.iter().enumerate() {
             let image = self.graphics.push(b);
@@ -164,6 +178,7 @@ impl Relay {
                     }
                     if seq == b"\x1b_" {
                         self.apc = Some(screen.pending_responses());
+                        self.image.get_or_insert(Some(out.len()));
                     }
                     pass(screen, &mut out, &seq);
                     // An APC ends with ST; whatever the screen answered to it goes,
@@ -171,6 +186,11 @@ impl Relay {
                     if seq == b"\x1b\\"
                         && let Some(keep) = self.apc.take()
                     {
+                        if !image.as_deref().is_some_and(graphics::more_chunks)
+                            && let Some(start) = self.image.take()
+                        {
+                            self.images.push((start, Some(out.len())));
+                        }
                         if screen.pending_responses() > keep
                             && let Some(image) = image.filter(|s| graphics::expects_answer(s))
                             && let Some(key) = graphics::key(&image)
@@ -194,6 +214,9 @@ impl Relay {
         if self.held.is_empty() {
             pass(screen, &mut out, &input[run..]);
         }
+        if let Some(start) = self.image {
+            self.images.push((start, None));
+        }
         out
     }
 
@@ -213,9 +236,17 @@ impl Relay {
         if let Some(keep) = self.apc.take() {
             screen.drop_responses_after(keep);
         }
+        if self.image.take().is_some() {
+            self.images.push((None, Some(n)));
+        }
         let paints = std::array::from_fn(|i| formats[i].then(|| screen.paint_with_reflow(0, i == 1)));
         let mut out = bytes[..n].to_vec();
+        let from = self.images.len();
         out.extend(self.feed(screen, &bytes[n..]));
+        for (start, end) in &mut self.images[from..] {
+            *start = start.map(|s| s + n);
+            *end = end.map(|e| e + n);
+        }
         (out, Some((n, paints)))
     }
 
@@ -303,6 +334,22 @@ fn pass(screen: &mut Screen, out: &mut Vec<u8>, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_transmissions_are_reported_across_chunks_and_reads() {
+        let mut screen = Screen::new(80, 24, 1 << 20);
+        let mut relay = Relay::default();
+        relay.feed(&mut screen, b"ab\x1b_Ga=t,i=1,f=32,s=1,v=1,m=1;AAAA\x1b\\");
+        assert_eq!(relay.take_images(), [(Some(2), None)]);
+        let last = b"\x1b_Gm=0;AAAA\x1b\\cd";
+        assert_eq!(relay.feed(&mut screen, last), last);
+        assert_eq!(relay.take_images(), [(None, Some(last.len() - 2))]);
+        let one = b"x\x1b_Ga=d,i=1\x1b\\";
+        relay.feed(&mut screen, one);
+        assert_eq!(relay.take_images(), [(Some(1), Some(one.len()))]);
+        relay.feed(&mut screen, b"plain text");
+        assert!(relay.take_images().is_empty());
+    }
 
     fn feed_bytewise(relay: &mut Relay, screen: &mut Screen, input: &[u8]) -> Vec<u8> {
         input.iter().flat_map(|b| relay.feed(screen, std::slice::from_ref(b))).collect()
