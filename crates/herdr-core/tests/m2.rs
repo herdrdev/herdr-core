@@ -743,6 +743,70 @@ fn a_late_reply_from_the_viewers_terminal_never_reaches_the_program() {
 }
 
 #[test]
+fn a_reply_split_after_the_first_probe_never_reaches_the_program() {
+    use herdr_core::platform::spawn_pty;
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    let s = Session::new();
+    let got = s.root.join("split-reply");
+    let inner = run(&s, &["sh", "-c", &format!("stty raw -echo; echo inner-ready; cat > {}", got.display())]);
+    let mut env = BTreeMap::new();
+    for (key, value) in [
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("HOME", s.root.display().to_string()),
+        ("SHELL", "/bin/sh".to_string()),
+        ("HC_SESSION", "test".to_string()),
+        ("HC_SETTLE_MS", "0".to_string()),
+        ("XDG_RUNTIME_DIR", s.root.join("run").display().to_string()),
+        ("XDG_STATE_HOME", s.root.join("state").display().to_string()),
+        ("XDG_CONFIG_HOME", s.root.join("config").display().to_string()),
+    ] {
+        env.insert(key.to_string(), value);
+    }
+    let argv = vec![s.bin.display().to_string(), "attach".into(), inner];
+    let (pty, mut child) = spawn_pty(&argv, &env, &s.root.display().to_string(), 90, 25).unwrap();
+    let mut writer = pty.writer().unwrap();
+    let mut reader = pty.reader().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_by_reader = seen.clone();
+    let reading = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            seen_by_reader.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    });
+    wait_until("attach shows the program", || String::from_utf8_lossy(&seen.lock().unwrap()).contains("inner-ready"));
+    // The first probe lasts 500 ms. Its reply, split after ESC, must still
+    // be held while the rest is on its way.
+    std::thread::sleep(Duration::from_millis(700));
+    writer.write_all(b"\x1b").unwrap();
+    writer.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    writer.write_all(b"]11;rgb:1111/1111/1111\x1b\\x").unwrap();
+    writer.flush().unwrap();
+    wait_until("typed", || std::fs::read(&got).is_ok_and(|g| !g.is_empty()));
+    writer.write_all(b"\x1c").unwrap();
+    writer.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if child.try_wait().unwrap().is_none() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    drop(writer);
+    drop(pty);
+    reading.join().unwrap();
+    assert_eq!(std::fs::read(&got).unwrap(), b"x");
+}
+
+#[test]
 fn a_terminated_attach_gives_the_terminal_back() {
     let s = Session::new();
     let inner = run(&s, &["sleep", "100"]);

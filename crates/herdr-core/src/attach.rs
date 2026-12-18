@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 
 /// Ask the outer terminal for its colors and cell size; DA1 marks the end.
 const ASK_DISPLAY: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]12;?\x1b\\\x1b[16t\x1b[c";
+/// How long a partial probe reply waits when DA1 has not arrived. Terminals
+/// answer in order, so DA1 is the last reply; the cap keeps a lone Esc from
+/// hanging an attach to a terminal that answers nothing.
+const PROBE_HOLD: Duration = Duration::from_millis(2000);
 /// Undo what the program may have changed in the outer terminal, checked
 /// against Ghostty's mode list: synchronized output first (it freezes the
 /// screen), kitty key flags on both screens (each screen keeps its own), then
@@ -84,6 +88,47 @@ pub(crate) fn incomplete_tail(input: &[u8]) -> usize {
         }
     }
     input.len()
+}
+
+/// Bytes at the end of a read that may be the start of a probe reply. Kept
+/// across reads so a terminal splitting after ESC cannot make hc forward the
+/// ESC as the Esc key.
+#[derive(Default)]
+struct ReplyCarry {
+    bytes: Vec<u8>,
+    since: Option<Instant>,
+}
+
+impl ReplyCarry {
+    /// New bytes arrived: the held prefix may be completed by them.
+    fn push(&mut self, chunk: &[u8], now: Instant) -> Vec<u8> {
+        let mut ready = std::mem::take(&mut self.bytes);
+        self.since = None;
+        ready.extend_from_slice(chunk);
+        let tail = ready.split_off(incomplete_tail(&ready));
+        if !tail.is_empty() {
+            self.bytes = tail;
+            self.since = Some(now);
+        }
+        ready
+    }
+
+    /// No new bytes: give up a held tail only when its time is up.
+    fn tick(&mut self, probe: bool, now: Instant) -> Vec<u8> {
+        if self.bytes.is_empty() {
+            return Vec::new();
+        }
+        let limit = if probe { PROBE_HOLD } else { Duration::from_millis(50) };
+        if self.since.is_some_and(|since| now.duration_since(since) < limit) {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.bytes)
+        }
+    }
+
+    fn waiting(&self) -> bool {
+        !self.bytes.is_empty()
+    }
 }
 
 /// Program output as the outer terminal gets it. Focus reports are ours
@@ -173,24 +218,31 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
     }
     let _raw = tty.then(RawMode::enter);
     catch_termination();
+    let mut asking = tty.then(Instant::now);
     let mut facts = Display::default();
     let mut early = Vec::new();
-    if tty {
+    let mut carry = ReplyCarry::default();
+    if let Some(started) = asking {
         out(ASK_DISPLAY);
-        let deadline = Instant::now() + Duration::from_millis(500);
-        let mut carry = Vec::new();
+        let deadline = started + Duration::from_millis(500);
         while Instant::now() < deadline {
-            let Some(chunk) = read_stdin(50) else { break };
-            carry.extend(chunk);
-            let tail = carry.split_off(incomplete_tail(&carry)); // a reply may arrive in pieces
-            let (rest, done) = take_replies(&carry, &mut facts);
+            let now = Instant::now();
+            let ready = match read_stdin(50) {
+                Some(chunk) if !chunk.is_empty() => carry.push(&chunk, now),
+                _ => Vec::new(), // a slow reply must not turn its first byte into a key
+            };
+            let (rest, done) = take_replies(&ready, &mut facts);
             early.extend(rest);
-            carry = tail;
             if done {
+                asking = None;
+                early.extend(carry.tick(false, now));
                 break;
             }
         }
-        early.extend(carry);
+        if asking.is_some_and(|since| since.elapsed() >= PROBE_HOLD) {
+            asking = None;
+            early.extend(carry.tick(false, Instant::now()));
+        }
     }
 
     let stream = client::connect_or_start(paths)?;
@@ -257,21 +309,22 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
 
     let mut size = (cols, rows);
     let mut detached = !tty; // a piped observer ends when its input does
-    let mut asking: Option<Instant> = None;
     let mut sent = facts.clone();
-    let (mut pending, mut carry) = (early, Vec::new());
+    let (mut pending, mut carry) = (early, carry);
     while !done.load(Ordering::SeqCst) {
-        // A sequence cut off at the end of a read waits for its rest; nothing
-        // more within 50 ms (tmux's escape-time) means it was a lone Esc after all.
-        let wait = if carry.is_empty() { 100 } else { 50 };
-        let mut input = std::mem::take(&mut carry);
+        let now = Instant::now();
+        if asking.is_some_and(|since| now.duration_since(since) >= PROBE_HOLD) {
+            asking = None;
+        }
+        // A sequence cut off at the end of a read waits for its rest. While
+        // the probe is unanswered that wait lasts until DA1 or the cap, so a
+        // slow reply split after ESC never looks like an Esc key press.
+        let mut input = carry.tick(asking.is_some(), now);
         input.extend(std::mem::take(&mut pending));
+        let wait = if carry.waiting() { 50 } else { 100 };
         match read_stdin(wait) {
             Some(chunk) if chunk.is_empty() => {}
-            Some(chunk) => {
-                input.extend(chunk);
-                carry = input.split_off(incomplete_tail(&input));
-            }
+            Some(chunk) => input.extend(carry.push(&chunk, Instant::now())),
             None if tty => {
                 detached = true; // the window closed
                 break;
@@ -286,8 +339,9 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
         // once but passes the rest on to the real terminal.
         let (rest, finished) = take_replies(&input, &mut facts);
         input = rest;
-        if asking.is_some_and(|since| finished || since.elapsed() > Duration::from_millis(500)) {
+        if finished {
             asking = None;
+            input.extend(carry.tick(false, Instant::now()));
         }
         if asking.is_none() && facts != sent {
             send(channel, wire::FACTS, serde_json::to_string(&facts).unwrap_or_default().as_bytes());
@@ -361,6 +415,37 @@ mod tests {
         assert_eq!(incomplete_tail(b"ab\x1b[A"), 5);
         assert_eq!(incomplete_tail(b"\x1b]11;rgb:ff\x1b\\x"), 14, "ended by ST");
         assert_eq!(incomplete_tail(b"\x1bx"), 2, "alt+x");
+    }
+
+    #[test]
+    fn a_split_display_reply_waits_for_the_rest() {
+        let mut carry = ReplyCarry::default();
+        let now = Instant::now();
+        assert!(carry.push(b"\x1b", now).is_empty());
+        assert!(carry.tick(true, now + Duration::from_millis(100)).is_empty());
+        let ready = carry.push(b"]11;rgb:1111/1111/1111\x1b\\", now + Duration::from_millis(150));
+        let mut facts = Display::default();
+        let (rest, done) = take_replies(&ready, &mut facts);
+        assert_eq!(rest, b"");
+        assert!(!done);
+        assert_eq!(facts.bg.as_deref(), Some("#111111"));
+    }
+
+    #[test]
+    fn a_lone_esc_is_forwarded_when_no_probe_is_waiting() {
+        let mut carry = ReplyCarry::default();
+        let now = Instant::now();
+        assert_eq!(carry.push(b"a\x1b", now), b"a");
+        assert_eq!(carry.tick(false, now + Duration::from_millis(100)), b"\x1b");
+    }
+
+    #[test]
+    fn a_partial_probe_reply_is_not_held_forever() {
+        let mut carry = ReplyCarry::default();
+        let now = Instant::now();
+        assert!(carry.push(b"\x1b[?", now).is_empty());
+        assert!(carry.tick(true, now + PROBE_HOLD - Duration::from_millis(1)).is_empty());
+        assert_eq!(carry.tick(true, now + PROBE_HOLD), b"\x1b[?");
     }
 
     #[test]
