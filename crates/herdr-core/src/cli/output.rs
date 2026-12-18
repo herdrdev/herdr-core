@@ -3,7 +3,9 @@
 use super::*;
 
 /// Writes to stdout. A reader that stops early (`| head`) is fine, not a
-/// panic like `print!`: false says it has gone.
+/// panic like `print!`: false says it has gone. Any other write error (a full
+/// disk, a closed stdout) stops output the same quiet way: nobody is left to
+/// read an error message on stdout either.
 pub(super) fn emit(text: &str) -> bool {
     use std::io::Write;
     std::io::stdout().write_all(text.as_bytes()).is_ok()
