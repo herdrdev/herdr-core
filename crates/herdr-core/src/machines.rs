@@ -220,7 +220,9 @@ pub fn login(paths: &crate::paths::Paths, to: Reach) -> Result<(), RpcError> {
     let mut cmd = ssh(paths, target, &["BatchMode=no", "ControlPersist=600"]);
     cmd.env_remove("SSH_ASKPASS").env("SSH_ASKPASS_REQUIRE", "never").arg(target).arg("exit");
     match cmd.status() {
-        Ok(s) if s.success() => Ok(()),
+        // ssh exits 255 on its own errors. Any other status is the remote
+        // `exit`'s, which repeats the last status of the shell's startup files.
+        Ok(s) if matches!(s.code(), Some(c) if c != 255) => Ok(()),
         Ok(_) => Err(RpcError::new("needs_login", format!("logging in to {target} failed"), "ssh said why, above")),
         Err(e) => Err(unreachable(to, &format!("cannot run ssh: {e}"))),
     }
