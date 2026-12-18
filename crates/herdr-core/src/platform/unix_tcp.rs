@@ -105,23 +105,6 @@ fn validate_parent_dir(path: &Path) -> io::Result<&Path> {
     Ok(parent)
 }
 
-fn publish_exclusive(tmp: &Path, path: &Path) -> io::Result<()> {
-    match super::rename_noreplace(tmp, path) {
-        Ok(()) => Ok(()),
-        #[cfg(not(target_os = "macos"))]
-        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EPERM | libc::EINVAL)) => {
-            // Some sandboxes/filesystems disallow renameat2; link() still fails with EEXIST if taken.
-            std::fs::hard_link(tmp, path)?;
-            if let Err(unlink_err) = std::fs::remove_file(tmp) {
-                let _ = std::fs::remove_file(path);
-                return Err(unlink_err);
-            }
-            Ok(())
-        }
-        Err(err) => Err(err),
-    }
-}
-
 fn write_endpoint(path: &Path, port: u16, secret: &[u8; 32], replace: bool) -> io::Result<()> {
     if port == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "loopback port must be nonzero"));
@@ -166,7 +149,7 @@ fn write_endpoint(path: &Path, port: u16, secret: &[u8; 32], replace: bool) -> i
             Err(err) => Err(err),
         }
     } else {
-        publish_exclusive(&tmp, path)
+        super::rename_noreplace(&tmp, path)
     };
     if let Err(err) = publish {
         let _ = std::fs::remove_file(&tmp);
