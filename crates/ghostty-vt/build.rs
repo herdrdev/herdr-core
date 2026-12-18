@@ -1,7 +1,10 @@
 //! Builds libghostty-vt from the pinned Ghostty submodule with Zig.
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod zig_args;
 
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -29,6 +32,9 @@ fn main() {
 
     let (target, host) = (std::env::var("TARGET").unwrap(), std::env::var("HOST").unwrap());
     let windows = target.contains("windows");
+    let args = zig_args::target_args(&target, &host);
+    let armv7_musl = target == "armv7-unknown-linux-musleabihf";
+    let src = if armv7_musl { with_armv7_musl_pic(&src, &out) } else { src };
     let mut zig = PathBuf::from(std::env::var("ZIG").unwrap_or_else(|_| "zig".into()));
     // Zig on Windows fails starting its helpers when PATH holds certain links
     // (the folder junctions some installers make): it only
@@ -41,9 +47,10 @@ fn main() {
             Some(std::env::join_paths([zig.parent().unwrap().to_path_buf(), root.join("System32"), root]).unwrap());
     }
     let mut build = Command::new(&zig);
-    // Baseline CPU, never this machine's: hc is copied to other machines
-    // (releases, `hc machine add`), whose CPUs may lack this one's features.
-    build.current_dir(&src).args(["build", "-Demit-lib-vt", "-Doptimize=ReleaseFast", "-Dcpu=baseline"]);
+    build.current_dir(&src).args(["build", "-Demit-lib-vt", "-Doptimize=ReleaseFast"]).args(args);
+    if armv7_musl {
+        build.arg(format!("-Dversion-string={version}"));
+    }
     if let Some(path) = clean_path {
         build.env("PATH", path);
     }
@@ -52,11 +59,6 @@ fn main() {
     // /usr/bin/xcodebuild exists but fails.
     if target.contains("apple") {
         build.arg("-Demit-xcframework=false");
-    }
-    // Building for another target than this machine (the static musl Linux
-    // release), or for Windows (its libc must be named): Zig must build for it too.
-    if target != host || windows {
-        build.arg(format!("-Dtarget={}", zig_target(&target)));
     }
     let status = build
         .arg("--prefix")
@@ -77,20 +79,42 @@ fn main() {
     println!("cargo:rustc-link-lib=static={}", if windows { "ghostty-vt-static" } else { "ghostty-vt" });
 }
 
-/// Cargo's target triple as Zig names it: `x86_64-unknown-linux-musl` ->
-/// `x86_64-linux-musl`, `aarch64-apple-darwin` -> `aarch64-macos`,
-/// `x86_64-pc-windows-msvc` -> `x86_64-windows-msvc`.
-fn zig_target(triple: &str) -> String {
-    let arch = triple.split('-').next().unwrap_or("native");
-    let os = if triple.contains("apple") {
-        "macos"
-    } else if triple.contains("windows") {
-        "windows"
+fn with_armv7_musl_pic(src: &Path, out: &Path) -> PathBuf {
+    let recipe = "pkg/simdutf/build.zig";
+    println!("cargo:rerun-if-changed={}", src.join("pkg").display());
+    let copy = out.join("ghostty-armv7-musl");
+    if copy.exists() {
+        fs::remove_dir_all(&copy).unwrap();
+    }
+    copy_source(src, &copy).expect("cannot copy Ghostty sources for ARMv7 musl");
+
+    let path = copy.join(recipe);
+    let source = fs::read_to_string(&path).unwrap();
+    let old = "target.result.abi == .musl or";
+    let fixed = "target.result.abi.isMusl() or";
+    if source.matches(old).count() == 1 {
+        fs::write(path, source.replace(old, fixed)).unwrap();
     } else {
-        "linux"
-    };
-    let abi = ["musl", "gnu", "msvc"].into_iter().find(|abi| triple.ends_with(abi));
-    abi.map_or(format!("{arch}-{os}"), |abi| format!("{arch}-{os}-{abi}"))
+        assert!(source.contains(fixed), "Ghostty's simdutf build changed; check PIC backport #15376");
+    }
+    copy
+}
+
+fn copy_source(src: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::create_dir(dest)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_str(), Some(".git" | ".zig-cache" | "zig-cache" | "zig-out" | "zig-pkg")) {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            copy_source(&entry.path(), &dest.join(name))?;
+        } else {
+            fs::copy(entry.path(), dest.join(name))?;
+        }
+    }
+    Ok(())
 }
 
 /// A program's full path, as the shell would find it.
