@@ -73,7 +73,7 @@ pub(super) fn ran(r: &Value) -> Result<Option<Out>, RpcError> {
     // An older hc (on another machine) ignores the wait: it only started it.
     if r.get("wait").is_none() {
         let fix = t.split_once('/').map(|(m, _)| format!(": hc machine update {m}")).unwrap_or_default();
-        println!("[hc] started as {t}, not waited on: that hc is older{fix}");
+        emit(&format!("[hc] started as {t}, not waited on: that hc is older{fix}\n"));
         std::process::exit(0);
     }
     let w = &r["wait"];
