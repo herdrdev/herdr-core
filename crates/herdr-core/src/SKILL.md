@@ -34,6 +34,10 @@ of them and take over. Exact flags: `hc <command> --help`.
 ## Delegate work and collect it
 
 1. Check `hc templates` for a ready-made role (reviewer, implementer...).
+   Templates are Markdown files in `~/.config/herdr-core/templates/<name>.md`
+   (Windows: `%APPDATA%\herdr-core\templates\<name>.md`), with frontmatter
+   (`command`, `description`, `ready`, `submit`, `stop`, `paste_gap_ms`) and
+   instructions in the body.
 2. Start the agent in the background, with the task in the same command,
    and ask it to report back to you.
 3. Keep working. When you need the result, wait for your children.
@@ -52,8 +56,9 @@ Without a template, start any interactive agent the same way
 Never use one-shot print modes: the agent must stay steerable. Don't let
 children start agents unless you say so. Codex needs `--no-daemon`.
 
-If a launch says the task was not sent, read the terminal first (a trust
-dialog may be open), fix that, then send the task. Don't blindly resend.
+If a launch says the task was not sent (core waits 60s by default for the
+agent to be ready), read the terminal first (a trust dialog may be open), fix
+that, then send the task. Don't blindly resend.
 
 ## Wait well
 
