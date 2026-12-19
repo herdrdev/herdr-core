@@ -769,3 +769,30 @@ fn title_changes_are_saved_shortly_after_not_right_away() {
     assert_eq!(saved(), "", "saved on a title change");
     wait_until("title saved", || saved() == "spin 9");
 }
+
+#[test]
+fn machines_sharing_a_home_keep_their_own_state() {
+    let s = Session::new();
+    let Some(machine) = herdr_core::platform::machine_id() else { return eprintln!("skipped: no machine id here") };
+    // Another machine's core already owns the usual folder (an NFS home).
+    let theirs = s.root.join("state/herdr-core/test");
+    std::fs::create_dir_all(&theirs).unwrap();
+    let core = serde_json::json!({"id": "0123456789abcdef", "name": "other", "machine_id": format!("other-{machine}")});
+    std::fs::write(theirs.join("core.json"), core.to_string()).unwrap();
+    std::fs::write(theirs.join("terminals.json"), "their terminals").unwrap();
+
+    let t = run(&s, &["sleep", "600"]);
+    let pid = get(&s, &t)["pid"].clone();
+    assert_ne!(status(&s)["core"]["id"], "0123456789abcdef", "an identity of its own");
+    s.json(&["server", "restart"]);
+    assert_eq!(get(&s, &t)["pid"], pid, "this machine's terminals are kept");
+    assert_eq!(std::fs::read_to_string(theirs.join("terminals.json")).unwrap(), "their terminals");
+    assert_eq!(std::fs::read_to_string(theirs.join("core.json")).unwrap(), core.to_string());
+    s.json(&["server", "stop"]);
+
+    // Machines whose ids are equal (one cloned image) are told apart by name.
+    let named = |args: &[&str]| s.cmd().env("HC_MACHINE", "node7").args(args).output().unwrap();
+    assert!(named(&["server", "start"]).status.success());
+    assert!(s.root.join("state/herdr-core@node7/test/core.json").is_file());
+    assert!(named(&["server", "stop"]).status.success());
+}
