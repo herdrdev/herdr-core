@@ -210,7 +210,8 @@ impl Core {
             let afar = crate::remote::display_address(&st, afar);
             return format!("<hc from=\"{afar}\">{text}</hc>");
         }
-        match sender.filter(|s| s.reported && target.is_some_and(|t| t.reported)) {
+        let has_status = |t: &Terminal| crate::status::active(t).is_some();
+        match sender.filter(|s| has_status(s) && target.is_some_and(has_status)) {
             Some(s) if reach => {
                 format!("<hc from=\"{}\" reach=\"hc send {} when done or stuck\">{text}</hc>", who(s), s.address)
             }
