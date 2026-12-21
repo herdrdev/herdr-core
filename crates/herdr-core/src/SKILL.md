@@ -82,6 +82,8 @@ hc run --bg --name web bun dev; hc wait web --output ready
 
 `hc run` without `--bg` waits like a shell, but checks in after a few
 minutes and leaves the program running; use the address it prints.
+Every run gets `cat` as `PAGER`, `GIT_PAGER` and `GH_PAGER`, so nothing waits
+on a pager; the `env` param of `terminal.run` sets your own.
 
 ## Steer or unstick an agent
 

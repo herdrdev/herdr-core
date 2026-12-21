@@ -174,6 +174,29 @@ fn pagers_never_hold_a_run_and_huge_output_keeps_its_tail() {
 }
 
 #[test]
+fn a_background_run_gets_cat_pagers_unless_the_caller_sets_them() {
+    use serde_json::json;
+    let s = Session::new();
+    let probe = |name: &str| {
+        let out = s.root.join(name);
+        (format!("echo \"$PAGER $GIT_PAGER $GH_PAGER\" > {}", out.display()), out)
+    };
+    let seen = |out: &std::path::Path| {
+        wait_until("probe output", || std::fs::read_to_string(out).is_ok_and(|t| t.ends_with('\n')));
+        std::fs::read_to_string(out).unwrap().trim().to_string()
+    };
+    let (line, out) = probe("plain");
+    s.json(&["run", "--bg", "sh", "-c", &line]);
+    assert_eq!(seen(&out), "cat cat cat", "nobody watches a --bg run: no pager may wait for input");
+
+    let (line, out) = probe("own");
+    let params = json!({"argv": ["sh", "-c", line], "env": {"GIT_PAGER": "less"}});
+    let reply = s.connect().call(1, "terminal.run", params);
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_eq!(seen(&out), "cat less cat", "what the caller sets stays");
+}
+
+#[test]
 fn a_program_that_says_it_stopped_working_returns_and_a_slow_one_keeps_running() {
     let s = Session::new();
     let (code, out) = hc(
