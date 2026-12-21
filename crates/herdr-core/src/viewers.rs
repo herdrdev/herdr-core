@@ -467,11 +467,15 @@ impl Core {
         let resized = screen.size() != (cols, rows);
         let old_cell = screen.cell_size();
         viewers[leader].display.apply(screen);
-        let cell_changed = old_cell != screen.cell_size();
+        let cell = screen.cell_size();
+        let cell_changed = old_cell != cell;
         if resized {
             screen.resize(cols, rows);
         }
         let relay = st.relays.entry(id).or_default();
+        // Against what the PTY got: a terminal run at the viewer's size and cell has 0 pixels yet.
+        let pixels_owed = relay.pty_cell != cell;
+        relay.pty_cell = cell;
         let negotiated = viewers[leader].size_control;
         let report_geometry = negotiated && (resized || cell_changed || relay.geometry_owed);
         if !negotiated {
@@ -492,6 +496,11 @@ impl Core {
                 v.conn.with(|out| out.repaint(v.channel, wire::RESIZE, &size));
             }
         }
+        if (resized || pixels_owed)
+            && let Some(link) = st.link(id)
+        {
+            link.send(&proto::json_frame(proto::RESIZE, id, &proto::Size::of(cols, rows, cell)));
+        }
         let rec = st.reg.terminals.get_mut(&id).expect("live terminal");
         let first_size = valid_size && !rec.sized;
         if valid_size {
@@ -500,9 +509,6 @@ impl Core {
         if resized {
             rec.cols = cols;
             rec.rows = rows;
-            if let Some(link) = st.link(id) {
-                link.send(&proto::json_frame(proto::RESIZE, id, &proto::Size { cols, rows }));
-            }
             if !first_size {
                 self.save_soon();
             }

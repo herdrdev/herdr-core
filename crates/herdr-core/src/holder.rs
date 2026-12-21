@@ -297,7 +297,7 @@ impl Holder {
                         t.rows = size.rows;
                         let pty = t.pty.clone();
                         drop(st);
-                        pty.resize(size.cols, size.rows);
+                        pty.resize(size.cols, size.rows, size.xpixel, size.ypixel);
                     }
                 }
                 proto::SIGNAL => {
