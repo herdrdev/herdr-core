@@ -25,7 +25,7 @@ pub(super) async fn terminal_wait(core: Ctx<'_>, p: WaitParams) -> Result<WaitRe
     // still waits for it), dropped once a wait ends unless a newer send replaced it.
     let key = p.caller.clone().filter(|_| bare).map(|c| (c, id));
     let after_turn = key.as_ref().and_then(|k| core.lock().last_send.get(k).copied());
-    let spec = WaitSpec { output: p.output, timeout, after_turn };
+    let spec = WaitSpec { output: p.output, timeout, after_turn, records: p.records };
     let r = watched(core, p.caller.clone(), id, spec).await;
     if r.ended
         && let Some(k) = key
@@ -159,6 +159,7 @@ pub(super) async fn wait_children_everywhere(
     let local = WaitParams {
         terminal: p.terminal.clone(),
         children: p.children,
+        records: p.records,
         output: None,
         timeout: p.timeout,
         caller: p.caller.clone(),
@@ -170,6 +171,7 @@ pub(super) async fn wait_children_everywhere(
         let params = json!({
             "terminal": format!("{}/{}", core.info.id, crate::terminals::address(parent)),
             "children": mode,
+            "records": p.records,
             "timeout": timeout.as_secs_f64(),
             "caller": p.caller.as_ref().map(|c| format!("{}/{c}", core.info.id)),
         });
@@ -273,10 +275,20 @@ pub(super) async fn wait_children(
         let address = crate::remote::display_address(st, &key);
         st.reg.terminals.values().filter(|t| t.parent.as_deref() == Some(address.as_str())).cloned().collect()
     };
+    let with_records = p.records;
+    // A working child record holds a done/idle root as busy; blocked/error still end.
+    let records_hold = |t: &Terminal| {
+        with_records
+            && !matches!(crate::status::state(t), Some("blocked" | "error"))
+            && crate::status::records_working(t)
+    };
     let busy = |t: &Terminal| {
         t.is_live()
             && !t.program_lost()
-            && (!t.reported || t.first_task_turn.is_some() || t.status.as_ref().is_some_and(|s| s.state == "working"))
+            && (!t.reported
+                || t.first_task_turn.is_some()
+                || t.status.as_ref().is_some_and(|s| s.state == "working")
+                || records_hold(t))
     };
     // While the caller waits on them, it needs no notes about them.
     let (start, _watching): (std::collections::HashMap<u32, u64>, Vec<Watching>) = {
@@ -309,8 +321,10 @@ pub(super) async fn wait_children(
         };
         let ready: Option<Vec<&Terminal>> = match any {
             true => {
-                let fresh: Vec<&Terminal> =
-                    kids.iter().filter(|t| news(t) && (!busy(t) || t.first_task_turn.is_none())).collect();
+                let fresh: Vec<&Terminal> = kids
+                    .iter()
+                    .filter(|t| news(t) && !records_hold(t) && (!busy(t) || t.first_task_turn.is_none()))
+                    .collect();
                 (!fresh.is_empty() || message.is_some() || !kids.iter().any(busy)).then_some(fresh)
             }
             false => (!kids.iter().any(busy)).then(|| kids.iter().collect()),

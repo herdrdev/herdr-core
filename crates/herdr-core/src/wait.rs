@@ -23,6 +23,8 @@ pub struct WaitSpec {
     pub timeout: Duration,
     /// End at once if this turn already ended (a wait right after a send).
     pub after_turn: Option<u64>,
+    /// Keep waiting while any child OSC 7501 record is still `working`.
+    pub records: bool,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug)]
@@ -53,6 +55,16 @@ pub struct WaitResult {
 /// Whether a status change from `prev` to `new` ends the wait.
 fn ends(prev: Option<&str>, new: Option<&str>) -> bool {
     new != Some("working") && (prev == Some("working") || new != prev)
+}
+
+/// With `--records`, a working child record keeps the terminal busy even when its
+/// root record says `done` or `idle`. Blocked and error still end the wait.
+fn wait_word(word: Option<String>, records_working: bool, records: bool) -> Option<String> {
+    if records && records_working && !matches!(word.as_deref(), Some("blocked" | "error")) {
+        Some("working".into())
+    } else {
+        word
+    }
 }
 
 /// Blocked or errored: no output is coming, the caller has to look.
@@ -173,15 +185,22 @@ impl Core {
         // Already not working: that is the answer. A program that never reported
         // is working until it exits. Not after a send whose turn hasn't started:
         // idle then is the old turn's word.
-        let now = crate::status::state(&start);
-        let pending = spec.after_turn.is_some() && !stuck(now);
-        let already =
-            if spec.output.is_some() { stuck(now) } else { start.reported && !pending && ends(Some("working"), now) };
+        let now = wait_word(
+            crate::status::state(&start).map(String::from),
+            crate::status::records_working(&start),
+            spec.records,
+        );
+        let pending = spec.after_turn.is_some() && !stuck(now.as_deref());
+        let already = if spec.output.is_some() {
+            stuck(now.as_deref())
+        } else {
+            start.reported && !pending && ends(Some("working"), now.as_deref())
+        };
         if already {
             return result(true, "status", None);
         }
         let deadline = tokio::time::Instant::now() + spec.timeout;
-        let mut prev = crate::status::state(&start).map(String::from);
+        let mut prev = now;
         let mut seen = String::new();
         let mut held = Vec::new();
         loop {
@@ -197,7 +216,11 @@ impl Core {
                     let Some(event) = event else { return result(true, "exit", None) };
                     match event["type"].as_str() {
                         Some("status") => {
-                            let new = crate::status::event_state(&event["data"]).map(String::from);
+                            let new = wait_word(
+                                crate::status::event_state(&event["data"]).map(String::from),
+                                crate::status::event_records_working(&event["data"]),
+                                spec.records,
+                            );
                             let stop = if spec.output.is_some() { stuck(new.as_deref()) } else { ends(prev.as_deref(), new.as_deref()) };
                             // A finish clears the status just before it says how the program
                             // ended: that is an exit, and its finished or lost event follows.
@@ -239,6 +262,16 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_flag_holds_done_while_a_record_is_working() {
+        assert_eq!(wait_word(Some("done".into()), true, true).as_deref(), Some("working"));
+        assert_eq!(wait_word(Some("idle".into()), true, true).as_deref(), Some("working"));
+        assert_eq!(wait_word(Some("done".into()), false, true).as_deref(), Some("done"));
+        assert_eq!(wait_word(Some("done".into()), true, false).as_deref(), Some("done"));
+        assert_eq!(wait_word(Some("blocked".into()), true, true).as_deref(), Some("blocked"));
+        assert_eq!(wait_word(Some("error".into()), true, true).as_deref(), Some("error"));
+    }
 
     #[test]
     fn what_ends_a_wait() {

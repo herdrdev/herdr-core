@@ -545,3 +545,71 @@ fn a_template_does_not_paste_into_a_blocked_startup_dialog() {
     assert_eq!(kids["ended"], true, "{kids}");
     assert_eq!(kids["children"][0]["status"], "blocked", "{kids}");
 }
+
+#[test]
+fn wait_records_keeps_waiting_while_a_child_record_is_working() {
+    let s = session();
+    let script = script(
+        &s,
+        "r state=working; w a; r state=done; r id=job/1:state=working; w b; r state=clear:id=job/1; r state=done; sleep 100",
+    );
+    let t = run(&s, &["sh", "-c", &script]);
+    touch(&s, "a");
+    wait_until("root done with child record", || {
+        get(&s, &t)["status"]["state"] == "done" && get(&s, &t)["records"]["job/1"]["state"] == "working"
+    });
+    let mut cmd = s.cmd();
+    cmd.args(["--json", "wait", &t, "--timeout", "10", "--records"]);
+    let wait = std::thread::spawn(move || serde_json::from_slice::<Value>(&cmd.output().unwrap().stdout).unwrap());
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!wait.is_finished(), "a working child record holds the wait");
+    touch(&s, "b");
+    let r = wait.join().unwrap();
+    assert_eq!(r["ended"], true, "{r}");
+    assert_eq!(r["reason"], "status", "{r}");
+    assert_eq!(r["status"], "done", "{r}");
+    assert_eq!(r["turn"], 1, "{r}");
+}
+
+#[test]
+fn wait_without_records_still_returns_on_root_done() {
+    let s = session();
+    let script = script(&s, "r state=working; w a; r state=done; r id=job/1:state=working; sleep 100");
+    let t = run(&s, &["sh", "-c", &script]);
+    touch(&s, "a");
+    wait_until("root done with child record", || {
+        get(&s, &t)["status"]["state"] == "done" && get(&s, &t)["records"]["job/1"]["state"] == "working"
+    });
+    let r = s.json(&["wait", &t, "--timeout", "5"]);
+    assert_eq!(r["ended"], true, "{r}");
+    assert_eq!(r["status"], "done", "{r}");
+    assert_eq!(r["turn"], 1, "{r}");
+}
+
+#[test]
+fn children_wait_records_waits_while_a_child_record_is_working() {
+    for mode in ["all", "any"] {
+        let s = session();
+        let p = run(&s, &["sh", "-c", "sleep 100"]);
+        let script = script(
+            &s,
+            "r state=working; w a; r state=done; r id=job/1:state=working; w b; r state=clear:id=job/1; r state=done; sleep 100",
+        );
+        let kid =
+            s.json(&["run", "--bg", "--parent", &p, "sh", "-c", &script])["address"].as_str().unwrap().to_string();
+        touch(&s, "a");
+        wait_until("child record working", || get(&s, &kid)["records"]["job/1"]["state"] == "working");
+        let mut cmd = s.cmd();
+        cmd.env("HC_TERMINAL_ID", &p).args(["--json", "wait", "--children", mode, "--records", "--timeout", "10"]);
+        let wait = std::thread::spawn(move || serde_json::from_slice::<Value>(&cmd.output().unwrap().stdout).unwrap());
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!wait.is_finished(), "{mode}: a working child record holds the wait");
+        touch(&s, "b");
+        let r = wait.join().unwrap();
+        assert_eq!(r["ended"], true, "{mode}: {r}");
+        assert_eq!(r["reason"], "children", "{mode}: {r}");
+        assert_eq!(r["children"][0]["terminal"], kid, "{mode}: {r}");
+        assert_eq!(r["children"][0]["ended"], true, "{mode}: {r}");
+        assert_eq!(r["children"][0]["status"], "done", "{mode}: {r}");
+    }
+}

@@ -60,6 +60,9 @@ dialog may be open), fix that, then send the task. Don't blindly resend.
 - `hc wait --children all`: until none of your children is working.
 - `hc wait --children any`: unseen news or the next update. Returns immediately if nobody is working and there's no news or message.
 - `hc wait <t>`: until that terminal stops working or exits.
+- Add `--records` to keep waiting while any OSC 7501 child record of the
+  terminal is still `working`: a root `done`/`idle` does not end the wait until
+  no child record is `working`. Blocked, error and exit still end it.
 - `hc wait <t> --output ready`: until it prints `ready`. It only sees output
   printed after the wait starts; if it may already be there, `hc read` first.
 

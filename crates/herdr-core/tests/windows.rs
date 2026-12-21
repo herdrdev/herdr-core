@@ -890,3 +890,45 @@ fn a_lost_kept_terminal_shows_what_its_program_left_above_the_new_shell() {
     let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle:?} missing: {text:?}"));
     assert!(at("left-on-screen") < at("this is a new shell") && at("this is a new shell") < at("after-2"), "{text:?}");
 }
+
+#[test]
+fn wait_records_keeps_waiting_while_a_child_record_is_working() {
+    let s = Session::new();
+    let gate_a = s.root.join("a");
+    let gate_b = s.root.join("b");
+    let agent = s.file(
+        "records.ps1",
+        &format!(
+            r#"$e = [char]27
+function report($s) {{ [Console]::Out.Write("$e]7501;$s$e\"); [Console]::Out.Flush() }}
+report "state=working"
+while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 20 }}
+report "state=done"
+report "id=job/1:state=working"
+while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 20 }}
+report "state=clear:id=job/1"
+report "state=done"
+Start-Sleep 30
+"#,
+            gate_a.display(),
+            gate_b.display()
+        ),
+    );
+    let t = s.bg(&["powershell", "-NoProfile", "-File", &agent]);
+    std::fs::write(&gate_a, "").unwrap();
+    wait_until("root done with child record", || {
+        let g = s.json(&["get", &t]);
+        g["status"]["state"] == "done" && g["records"]["job/1"]["state"] == "working"
+    });
+    let mut cmd = cmd(&s.name, &s.root);
+    cmd.args(["--json", "wait", &t, "--timeout", "15", "--records"]);
+    let wait = std::thread::spawn(move || serde_json::from_slice::<Value>(&cmd.output().unwrap().stdout).unwrap());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!wait.is_finished(), "a working child record holds the wait");
+    std::fs::write(&gate_b, "").unwrap();
+    let r = wait.join().unwrap();
+    assert_eq!(r["ended"], true, "{r}");
+    assert_eq!(r["reason"], "status", "{r}");
+    assert_eq!(r["status"], "done", "{r}");
+    assert_eq!(r["turn"], 1, "{r}");
+}
