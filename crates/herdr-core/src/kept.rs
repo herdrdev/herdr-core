@@ -60,7 +60,10 @@ impl Core {
             let _ = writeln!(io::stderr(), "core: kept terminals waiting for a holder: {e}");
             return;
         }
-        let (shell, restore_screen) = match crate::config::load(&self.paths.config)
+        let (shell, restore_screen) = match self
+            .config
+            .fresh()
+            .await
             .and_then(|settings| settings.shell().map(|shell| (shell, settings.restore_screen.unwrap_or(false))))
         {
             Ok(settings) => settings,
