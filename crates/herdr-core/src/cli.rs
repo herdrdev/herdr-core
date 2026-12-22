@@ -503,8 +503,9 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         Cmd::Kill(mut p) => {
             (p.terminal, p.caller) = (pick(p.terminal)?, Some(caller()));
             let r = call("terminal.kill", to(&p))?;
-            let human = describe(&r);
-            Out { json: r, human }
+            // Its argv can be a whole task brief; the caller needs how it ended, not the launch record.
+            let human = format!("{} {}", r["address"].as_str().unwrap_or("?"), summary(&r));
+            Out { json: if asked { r } else { short(&r) }, human }
         }
         Cmd::Rm(mut p) => {
             p.terminal = pick_finished(p.terminal)?;
