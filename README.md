@@ -93,6 +93,21 @@ their behavior. A bad setting reports a config error; a shell that cannot start
 reports `spawn_failed`. Recovery stays pending and retries, with errors in
 `core.log` (config) or `holder.log` (spawn); it never silently falls back to another shell.
 
+## History
+
+Each terminal keeps 5 MB of scrollback by default. `hc read --lines` and
+a viewer attaching with history can only reach back that far. Change it in
+the same config.toml:
+
+```toml
+history_mb = 20 # MB of scrollback kept per terminal
+```
+
+It applies to terminals started after the change, with no restart; running
+terminals keep the size they started with. How many lines fit depends on
+the lines: short ones (`line 12345`) kept about 2,600 at the default and
+11,900 at 20 MB.
+
 ## Draft wait
 
 Sends and parent notes wait for you to send or clear an unfinished draft,
