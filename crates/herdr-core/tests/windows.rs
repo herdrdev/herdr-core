@@ -732,7 +732,7 @@ fn interrupt_is_ctrl_c_the_program_takes() {
     // parent), a program must still get it.
     let s = Session::new();
     let t = s.bg(&["ping", "-t", "127.0.0.1"]);
-    s.shows(&t, "Reply from");
+    s.shows(&t, "TTL="); // ping localizes "Reply from".
     s.json(&["interrupt", &t, "--timeout", "5"]);
     wait_until("ping stopped", || s.json(&["get", &t])["state"] == "finished");
 }
