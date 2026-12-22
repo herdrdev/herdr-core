@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Where one core keeps its socket and state. `HC_SESSION` names an isolated core.
+#[derive(Clone)]
 pub struct Paths {
     pub socket: PathBuf,
     pub holder_socket: PathBuf,

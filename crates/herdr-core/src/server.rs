@@ -85,7 +85,8 @@ pub fn serve() -> io::Result<()> {
     let core = Core::start(paths, info)?;
     let bound = AsyncListener::bind(&socket)?;
 
-    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let result = runtime.block_on(async {
         let mut listener = AsyncListener::serve(bound)?;
         platform::start_logout_linger();
         crate::restart::discard(&core.paths);
@@ -125,20 +126,32 @@ pub fn serve() -> io::Result<()> {
                 _ = core.stop.notified() => break,
                 // Keep programs/screens, but only an explicit restart preserves environment.
                 _ = &mut term => {
-                    crate::restart::on_sigterm(&core);
+                    crate::restart::on_sigterm(&core).await;
                     break;
                 }
             }
         }
-        platform::remove_endpoint(&socket);
+        if core.restart.load(std::sync::atomic::Ordering::SeqCst) {
+            let until = crate::restart::deadline(&core);
+            let _ = crate::restart::bounded(until, move || platform::remove_endpoint(&socket)).await;
+        } else {
+            platform::remove_endpoint(&socket);
+        }
         finish(&core).await
-    })
+    });
+    if core.restart.load(std::sync::atomic::Ordering::SeqCst) {
+        runtime.shutdown_background();
+    }
+    result
 }
 
 /// Finish queued registry work before the runtime cancels its tasks (which still own Core).
-pub(crate) async fn finish(core: &Core) -> io::Result<()> {
+pub(crate) async fn finish(core: &Arc<Core>) -> io::Result<()> {
     if core.restart.load(std::sync::atomic::Ordering::SeqCst) {
-        core.handover().await?;
+        if let Err(e) = core.handover().await {
+            crate::restart::report(format!("incomplete restart handoff: {e}"));
+        }
+        return Ok(());
     }
     if let Err(e) = core.flush_saved().await {
         let _ = writeln!(io::stderr(), "core: final registry flush failed: {}", e.message);
