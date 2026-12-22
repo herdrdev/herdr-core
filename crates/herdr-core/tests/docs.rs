@@ -43,7 +43,11 @@ fn documents_are_versioned_persisted_and_evented() {
         json!({"version": 1})
     );
     let event = next_event(&mut events, |m| m["params"]["type"] == "doc");
-    assert_eq!(event["params"]["data"], json!({"name": "app", "version": 1}));
+    let data = &event["params"]["data"];
+    assert_eq!(
+        (&data["name"], &data["version"], &data["actor"]),
+        (&json!("app"), &json!(1), &json!({"kind": "client"}))
+    );
     assert!(event["params"].get("terminal").is_none());
     let stale = c.call(3, "doc.set", json!({"name": "app", "value": "stale", "version": 0}));
     assert_eq!(stale["error"]["data"]["kind"], "conflict");
@@ -51,12 +55,14 @@ fn documents_are_versioned_persisted_and_evented() {
     s.hc(&["server", "restart"]);
     s.json(&["server", "status"]);
     let mut c = s.connect();
-    assert_eq!(c.call(4, "doc.get", json!({"name": "app"}))["result"], json!({"value": value, "version": 1}));
+    let stored = c.call(4, "doc.get", json!({"name": "app"}))["result"].clone();
+    assert_eq!((&stored["value"], &stored["version"]), (&value, &json!(1)));
     assert_eq!(
         c.call(5, "doc.set", json!({"name": "app", "value": null, "version": 1}))["result"],
         json!({"version": 2})
     );
-    assert_eq!(c.call(6, "doc.get", json!({"name": "app"}))["result"], json!({"value": null, "version": 2}));
+    let deleted = c.call(6, "doc.get", json!({"name": "app"}))["result"].clone();
+    assert_eq!((&deleted["value"], &deleted["version"]), (&json!(null), &json!(2)));
     s.hc(&["server", "stop"]);
     s.json(&["server", "status"]);
     assert_eq!(s.connect().call(7, "doc.get", json!({"name": "app"}))["result"]["version"], 2);
@@ -147,10 +153,8 @@ fn reconnecting_a_machine_tells_document_readers_to_refetch() {
     let missed = next_event(&mut events, |m| m["method"] == "missed");
     assert!(missed["params"]["seq"].is_u64());
     assert_eq!(missed["params"]["terminals"], json!([]));
-    assert_eq!(
-        c.call(3, "doc.get", json!({"on": "rohan", "name": "app"}))["result"],
-        json!({"value": "during gap", "version": 2})
-    );
+    let got = c.call(3, "doc.get", json!({"on": "rohan", "name": "app"}))["result"].clone();
+    assert_eq!((&got["value"], &got["version"]), (&json!("during gap"), &json!(2)));
 }
 
 #[test]
@@ -169,12 +173,89 @@ fn documents_work_through_another_core_without_rewriting_json() {
         c.call(1, "doc.set", json!({"on": "desktop", "name": "app", "value": value, "version": 0}))["result"]["version"],
         1
     );
+    let got = c.call(2, "doc.get", json!({"on": "desktop", "name": "app"}))["result"].clone();
     assert_eq!(
-        c.call(2, "doc.get", json!({"on": "desktop", "name": "app"}))["result"],
-        json!({"value": value, "version": 1})
+        (&got["value"], &got["version"], &got["actor"]),
+        (&value, &json!(1), &json!({"kind": "client"})),
+        "the value is not rewritten; who wrote it is core's"
     );
     let event = next_event(&mut events, |m| m["params"]["type"] == "doc");
-    assert_eq!(event["params"]["data"], json!({"name": "app", "version": 1}));
+    let data = &event["params"]["data"];
+    assert_eq!(
+        (&data["name"], &data["version"], &data["actor"]),
+        (&json!("app"), &json!(1), &json!({"kind": "client"}))
+    );
     assert_eq!(event["params"]["machine"], "desktop");
     assert_eq!(c.call(3, "doc.get", json!({"name": "app"}))["result"]["version"], 0);
+}
+
+#[test]
+fn every_version_names_who_wrote_it_and_when() {
+    let s = Session::new();
+    s.json(&["server", "status"]);
+    let mut c = s.connect();
+    let mut events = s.connect();
+    events.call(1, "events.subscribe", json!({"docs": ["app"]}));
+    let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    c.call(2, "doc.set", json!({"name": "app", "value": 1, "version": 0, "caller": "t1"}));
+    let got = c.call(3, "doc.get", json!({"name": "app"}))["result"].clone();
+    assert_eq!(got["actor"], json!({"kind": "agent", "terminal": "t1"}), "a terminal is an agent");
+    assert!(got["at"].as_u64().is_some_and(|at| at >= before), "{got}");
+    let event = next_event(&mut events, |m| m["params"]["type"] == "doc");
+    assert_eq!((&event["params"]["data"]["actor"], &event["params"]["data"]["at"]), (&got["actor"], &got["at"]));
+
+    c.call(4, "doc.set", json!({"name": "app", "value": 2, "version": 1, "caller": "desktop-7f3"}));
+    assert_eq!(
+        c.call(5, "doc.get", json!({"name": "app"}))["result"]["actor"],
+        json!({"kind": "client", "id": "desktop-7f3"})
+    );
+    assert_eq!(
+        c.call(6, "doc.get", json!({"name": "never"}))["result"],
+        json!({"value": null, "version": 0}),
+        "no actor yet"
+    );
+    s.hc(&["server", "restart"]);
+    let mut c = s.connect();
+    assert_eq!(c.call(7, "doc.get", json!({"name": "app"}))["result"]["actor"]["id"], "desktop-7f3", "kept");
+}
+
+#[test]
+fn a_terminal_writing_a_document_on_a_machine_is_named_as_it_is_seen_from_each_side() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    s.json(&["machine", "add", "rohan"]);
+    let mut events = s.connect();
+    events.call(1, "events.subscribe", json!({"docs": ["app"]}));
+    let mut c = s.connect();
+    let set = c.call(2, "doc.set", json!({"name": "app", "value": 1, "version": 0, "on": "rohan", "caller": "t1"}));
+    assert!(set["error"].is_null(), "{set}");
+    let here = c.call(3, "doc.get", json!({"name": "app", "on": "rohan"}))["result"].clone();
+    assert_eq!(here["actor"], json!({"kind": "agent", "terminal": "t1"}), "our t1, seen from here");
+    let event = next_event(&mut events, |m| m["params"]["type"] == "doc" && m["params"]["machine"] == "rohan");
+    assert_eq!(event["params"]["data"]["actor"]["terminal"], "t1");
+    rohan.json(&["server", "status"]);
+    let there = rohan.connect().call(4, "doc.get", json!({"name": "app"}))["result"].clone();
+    let terminal = there["actor"]["terminal"].as_str().unwrap().to_string();
+    assert!(terminal.ends_with("/t1") && terminal != "t1", "rohan's own t1 did not write it: {there}");
+}
+
+#[test]
+fn a_claimed_actor_decides_nothing() {
+    let s = Session::new();
+    s.json(&["server", "status"]);
+    let mut c = s.connect();
+    c.call(1, "doc.set", json!({"name": "app", "value": 1, "version": 0}));
+    // Claiming to be an agent, with an actor of its own choosing, wins no write the version refuses.
+    let forged = json!({"kind": "agent", "terminal": "t1"});
+    let stale = c.call(2, "doc.set", json!({"name": "app", "value": 2, "version": 0, "caller": "t1", "actor": forged}));
+    assert_eq!(stale["error"]["data"]["kind"], "conflict", "{stale}");
+    let kept = c.call(3, "doc.get", json!({"name": "app"}))["result"].clone();
+    assert_eq!((&kept["value"], &kept["actor"]), (&json!(1), &json!({"kind": "client"})));
+    // The stamp is made from `caller` alone; an `actor` param is not taken as given.
+    c.call(4, "doc.set", json!({"name": "app", "value": 3, "version": 1, "caller": "app-1", "actor": forged}));
+    assert_eq!(
+        c.call(5, "doc.get", json!({"name": "app"}))["result"]["actor"],
+        json!({"kind": "client", "id": "app-1"})
+    );
 }
