@@ -3964,6 +3964,16 @@
           }
         },
         {
+          "description": "Wait while any OSC 7501 child record of the terminal is still `working`.\nA root `done` or `idle` does not end the wait until no child record is\n`working`; blocked, error and exit still end it.",
+          "name": "records",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Wait while any OSC 7501 child record of the terminal is still `working`.\nA root `done` or `idle` does not end the wait until no child record is\n`working`; blocked, error and exit still end it.",
+            "type": "boolean"
+          }
+        },
+        {
           "description": "The terminal; with `children`, whose children (default: the caller).",
           "name": "terminal",
           "required": false,
