@@ -98,6 +98,7 @@ pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Resu
             "homebrew" => "brew upgrade herdr-core",
             "nix" => "update it in your Nix configuration",
             "mise" => "mise upgrade herdr-core",
+            "scoop" => "scoop update herdr-core",
             _ => {
                 return Err(refused(
                     format!("{} isn't writable by you", dest.parent().unwrap().display()),
