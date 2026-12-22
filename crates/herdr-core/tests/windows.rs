@@ -784,6 +784,36 @@ fn the_folder_a_shell_moves_to_is_seen_and_a_lost_kept_shell_returns_there() {
 }
 
 #[test]
+fn growing_a_scrolled_terminal_keeps_the_console_cursor_on_the_prompt() {
+    let s = Session::new();
+    let run = |rows: u16, argv: &[&str]| {
+        let params = json!({"argv": argv, "size": {"cols": 80, "rows": rows}, "wait": false});
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "terminal.run", "params": params});
+        let out = connect_once(&s, std::process::Stdio::piped(), Some(&format!("{request}\n")));
+        let reply: Value = serde_json::from_str(&out).unwrap();
+        reply["result"]["address"].as_str().unwrap().to_owned()
+    };
+    // Growing pulls a line back from scrollback. PSReadLine uses the console's
+    // cursor row to position the next edit, so a stale row overwrites output.
+    let probe = s.file(
+        "cursor.ps1",
+        r#"1..20 | ForEach-Object { [Console]::WriteLine("line $_") }
+[Console]::Write("prompt> ")
+while ([Console]::WindowHeight -eq 8) { Start-Sleep -Milliseconds 20 }
+$row = [Console]::CursorTop
+[Console]::SetCursorPosition(8, $row)
+[Console]::Write("typed")
+"#,
+    );
+    let inner = run(8, &["powershell", "-NoProfile", "-File", &probe]);
+    s.shows(&inner, "prompt>");
+    run(9, &[BIN, "attach", &inner]);
+    s.shows(&inner, "typed");
+    let screen = s.read(&inner);
+    assert!(screen.contains("prompt> typed"), "{screen}");
+}
+
+#[test]
 fn programs_get_the_cores_answers_to_their_questions() {
     let conpty = Path::new(BIN).parent().unwrap().join(r"conpty\conpty.dll");
     assert!(
