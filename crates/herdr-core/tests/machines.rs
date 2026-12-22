@@ -492,6 +492,41 @@ fn a_login_banner_does_not_get_in_the_way() {
 }
 
 #[test]
+fn fake_nohc_host_has_private_state_and_no_core() {
+    let s = Session::new();
+    let (_, ssh) = fake_ssh(&s, &[]);
+    let nohc = s.root.join("nohc");
+    let check = format!(
+        "test \"$HOME\" = '{}' && test \"$XDG_RUNTIME_DIR\" = '{}' && test \"$XDG_STATE_HOME\" = '{}' && \
+         test \"$XDG_CONFIG_HOME\" = '{}' && test \"$PATH\" = '{}' && test \"$HC_SESSION\" = test && \
+         test \"$HC_TEST_ISOLATED\" = 1 && test \"$HC_SETTLE_MS\" = 0 && \
+         test -z \"$(command -v herdr-core 2>/dev/null)\"",
+        nohc.join("home").display(),
+        nohc.join("run").display(),
+        nohc.join("state").display(),
+        nohc.join("config").display(),
+        nohc.join("bin").display(),
+    );
+    let out = std::process::Command::new("/bin/sh").arg(&ssh).args(["nohc", &check]).output().unwrap();
+    assert!(out.status.success(), "nohc is not isolated: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn fake_hosts_use_only_private_tools() {
+    let mut bare = Session::new();
+    bare.bin = bare.root.join("bin/herdr-core");
+    let s = Session::new();
+    let (_, ssh) = fake_ssh(&s, &[("bare", &bare)]);
+    let check = "case \":$PATH:\" in *:/usr/bin:*|*:/bin:*) exit 1;; esac; \
+                 for t in sh uname id mkdir mktemp rm head wc tar readlink chmod mv ln; do \
+                   command -v \"$t\" >/dev/null || exit 1; \
+                 done; \
+                 ! command -v herdr-core >/dev/null 2>&1";
+    let out = std::process::Command::new("/bin/sh").arg(&ssh).args(["bare", check]).output().unwrap();
+    assert!(out.status.success(), "fake host uses host tools: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
 fn adding_says_what_went_wrong_and_saves_nothing() {
     let rohan = Session::new();
     let mut s = Session::new();
