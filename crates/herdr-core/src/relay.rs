@@ -34,6 +34,8 @@ pub struct Relay {
     pub win32_input: bool,
     /// Mode 2048 was enabled with no viewer to report the grid.
     pub(crate) geometry_owed: bool,
+    /// The cell size the holder last sized the PTY's pixels with ((0, 0): none yet).
+    pub(crate) pty_cell: (u32, u32),
     /// An image the screen answered went to viewers, and none has answered yet.
     waiting: bool,
     /// Where, in the screen's pending replies, those after that image begin.

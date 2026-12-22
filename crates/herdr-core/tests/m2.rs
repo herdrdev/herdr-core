@@ -98,6 +98,54 @@ fn queries_are_answered_once_by_the_core_with_the_viewers_colors() {
     assert!(s.json(&["read", &t2])["text"].as_str().unwrap().contains("2828/2c2c/3434"));
 }
 
+/// A program that prints `PX rows cols xpixel ypixel` from `TIOCGWINSZ` at each of `marks`.
+fn pixel_probe(s: &Session, marks: &[&str]) -> String {
+    std::fs::write(
+        s.root.join("px.py"),
+        "import fcntl, struct, termios\n\
+         print('PX', *struct.unpack('4H', fcntl.ioctl(0, termios.TIOCGWINSZ, bytes(8))))\n",
+    )
+    .unwrap();
+    let px = format!("python3 {}", s.root.join("px.py").display());
+    let steps: String = marks.iter().map(|m| format!("w {m}; {px}; ")).collect();
+    script(s, &format!("{steps}sleep 100"))
+}
+
+#[test]
+fn the_pty_size_carries_the_leading_viewers_cell_pixels() {
+    let s = Session::new();
+    let t = run(&s, &["sh", "-c", &pixel_probe(&s, &["go", "cell", "size"])]);
+    let mut v = Viewer::attach(&s, &t, 80, 24, json!({"display": {"cell": [9, 18]}}));
+    go(&s);
+    v.shows("PX 24 80 720 432");
+    // A new cell alone (e.g. a font size change) reaches the program too.
+    v.conn.send(v.channel, wire::FACTS, br#"{"cell":[10,20]}"#);
+    v.conn.call("terminal.get", json!({"terminal": t}));
+    touch(&s, "cell");
+    v.shows("PX 24 80 800 480");
+    v.conn.send(v.channel, wire::RESIZE, &[90, 0, 20, 0]);
+    v.conn.call("terminal.get", json!({"terminal": t}));
+    touch(&s, "size");
+    v.shows("PX 20 90 900 400");
+}
+
+#[test]
+fn a_terminal_run_at_the_viewers_size_and_cell_gets_its_pixels_on_attach() {
+    // As the app starts one in a pane: nothing about the grid changes on attach.
+    let s = Session::new();
+    s.json(&["server", "start"]);
+    let params = json!({
+        "argv": ["sh", "-c", pixel_probe(&s, &["go"])],
+        "size": {"cols": 80, "rows": 24},
+        "display": {"cell": [9, 18]},
+    });
+    let t = s.connect().call(1, "terminal.run", params)["result"]["address"].as_str().unwrap().to_string();
+    let mut v = Viewer::attach(&s, &t, 80, 24, json!({"display": {"cell": [9, 18]}}));
+    v.conn.call("terminal.get", json!({"terminal": t}));
+    go(&s);
+    v.shows("PX 24 80 720 432");
+}
+
 #[test]
 fn display_changes_notify_an_idle_subscribed_program() {
     let s = Session::new();
