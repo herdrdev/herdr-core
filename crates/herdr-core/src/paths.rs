@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Where one core keeps its socket and state. `HC_SESSION` names an isolated core.
+/// `HC_MACHINE` names this machine's state folder in a home other machines share.
 pub struct Paths {
     pub socket: PathBuf,
     pub holder_socket: PathBuf,
@@ -24,8 +25,19 @@ pub(crate) fn config_path(config_home: PathBuf) -> PathBuf {
 impl Paths {
     pub fn from_env() -> Result<Paths, RpcError> {
         let session = session(std::env::var("HC_SESSION").ok())?;
+        let machine = std::env::var("HC_MACHINE").ok();
+        let machine = machine.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let (state_home, config_home) = crate::platform::data_dirs();
-        let state = xdg("XDG_STATE_HOME", state_home).join("herdr-core").join(&session);
+        let state_home = xdg("XDG_STATE_HOME", state_home);
+        let owner = || {
+            let core = state_home.join("herdr-core").join(&session).join("core.json");
+            read_state::<Option<Owner>>(&core).ok().flatten()?.machine_id
+        };
+        let folder = match machine {
+            Some(name) => format!("herdr-core@{}", folder_name("HC_MACHINE", name)?),
+            None => state_folder(owner, crate::platform::home_machine_id()),
+        };
+        let state = state_home.join(folder).join(&session);
         let config = config_path(config_home);
         // Where sockets go (Windows: the named pipe namespace), and their name prefix.
         let (run, prefix) = crate::platform::endpoints(&state);
@@ -59,6 +71,27 @@ impl Paths {
         private_dir(&self.state)?;
         private_dir(self.socket.parent().expect("socket has a parent"))?;
         private_dir(self.holder_socket.parent().expect("socket has a parent"))
+    }
+}
+
+/// Who `core.json` says the state belongs to.
+#[derive(serde::Deserialize)]
+struct Owner {
+    machine_id: Option<String>,
+}
+
+/// A home several machines share (NFS) has one state home. Whoever's core
+/// first wrote `herdr-core/<session>` keeps it, so nothing moves on one
+/// machine; any other machine gets its own `herdr-core@<id>` beside it, never
+/// someone else's terminals. Without an id here, it is ours, as before.
+fn state_folder(owner: impl FnOnce() -> Option<String>, this: Option<String>) -> String {
+    use sha2::Digest;
+    match this {
+        Some(this) if owner().is_some_and(|owner| owner != this) => {
+            let digest = sha2::Sha256::digest(format!("herdr-core {this}"));
+            format!("herdr-core@{}", digest[..6].iter().map(|b| format!("{b:02x}")).collect::<String>())
+        }
+        _ => "herdr-core".into(),
     }
 }
 
@@ -112,11 +145,14 @@ pub(crate) fn session_name() -> Result<String, RpcError> {
 /// dropped (cmd's `set X=a & ...` keeps the one before `&`); characters a
 /// path can't hold are refused.
 fn session(raw: Option<String>) -> Result<String, RpcError> {
-    let name = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("default");
+    folder_name("HC_SESSION", raw.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("default"))
+}
+
+fn folder_name(var: &str, name: &str) -> Result<String, RpcError> {
     if name == "." || name == ".." || name.chars().any(|c| c.is_control() || r#"/\:*?"<>|"#.contains(c)) {
         return Err(RpcError::new(
             "usage",
-            format!("HC_SESSION {name:?} can't be a folder name"),
+            format!("{var} {name:?} can't be a folder name"),
             "use letters, digits, - _ .",
         ));
     }
@@ -137,6 +173,20 @@ mod tests {
         super::write_atomic(&dir.join("ok.json"), b"[1,2]").unwrap();
         assert_eq!(super::read_state::<Vec<u32>>(&dir.join("ok.json")).unwrap(), [1, 2]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_shared_home_keeps_each_machines_state_apart() {
+        let folder = |owner: Option<&str>, this: Option<&str>| {
+            super::state_folder(|| owner.map(Into::into), this.map(Into::into))
+        };
+        assert_eq!(folder(None, Some("a")), "herdr-core", "the first machine takes the usual folder");
+        assert_eq!(folder(Some("a"), Some("a")), "herdr-core", "and keeps it");
+        assert_eq!(folder(Some("a"), None), "herdr-core", "no id here: as before");
+        let b = folder(Some("a"), Some("b"));
+        assert!(b.starts_with("herdr-core@") && b.len() == "herdr-core@".len() + 12, "{b}");
+        assert_eq!(folder(Some("c"), Some("b")), b, "the same machine finds the same folder");
+        assert_ne!(folder(Some("a"), Some("c")), b);
     }
 
     #[test]

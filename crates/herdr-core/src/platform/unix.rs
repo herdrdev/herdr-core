@@ -665,18 +665,30 @@ pub fn hostname() -> String {
 /// can't be read. One source only: a second one that disagrees, read when
 /// the first fails once, would look like a copy and forget live terminals.
 pub fn machine_id() -> Option<String> {
+    // The kernel's copy of IOPlatformUUID, without running ioreg: paths read it on every call.
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("ioreg").args(["-rd1", "-c", "IOPlatformExpertDevice"]).output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let line = text.lines().find(|l| l.contains("\"IOPlatformUUID\""))?;
-        line.rsplit('"').nth(1).map(String::from)
+        unsafe extern "C" {
+            fn gethostuuid(id: *mut u8, wait: *const libc::timespec) -> libc::c_int;
+        }
+        let mut id = [0u8; 16];
+        let wait = libc::timespec { tv_sec: 1, tv_nsec: 0 };
+        if unsafe { gethostuuid(id.as_mut_ptr(), &wait) } != 0 {
+            return None;
+        }
+        let hex: String = id.iter().map(|b| format!("{b:02X}")).collect();
+        Some(format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]))
     }
     #[cfg(not(target_os = "macos"))]
     std::fs::read_to_string("/etc/machine-id")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s != "uninitialized")
+}
+
+/// This machine's id where its state home may be another machine's too (an NFS home).
+pub fn home_machine_id() -> Option<String> {
+    machine_id()
 }
 
 /// Identity of this boot, not just the machine that owns the disk.
