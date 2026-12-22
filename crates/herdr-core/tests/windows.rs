@@ -732,7 +732,7 @@ fn interrupt_is_ctrl_c_the_program_takes() {
     // parent), a program must still get it.
     let s = Session::new();
     let t = s.bg(&["ping", "-t", "127.0.0.1"]);
-    s.shows(&t, "Reply from");
+    s.shows(&t, "TTL="); // ping localizes "Reply from".
     s.json(&["interrupt", &t, "--timeout", "5"]);
     wait_until("ping stopped", || s.json(&["get", &t])["state"] == "finished");
 }
@@ -781,6 +781,36 @@ fn the_folder_a_shell_moves_to_is_seen_and_a_lost_kept_shell_returns_there() {
         r["state"] == "live" && r["pid"].as_u64().is_some_and(|p| p != old)
     });
     assert_eq!(std::fs::canonicalize(s.json(&["get", &shell])["cwd"].as_str().unwrap()).unwrap(), expected);
+}
+
+#[test]
+fn growing_a_scrolled_terminal_keeps_the_console_cursor_on_the_prompt() {
+    let s = Session::new();
+    let run = |rows: u16, argv: &[&str]| {
+        let params = json!({"argv": argv, "size": {"cols": 80, "rows": rows}, "wait": false});
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "terminal.run", "params": params});
+        let out = connect_once(&s, std::process::Stdio::piped(), Some(&format!("{request}\n")));
+        let reply: Value = serde_json::from_str(&out).unwrap();
+        reply["result"]["address"].as_str().unwrap().to_owned()
+    };
+    // Growing pulls a line back from scrollback. PSReadLine uses the console's
+    // cursor row to position the next edit, so a stale row overwrites output.
+    let probe = s.file(
+        "cursor.ps1",
+        r#"1..20 | ForEach-Object { [Console]::WriteLine("line $_") }
+[Console]::Write("prompt> ")
+while ([Console]::WindowHeight -eq 8) { Start-Sleep -Milliseconds 20 }
+$row = [Console]::CursorTop
+[Console]::SetCursorPosition(8, $row)
+[Console]::Write("typed")
+"#,
+    );
+    let inner = run(8, &["powershell", "-NoProfile", "-File", &probe]);
+    s.shows(&inner, "prompt>");
+    run(9, &[BIN, "attach", &inner]);
+    s.shows(&inner, "typed");
+    let screen = s.read(&inner);
+    assert!(screen.contains("prompt> typed"), "{screen}");
 }
 
 #[test]

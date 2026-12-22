@@ -3,12 +3,12 @@
 # hc gives programs (7501, DA), so hc ships this one. Pinned and checked.
 param([Parameter(Mandatory)][string]$Dest)
 $ErrorActionPreference = "Stop"
-$version = "1.24.260710001"
-$url = "https://github.com/microsoft/terminal/releases/download/v1.24.11911.0/Microsoft.Windows.Console.ConPTY.$version.nupkg"
+$version = "1.25.261218001"
+$url = "https://github.com/microsoft/terminal/releases/download/v1.25.3521.0/Microsoft.Windows.Console.ConPTY.$version.nupkg"
 $sha = @{
-    nupkg = "9382ad7becb7e4d84e300578d8e4f4df28f43d979d9055d978c42913c47e0e9d"
-    "runtimes/win-x64/native/conpty.dll" = "39fba2713e2495117b1591ae8c32a3b904bea7aa66069cf7815e2844c76d75d8"
-    "build/native/runtimes/x64/OpenConsole.exe" = "b7fd936c2668b87b9ecf7b3366dc6568afc1c6f981874cba3e955a1c35cf8160"
+    nupkg = "f0e5278a08569c35e7dc132d8f49b25b2e12cd943098c5dc94415f48b5242036"
+    "runtimes/win-x64/native/conpty.dll" = "0942fb3251d93a0da10fdb14a67addd841ed884fa2e3198edebcf11a226d6a12"
+    "build/native/runtimes/x64/OpenConsole.exe" = "df8593637a0609b291633c5652bdf887b3d7375c2e68194f56a6593525744980"
 }
 function Check($path, $want) {
     # .NET, not Get-FileHash: that one fails when PowerShell 7 starts 5.1.
