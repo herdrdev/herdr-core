@@ -291,12 +291,32 @@ fn unreachable(to: Reach, why: &str) -> RpcError {
     RpcError::new("unreachable", format!("cannot reach {target}: {why}"), hint)
 }
 
-/// ssh refused us a login only a person can give (code, password, key).
+/// ssh refused us a login only a person can give (code, password, key), or
+/// waits on a check a person passes in a browser (Tailscale SSH's).
 fn wants_login(err: &str) -> bool {
     // Too many keys offered (sshd's MaxAuthTries) fails auth the same way; retrying fast gets banned.
     err.contains("Too many authentication failures")
+        || err.contains("To authenticate, visit:")
         || err.contains("Permission denied")
             && ["publickey", "keyboard-interactive", "password"].iter().any(|k| err.contains(k))
+}
+
+/// What a dial reports when `wants_login` holds. Never ssh's own words: they
+/// may carry a check's link.
+fn needs_login(to: Reach) -> RpcError {
+    let target = to.target;
+    if cfg!(windows) && !to.via {
+        return RpcError::new(
+            "needs_login",
+            format!("SSH authentication to {target} failed"),
+            format!("check that `ssh {target}` logs in without a password prompt (keys or an agent)"),
+        );
+    }
+    RpcError::new(
+        "needs_login",
+        format!("{target} wants a login by a person (a password, a code or a browser check)"),
+        format!("run `{}` in a terminal", to.add()),
+    )
 }
 
 /// An open pipe to the core there, past its hello.
@@ -366,9 +386,17 @@ async fn dial_once(
             }
         }
     };
-    let reply = tokio::time::timeout(Duration::from_secs(20), reply).await;
-    let reply = match reply {
-        Err(_) => return Err(unreachable(to, "no answer within 20 s")),
+    let wait = crate::input::env_ms("HC_DIAL_MS", 20_000);
+    let reply = match tokio::time::timeout(wait, reply).await {
+        Err(_) => {
+            // ssh may still be waiting on a person: read what it said so far.
+            let mut err = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_millis(100), stderr.read_to_end(&mut err)).await;
+            if wants_login(&String::from_utf8_lossy(&err)) {
+                return Err(needs_login(to));
+            }
+            return Err(unreachable(to, &format!("no answer within {} s", wait.as_secs())));
+        }
         Ok(Some(reply)) => reply,
         Ok(None) => {
             // Bounded: something it started may hold stderr open, and a dial
@@ -399,18 +427,7 @@ async fn dial_once(
                 ));
             }
             if wants_login(&err) {
-                if cfg!(windows) && !to.via {
-                    return Err(RpcError::new(
-                        "needs_login",
-                        format!("SSH authentication to {target} failed"),
-                        format!("check that `ssh {target}` logs in without a password prompt (keys or an agent)"),
-                    ));
-                }
-                return Err(RpcError::new(
-                    "needs_login",
-                    format!("{target} wants a login typed by a person (a password or a code)"),
-                    format!("run `{}` in a terminal", to.add()),
-                ));
+                return Err(needs_login(to));
             }
             let why = err.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("the connection closed");
             return Err(unreachable(to, why.trim()));

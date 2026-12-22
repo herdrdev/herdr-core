@@ -425,6 +425,21 @@ fn a_box_that_asks_for_a_code_is_added_from_a_terminal() {
 }
 
 #[test]
+fn a_login_waiting_on_a_browser_check_needs_a_login_not_unreachable() {
+    let mut s = Session::new();
+    let ssh = executable(
+        &s,
+        "#!/bin/sh\necho '# Tailscale SSH requires an additional check.' >&2\n\
+         echo '# To authenticate, visit: https://login.example/a/secret' >&2\nexec sleep 100\n",
+    );
+    s.env.push(("HC_SSH".into(), ssh));
+    s.env.push(("HC_DIAL_MS".into(), "500".into()));
+    let (_, error) = s.err(&["--json", "machine", "add", "tailnet-box"]);
+    assert_eq!(error["error"]["kind"], "needs_login", "{error}");
+    assert!(!error.to_string().contains("login.example"), "the check's link stays out: {error}");
+}
+
+#[test]
 fn a_box_without_hc_gets_this_one_when_you_say_yes() {
     let mut bare = Session::new();
     bare.bin = bare.root.join("bin/herdr-core"); // nothing there: no hc on that box
