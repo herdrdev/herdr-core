@@ -99,6 +99,38 @@ fn queries_are_answered_once_by_the_core_with_the_viewers_colors() {
 }
 
 #[test]
+fn declrmm_is_advertised_only_when_every_attached_viewer_supports_it() {
+    let s = Session::new();
+    let received = s.root.join("declrmm-replies");
+    let probe = script(
+        &s,
+        &format!(
+            "stty raw -echo; echo READY; (w q1; printf '\\033[?69$p'; w q2; printf '\\033[?69$p'; w q3; printf '\\033[?69$p') & cat > {}",
+            received.display()
+        ),
+    );
+    let t = run(&s, &["sh", "-c", &probe]);
+    wait_until("ready", || text(&s, &t).contains("READY"));
+    let replies = || std::fs::read(&received).unwrap_or_default();
+
+    // Omitted `declrmm` (e.g. Herdr.app) assumes support.
+    let mut ghostty = Viewer::attach(&s, &t, 80, 24, json!({}));
+    touch(&s, "q1");
+    wait_until("ghostty reply", || replies() == b"\x1b[?69;2$y");
+
+    // A non-DECLRMM viewer joins: downgrade to unsupported (0).
+    let kitty = Viewer::attach(&s, &t, 80, 24, json!({"display": {"declrmm": false}}));
+    touch(&s, "q2");
+    wait_until("mixed viewers reply", || replies() == b"\x1b[?69;2$y\x1b[?69;0$y");
+
+    // Non-DECLRMM viewer leaves: supported again.
+    drop(kitty);
+    ghostty.conn.call("terminal.get", json!({"terminal": t}));
+    touch(&s, "q3");
+    wait_until("ghostty alone again", || replies() == b"\x1b[?69;2$y\x1b[?69;0$y\x1b[?69;2$y");
+}
+
+#[test]
 fn display_changes_notify_an_idle_subscribed_program() {
     let s = Session::new();
     let received = s.root.join("replies");
