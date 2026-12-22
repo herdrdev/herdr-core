@@ -1,4 +1,4 @@
-//! Ordered registry persistence, without disk IO on the core state lock.
+//! Ordered state-file persistence, without encoding or disk IO on the core state lock.
 use crate::paths::write_atomic;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -10,7 +10,10 @@ use tokio::sync::watch;
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(5);
 
-pub(super) struct RegistryWriter {
+/// Encodes a state snapshot taken under the lock; runs on the writer thread.
+type Snapshot = Box<dyn FnOnce() -> Vec<u8> + Send>;
+
+pub(super) struct StateWriter {
     queue: Arc<(Mutex<Pending>, Condvar)>,
     completed: watch::Receiver<Completion>,
     worker: Option<JoinHandle<()>>,
@@ -18,7 +21,7 @@ pub(super) struct RegistryWriter {
 
 #[derive(Default)]
 struct Pending {
-    latest: Option<(u64, Vec<u8>)>,
+    latest: Option<(u64, Snapshot)>,
     submitted: u64,
     closed: bool,
 }
@@ -29,25 +32,30 @@ struct Completion {
     failed: Option<(u64, String)>,
 }
 
-impl RegistryWriter {
+impl StateWriter {
     pub fn new(path: PathBuf) -> io::Result<Self> {
-        Self::start(move |bytes| write_atomic(&path, bytes))
+        let what = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        Self::start(what, move |bytes| write_atomic(&path, bytes))
     }
 
-    pub(super) fn start(mut write: impl FnMut(&[u8]) -> io::Result<()> + Send + 'static) -> io::Result<Self> {
+    pub(super) fn start(
+        what: String,
+        mut write: impl FnMut(&[u8]) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
         let queue = Arc::new((Mutex::new(Pending::default()), Condvar::new()));
         let (done, completed) = watch::channel(Completion::default());
         let work = queue.clone();
-        let worker = std::thread::Builder::new().name("registry-writer".into()).spawn(move || {
+        let worker = std::thread::Builder::new().name(format!("{what}-writer")).spawn(move || {
             let (mutex, changed) = &*work;
             let mut pending = mutex.lock().unwrap();
             let mut retry = FIRST_RETRY;
             loop {
-                if let Some((version, bytes)) = pending.latest.take() {
+                if let Some((version, encode)) = pending.latest.take() {
                     drop(pending);
+                    let bytes = encode();
                     let result = write(&bytes);
                     if let Err(e) = &result {
-                        let _ = writeln!(io::stderr(), "core: cannot save terminals: {e}");
+                        let _ = writeln!(io::stderr(), "core: cannot save {what}: {e}");
                     }
                     pending = mutex.lock().unwrap();
                     match result {
@@ -59,7 +67,7 @@ impl RegistryWriter {
                             done.send_modify(|done| done.failed = Some((version, e.to_string())));
                             if !pending.closed {
                                 // A save submitted during the write already supersedes this one.
-                                pending.latest.get_or_insert((version, bytes));
+                                pending.latest.get_or_insert_with(|| (version, Box::new(move || bytes)));
                                 pending = changed.wait_timeout_while(pending, retry, |p| !p.closed).unwrap().0;
                                 retry = (retry * 2).min(MAX_RETRY);
                             }
@@ -75,12 +83,13 @@ impl RegistryWriter {
         Ok(Self { queue, completed, worker: Some(worker) })
     }
 
-    /// Called under the core lock: snapshots enter the queue in state order.
-    pub fn save(&self, bytes: Vec<u8>) {
+    /// Called under the core lock with a cheap snapshot: snapshots enter the queue in state
+    /// order, and only the newest is encoded and written.
+    pub fn save(&self, encode: impl FnOnce() -> Vec<u8> + Send + 'static) {
         let (mutex, changed) = &*self.queue;
         let mut pending = mutex.lock().unwrap();
         pending.submitted += 1;
-        pending.latest = Some((pending.submitted, bytes));
+        pending.latest = Some((pending.submitted, Box::new(encode)));
         changed.notify_one();
     }
 
@@ -91,7 +100,7 @@ impl RegistryWriter {
         let result = completed
             .wait_for(|done| done.saved >= version || done.failed.as_ref().is_some_and(|(v, _)| *v >= version))
             .await
-            .map_err(|_| io::Error::other("registry writer stopped"))?;
+            .map_err(|_| io::Error::other("state writer stopped"))?;
         if result.saved >= version {
             Ok(())
         } else {
@@ -100,7 +109,7 @@ impl RegistryWriter {
     }
 }
 
-impl Drop for RegistryWriter {
+impl Drop for StateWriter {
     fn drop(&mut self) {
         let (mutex, changed) = &*self.queue;
         mutex.lock().unwrap().closed = true;
@@ -121,16 +130,16 @@ mod tests {
     fn a_slow_write_keeps_only_the_newest_pending_snapshot_and_drop_flushes_it() {
         let (started, writes) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
-        let writer = RegistryWriter::start(move |bytes| {
+        let writer = StateWriter::start("test".into(), move |bytes| {
             started.send(bytes.to_vec()).unwrap();
             blocked.recv_timeout(Duration::from_secs(5)).unwrap();
             Ok(())
         })
         .unwrap();
-        writer.save(vec![1]);
+        writer.save(|| vec![1]);
         assert_eq!(writes.recv_timeout(Duration::from_secs(5)).unwrap(), [1]);
-        writer.save(vec![2]);
-        writer.save(vec![3]);
+        writer.save(|| vec![2]);
+        writer.save(|| vec![3]);
         let (finished, done) = mpsc::channel();
         let closing = std::thread::spawn(move || {
             drop(writer);
@@ -151,9 +160,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("hc-writer-{}", crate::platform::random_hex()));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("terminals.json");
-        let writer = RegistryWriter::new(path.clone()).unwrap();
-        writer.save(b"first".to_vec());
-        writer.save(b"last".to_vec());
+        let writer = StateWriter::new(path.clone()).unwrap();
+        writer.save(|| b"first".to_vec());
+        writer.save(|| b"last".to_vec());
         writer.flush().await.unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"last");
         assert!(!path.with_extension("tmp").exists());
@@ -165,19 +174,19 @@ mod tests {
     async fn a_flush_does_not_wait_for_later_snapshots() {
         let (started, writes) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
-        let writer = RegistryWriter::start(move |bytes| {
+        let writer = StateWriter::start("test".into(), move |bytes| {
             started.send(bytes.to_vec()).unwrap();
             blocked.recv_timeout(Duration::from_secs(5)).unwrap();
             Ok(())
         })
         .unwrap();
-        writer.save(vec![1]);
+        writer.save(|| vec![1]);
         assert_eq!(writes.recv_timeout(Duration::from_secs(5)).unwrap(), [1]);
         {
             let waiting = writer.flush();
             tokio::pin!(waiting);
             assert!(tokio::time::timeout(Duration::from_millis(10), &mut waiting).await.is_err());
-            writer.save(vec![2]);
+            writer.save(|| vec![2]);
             release.send(()).unwrap();
             assert_eq!(writes.recv_timeout(Duration::from_secs(5)).unwrap(), [2]);
             tokio::time::timeout(Duration::from_secs(1), &mut waiting).await.unwrap().unwrap();
@@ -190,18 +199,18 @@ mod tests {
     async fn a_failed_flush_reports_the_error_and_retries_the_newest_snapshot() {
         let (started, writes) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
-        let writer = RegistryWriter::start(move |bytes| {
+        let writer = StateWriter::start("test".into(), move |bytes| {
             started.send(bytes.to_vec()).unwrap();
             blocked.recv_timeout(Duration::from_secs(5)).unwrap()
         })
         .unwrap();
-        writer.save(vec![1]);
+        writer.save(|| vec![1]);
         assert_eq!(writes.recv_timeout(Duration::from_secs(5)).unwrap(), [1]);
         let first = writer.flush();
         tokio::pin!(first);
         assert!(tokio::time::timeout(Duration::from_millis(10), &mut first).await.is_err());
-        writer.save(vec![2]);
-        writer.save(vec![3]);
+        writer.save(|| vec![2]);
+        writer.save(|| vec![3]);
         release.send(Err(io::Error::other("disk failed"))).unwrap();
         assert_eq!(first.await.unwrap_err().to_string(), "disk failed");
         assert_eq!(writes.recv_timeout(Duration::from_secs(5)).unwrap(), [3]);

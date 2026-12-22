@@ -211,7 +211,7 @@ pub fn parse_id(local: &str) -> Option<u32> {
     u32::try_from(before.checked_add(rest)? + 1).ok()
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Registry {
     pub next_id: u32,
     /// The holder these terminals run under.
