@@ -114,7 +114,7 @@ impl Core {
         let claim = !req.observe
             && (!req.resumed
                 || (!st.viewers.get(&id).is_some_and(|vs| vs.iter().any(|v| v.leads))
-                    && ((!st.reg.terminals[&id].sized && req.size.0 > 0 && req.size.1 > 0)
+                    && ((!st.reg.terminals[&id].sized && crate::platform::valid_size(req.size.0, req.size.1))
                         || req.size == st.screens[&id].size())));
         let viewers = st.viewers.entry(id).or_default();
         let index = viewers.len();
@@ -395,7 +395,7 @@ impl Core {
     }
 
     pub fn viewer_resize(&self, conn: &Arc<Conn>, channel: u32, cols: u16, rows: u16) {
-        if cols > 0 && rows > 0 {
+        if crate::platform::valid_size(cols, rows) {
             self.touch(&mut self.lock(), conn, channel, |v| v.size = (cols, rows));
         }
     }
@@ -409,7 +409,7 @@ impl Core {
         v.display.cursor = display.cursor.or(v.display.cursor.take());
         v.display.cell = display.cell.or(v.display.cell);
         if v.size_control
-            && let Some(size) = size.filter(|s| s.cols > 0 && s.rows > 0)
+            && let Some(size) = size.filter(|s| crate::platform::valid_size(s.cols, s.rows))
         {
             v.size = (size.cols, size.rows);
         }
@@ -462,7 +462,7 @@ impl Core {
         let viewers = st.viewers.get_mut(&id).expect("claiming viewer is attached");
         let (cols, rows) = viewers[leader].size;
         // Invalid requested dimensions must not change the actual grid.
-        let valid_size = cols > 0 && rows > 0;
+        let valid_size = crate::platform::valid_size(cols, rows);
         let (cols, rows) = if valid_size { (cols, rows) } else { screen.size() };
         let resized = screen.size() != (cols, rows);
         let old_cell = screen.cell_size();
