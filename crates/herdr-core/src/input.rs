@@ -373,7 +373,7 @@ pub fn paste(bracketed: bool, text: &str) -> Vec<u8> {
 pub struct Sent {
     pub status: Option<String>,
     pub turn: u64,
-    /// Whether it went `working` soon after; None when it never reports status.
+    /// Whether it went `working` soon after; None when it has no status.
     pub started: Option<bool>,
 }
 
@@ -520,7 +520,7 @@ impl Core {
             t.check_program()?;
         }
         self.settle(id).await?;
-        let (status, turn, reported) = self
+        let (status, turn) = self
             .type_in(id, quiet(), true, |st, t| {
                 let word = state_word(t);
                 if word.as_deref() == Some("blocked") && !force {
@@ -560,10 +560,10 @@ impl Core {
                 let bytes = paste(screen.dec_mode(2004), text);
                 let paste = if first_task { Step::FirstTask(bytes) } else { Step::Write(bytes) };
                 let steps = vec![paste, Step::Pause(gap), Step::Write(submit)];
-                Ok(((word, t.turn, t.reported), steps))
+                Ok(((word, t.turn), steps))
             })
             .await?;
-        let started = if reported {
+        let started = if status.is_some() {
             let went =
                 |st: &State| st.reg.terminals.get(&id).is_none_or(|t| t.turn > turn || working(t) || !t.is_live());
             self.wait_for(started_window(), went).await;
@@ -626,16 +626,16 @@ impl Core {
 
     /// Esc for programs that report status, else ctrl+c; then watch what happens.
     pub async fn interrupt(&self, id: u32, timeout: Duration) -> Result<(Interrupted, String), RpcError> {
-        let (reported, pid) = {
+        let (has_status, pid) = {
             let st = self.lock();
             let t = st.reg.terminals.get(&id).ok_or_else(|| RpcError::new("not_found", "terminal removed", ""))?;
             t.check_program()?;
-            (t.reported, t.pid.unwrap_or(0) as i32)
+            (crate::status::active(t).is_some(), t.pid.unwrap_or(0) as i32)
         };
-        let before = if reported { -1 } else { self.foreground(id).await };
+        let before = if has_status { -1 } else { self.foreground(id).await };
         let key = self
             .type_in(id, Duration::ZERO, false, |st, t| {
-                let default = if reported { "esc" } else { "ctrl+c" };
+                let default = if has_status { "esc" } else { "ctrl+c" };
                 let key = t.stop.clone().unwrap_or_else(|| default.into());
                 let screen = st.screens.get(&id).expect("live terminal has a screen");
                 let bytes = crate::keys::encode(screen, &key)?;
@@ -643,7 +643,7 @@ impl Core {
             })
             .await?;
         let live = |st: &State| st.reg.terminals.get(&id).is_some_and(|t| t.is_live());
-        if reported {
+        if has_status {
             let settled = |st: &State| st.reg.terminals.get(&id).is_none_or(|t| !t.is_live() || !working(t));
             self.wait_for(timeout, settled).await;
             let st = self.lock();
@@ -654,7 +654,7 @@ impl Core {
             };
             return Ok((outcome, key));
         }
-        // No status reports: a shell that gets the terminal back has stopped its job.
+        // No current status: a shell that gets the terminal back has stopped its job.
         let deadline = Instant::now() + timeout;
         loop {
             if !live(&self.lock()) {
