@@ -459,6 +459,10 @@ impl AsyncListener {
 /// Pipe names vanish with their last handle.
 pub fn remove_endpoint(_: &Path) {}
 
+pub(crate) fn endpoint_identity(_: &Path) -> io::Result<(u64, u64)> {
+    Ok((0, 0))
+}
+
 // --- Files -----------------------------------------------------------------
 
 /// Default homes for state and config (XDG_STATE_HOME / XDG_CONFIG_HOME win).
