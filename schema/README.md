@@ -156,7 +156,12 @@ terminal record: exited, killed, server_stop, ...).
 
 `events.subscribe` replies with a snapshot (`seq`, matching terminals) and,
 in framed mode, a channel; in plain mode the connection then carries only
-notifications. Notifications are JSON-RPC messages without an id:
+notifications. A core restart closes the subscription even when running
+terminals survive. After EOF or a transport error, reconnect and call
+`events.subscribe` again. Replace your local view and sequence number with the
+new snapshot before applying further events.
+
+Notifications are JSON-RPC messages without an id:
 
 ```
 {"jsonrpc":"2.0","method":"event","params":{"seq":42,"type":"status","terminal":"t7","data":{...}}}
