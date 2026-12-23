@@ -572,7 +572,7 @@ Usage: hc server [OPTIONS] <COMMAND>
 Commands:
   start    Start a stopped core using this shell's environment
   stop     
-  status   
+  status   Show the core's status
   restart  Restart the core with its existing environment. Running programs stay alive
   help     Print this message or the help of the given subcommand(s)
 
@@ -616,11 +616,14 @@ Options:
 ## hc server status
 
 ```text
+Show the core's status
+
 Usage: hc server status [OPTIONS]
 
 Options:
-      --json  JSON output even in a terminal
-  -h, --help  Print help
+      --json      JSON output even in a terminal
+      --no-start  Fail instead of starting a core when none is listening
+  -h, --help      Print help
 ```
 
 ## hc server stop

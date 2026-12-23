@@ -61,6 +61,28 @@ fn autostarts_and_keeps_its_identity_across_restarts() {
 }
 
 #[test]
+fn status_no_start_never_starts_a_core() {
+    let mut s = Session::new();
+    s.env.push(("HC_HOLDER_GRACE_MS".into(), "60000".into()));
+    let not_listening = || {
+        let (code, err) = s.err(&["server", "status", "--no-start"]);
+        let message = format!("no core is listening at {}", s.socket().display());
+        assert_eq!((code, &err["error"]["message"]), (5, &json!(message)));
+    };
+    not_listening();
+    assert!(!s.root.join("state/herdr-core").exists(), "status created runtime state");
+
+    run(&s, &["sleep", "300"]);
+    let pid = s.json(&["server", "status", "--no-start"])["pid"].as_i64().unwrap();
+
+    // After a crash the socket file and the holder are still there.
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    wait_until("core exit", || !pid_alive(pid));
+    not_listening();
+    assert!(!s.connect_ok(), "status started a core");
+}
+
+#[test]
 fn concurrent_commands_start_one_core() {
     let s = Session::new();
     let children: Vec<_> =
