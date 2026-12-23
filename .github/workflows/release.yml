@@ -1,5 +1,5 @@
 # A release: push a tag `v<version>` matching crates/herdr-core/Cargo.toml.
-# Five builds: Linux x86_64/aarch64, macOS x86_64/aarch64, and Windows x86_64.
+# Six builds: Linux, macOS and Windows, each x86_64 and aarch64.
 # Linux uses static musl for compatibility with older distros.
 # Upload versioned files first, core/latest.json last, so nobody sees a
 # version whose files aren't up yet.
@@ -34,7 +34,9 @@ jobs:
           - { name: macos-aarch64, target: aarch64-apple-darwin, runner: macos-15 }
           # Cross-build on Apple Silicon; verify the Intel binary under Rosetta.
           - { name: macos-x86_64, target: x86_64-apple-darwin, runner: macos-15 }
-          - { name: windows-x86_64, target: x86_64-pc-windows-msvc, runner: windows-2022 }
+          - { name: windows-x86_64, target: x86_64-pc-windows-msvc, runner: windows-2022, conpty: x64 }
+          # Zig 0.16 can't build on the Arm runner (see ci.yml); windows-aarch64-runs tries the zip there.
+          - { name: windows-aarch64, target: aarch64-pc-windows-msvc, runner: windows-2022, conpty: arm64 }
     runs-on: ${{ matrix.runner }}
     # Only tag pushes can use the release environment's Apple certificate.
     environment: ${{ github.event_name == 'push' && github.ref_type == 'tag' && 'release' || 'build' }}
@@ -105,15 +107,18 @@ jobs:
           if [ "${{ runner.os }}" = macOS ]; then bin="$(dirname "$bin")/Herdr Core.app"; fi
           sh scripts/package "$bin" dist/herdr-core-${{ matrix.name }}.tar.gz
       # Windows: a zip of the exe, Microsoft's ConPTY (Windows' own swallows
-      # answers to programs) and its notices. Zipped by Windows' tar, which
+      # answers to programs; its conpty.dll for the exe's CPU, OpenConsole
+      # for both) and its notices. Zipped by Windows' tar, which
       # is also what unpacks it.
       - name: Pack (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $bin = "target/${{ matrix.target }}/release/herdr-core.exe"
-          & $bin --version
-          if ($LASTEXITCODE) { throw "it does not run" }
+          if ("${{ matrix.conpty }}" -eq "x64") {
+            & $bin --version
+            if ($LASTEXITCODE) { throw "it does not run" }
+          }
           # A clean Windows has no Visual C++ runtime.
           $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($bin)).ToLower()
           foreach ($dll in "vcruntime140", "msvcp140", "api-ms-win-crt-") { if ($text.Contains($dll)) { throw "herdr-core.exe imports $dll" } }
@@ -121,7 +126,7 @@ jobs:
           Copy-Item $bin stage/
           Copy-Item LICENSE stage/
           Copy-Item crates/herdr-core/THIRD-PARTY-NOTICES stage/THIRD-PARTY-NOTICES/herdr-core.txt
-          scripts/fetch-conpty.ps1 -Dest stage
+          scripts/fetch-conpty.ps1 -Dest stage -Arch ${{ matrix.conpty }}
           Copy-Item distribution/windows/* stage/THIRD-PARTY-NOTICES/
           tar -a -cf dist/herdr-core-${{ matrix.name }}.zip -C stage herdr-core.exe conpty LICENSE THIRD-PARTY-NOTICES
           if ($LASTEXITCODE) { throw "zip failed" }
@@ -132,6 +137,23 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  windows-aarch64-runs:
+    needs: build
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    env:
+      HC_SESSION: release-check
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: herdr-core-windows-aarch64
+      - shell: pwsh
+        run: |
+          tar -xf herdr-core-windows-aarch64.zip
+          $said = .\herdr-core.exe run cmd /c "echo ok-%PROCESSOR_ARCHITECTURE%"
+          $said
+          if ("$said" -notmatch "ok-ARM64") { throw "no command ran in its terminal" }
+
   # Sign Windows builds for maintainer tag/manual runs. ConPTY is already signed.
   # Azure trusts only the signing environment (v* tags and master).
   # Azure IDs are environment variables; the job condition needs repository-level
@@ -141,6 +163,9 @@ jobs:
     if: >-
       github.triggering_actor == 'ogulcancelik' && vars.AZURE_SIGNING_PROFILE != ''
       && ((github.event_name == 'push' && github.ref_type == 'tag') || github.event_name == 'workflow_dispatch')
+    strategy:
+      matrix:
+        name: [windows-x86_64, windows-aarch64]
     environment: signing
     runs-on: windows-2022
     timeout-minutes: 15
@@ -153,11 +178,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: herdr-core-windows-x86_64
+          name: herdr-core-${{ matrix.name }}
           path: dist
       - run: |
           New-Item -ItemType Directory -Force stage | Out-Null
-          tar -xf dist/herdr-core-windows-x86_64.zip -C stage
+          tar -xf dist/herdr-core-${{ matrix.name }}.zip -C stage
           if ($LASTEXITCODE) { throw "unzip failed" }
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
@@ -178,24 +203,24 @@ jobs:
           $sig | Format-List Status, StatusMessage, SignerCertificate
           if ($sig.Status -ne 'Valid') { exit 1 }
       - run: |
-          Remove-Item dist/herdr-core-windows-x86_64.zip
-          tar -a -cf dist/herdr-core-windows-x86_64.zip -C stage herdr-core.exe conpty LICENSE THIRD-PARTY-NOTICES
+          Remove-Item dist/herdr-core-${{ matrix.name }}.zip
+          tar -a -cf dist/herdr-core-${{ matrix.name }}.zip -C stage herdr-core.exe conpty LICENSE THIRD-PARTY-NOTICES
           if ($LASTEXITCODE) { throw "zip failed" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: herdr-core-windows-x86_64
-          path: dist/herdr-core-windows-x86_64.zip
+          name: herdr-core-${{ matrix.name }}
+          path: dist/herdr-core-${{ matrix.name }}.zip
           if-no-files-found: error
           overwrite: true
           retention-days: 7
 
   publish:
-    needs: [build, sign-windows]
+    needs: [build, windows-aarch64-runs, sign-windows]
     # Only a tag push by Can publishes: anyone with write access can re-run an
     # old tag's run, which would point latest.json back at that version.
     # sign-windows may be skipped, not failed.
     if: >-
-      !cancelled() && needs.build.result == 'success' && needs.sign-windows.result != 'failure'
+      !cancelled() && needs.build.result == 'success' && needs.windows-aarch64-runs.result == 'success' && needs.sign-windows.result != 'failure'
       && github.event_name == 'push' && github.ref_type == 'tag' && github.triggering_actor == 'ogulcancelik'
     # The R2 keys live here, usable only from v* tags.
     environment: release

@@ -1,4 +1,5 @@
-# Every master push and PR: native Linux x86_64, macOS and Windows
+# Every master push and PR: native Linux x86_64, macOS and Windows (x64, and
+# Arm64 built on x64)
 # clippy/tests, plus upgrade from the last release. Updates must keep terminals.
 #
 # Rust caches use one pinned toolchain and only master runs save, so PR
@@ -48,7 +49,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy, rustfmt, llvm-tools
-          targets: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
@@ -65,11 +66,15 @@ jobs:
       - run: git submodule update --init --depth 1 vendor/ghostty
       - run: |
           echo "$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin" >> "$GITHUB_PATH"
-      - run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+      - run: |
+          cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+          cargo clippy --locked --target aarch64-pc-windows-msvc --all-targets -- -D warnings
         env:
           ZIG: ${{ github.workspace }}/scripts/zig-stub.sh
           CC_x86_64_pc_windows_msvc: ${{ github.workspace }}/scripts/zig-cc-cross.sh
           AR_x86_64_pc_windows_msvc: llvm-ar
+          CC_aarch64_pc_windows_msvc: ${{ github.workspace }}/scripts/zig-cc-cross.sh
+          AR_aarch64_pc_windows_msvc: llvm-ar
           AWS_LC_SYS_PREBUILT_NASM: "1"
 
   test:
@@ -128,6 +133,72 @@ jobs:
           fi
           cargo test --locked --no-fail-fast --target ${{ matrix.target }} "${only[@]}" -- --test-threads ${{ matrix.threads }}
 
+  # Zig 0.16 can't build libghostty-vt on the Arm runner: its Arm64 Windows
+  # build crashes, and its clang is too old for the Visual Studio there. So the
+  # tests are built on x64, and run on Arm at the same path.
+  windows-arm64-build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-pc-windows-msvc
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: aarch64-pc-windows-msvc-dev
+          cache-workspace-crates: true
+          cache-bin: false
+          save-if: ${{ env.SAVE_CACHES }}
+      - shell: bash
+        run: |
+          cargo test --locked --target aarch64-pc-windows-msvc --no-run --message-format=json > tests.json
+          jq -r 'select(.profile.test == true and .executable != null) | .executable' tests.json > tests.txt
+      - shell: pwsh
+        run: scripts/fetch-conpty.ps1 -Dest target/aarch64-pc-windows-msvc/debug -Arch arm64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-arm64-tests
+          path: |
+            tests.txt
+            target/aarch64-pc-windows-msvc/debug/*.exe
+            target/aarch64-pc-windows-msvc/debug/conpty
+            target/aarch64-pc-windows-msvc/debug/deps/*.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-arm64:
+    needs: windows-arm64-build
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    env:
+      # Windows PowerShell takes 20-30 s to start under hc on this runner.
+      HC_TEST_SLOW_POWERSHELL: "1"
+      HC_TEST_WATCHDOG_S: "600"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-arm64-tests
+      - shell: bash
+        working-directory: crates/herdr-core
+        run: |
+          failed=0
+          while IFS= read -r test; do
+            echo "== $test"
+            "$(cygpath -u "${test%$'\r'}")" --test-threads 2 || failed=1
+          done < ../../tests.txt
+          exit $failed
+
   upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -173,9 +244,9 @@ jobs:
 
   # Keep the required check name stable; every platform and upgrade must pass.
   ci-ok:
-    needs: [lint, test, upgrade]
+    needs: [lint, test, windows-arm64, upgrade]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: '[ "${{ needs.lint.result }}" = success ] && [ "${{ needs.test.result }}" = success ] && [ "${{ needs.upgrade.result }}" = success ]'
+      - run: '[ "${{ needs.lint.result }}" = success ] && [ "${{ needs.test.result }}" = success ] && [ "${{ needs.windows-arm64.result }}" = success ] && [ "${{ needs.upgrade.result }}" = success ]'
