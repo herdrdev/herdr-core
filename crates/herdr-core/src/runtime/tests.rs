@@ -774,14 +774,14 @@ fn remove_root(root: impl AsRef<std::path::Path>) {
 
 /// What a subscriber hears when a holder whose program reported `tail` while
 /// unwatched is adopted after a crash or a failed read (not a handover).
-fn status_events_on_crash_adoption(tail: &[u8]) -> Vec<Value> {
+fn events_on_crash_adoption(tail: &[u8], (cols, rows): (u16, u16)) -> Vec<Value> {
     use crate::events::{Filter, Sink};
     use std::sync::atomic::AtomicBool;
     let (core, root) = test_core();
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let id = {
         let mut st = core.lock();
-        let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() };
+        let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], cols: 80, rows: 24, ..Default::default() };
         let id = st.reg.create(new, now_ms()).unwrap();
         let t = st.reg.terminals.get_mut(&id).unwrap();
         t.holder = Some("fake".into());
@@ -805,15 +805,7 @@ fn status_events_on_crash_adoption(tail: &[u8]) -> Vec<Value> {
         login_session: None,
         draining: false,
         previous: "crash".into(),
-        terminals: vec![proto::HeldTerminal {
-            id,
-            pid: 1,
-            cols: 80,
-            rows: 24,
-            exit: None,
-            raw_offset: 0,
-            saved_offset: 0,
-        }],
+        terminals: vec![proto::HeldTerminal { id, pid: 1, cols, rows, exit: None, raw_offset: 0, saved_offset: 0 }],
     };
     {
         let mut st = core.lock();
@@ -826,12 +818,15 @@ fn status_events_on_crash_adoption(tail: &[u8]) -> Vec<Value> {
     }
     drop(core);
     remove_root(&root);
-    events.into_iter().filter(|e| e["type"] == "status").collect()
+    events
 }
 
 #[test]
 fn adopting_a_holder_announces_a_status_its_tail_changed() {
-    let events = status_events_on_crash_adoption(b"\x1b]7501;state=working\x1b\\\x1b]7501;state=idle\x1b\\");
+    let events = events_on_crash_adoption(b"\x1b]7501;state=working\x1b\\\x1b]7501;state=idle\x1b\\", (80, 24))
+        .into_iter()
+        .filter(|e| e["type"] == "status")
+        .collect::<Vec<_>>();
     assert_eq!(events.len(), 1, "one status event for the final word, not one per replayed report: {events:?}");
     assert_eq!(events[0]["data"]["status"]["state"], "idle");
     assert!(events[0]["data"]["status_ms"].is_u64(), "status events carry the machine timestamp");
@@ -839,8 +834,25 @@ fn adopting_a_holder_announces_a_status_its_tail_changed() {
 
 #[test]
 fn adopting_a_holder_whose_tail_repeats_the_status_announces_nothing() {
-    let events = status_events_on_crash_adoption(b"\x1b]7501;state=working\x1b\\");
+    let events = events_on_crash_adoption(b"\x1b]7501;state=working\x1b\\", (80, 24));
     assert!(events.is_empty(), "a replay of what subscribers already heard: {events:?}");
+}
+
+#[test]
+fn crash_adoption_announces_recovered_turn_title_and_size() {
+    let events = events_on_crash_adoption(
+        b"\x1b]7501;state=working\x1b\\\x1b]7501;state=idle\x1b\\\x1b]0;Recovered title\x1b\\",
+        (90, 30),
+    );
+    for (kind, data) in [
+        ("turn", serde_json::json!({"turn": 1, "state": "idle"})),
+        ("title", serde_json::json!({"title": "Recovered title"})),
+        ("size", serde_json::json!({"cols": 90, "rows": 30})),
+    ] {
+        let observed: Vec<_> =
+            events.iter().filter(|event| event["type"] == kind).map(|event| &event["data"]).collect();
+        assert_eq!(observed, [&data], "subscriber should receive one {kind} event");
+    }
 }
 
 #[tokio::test]
