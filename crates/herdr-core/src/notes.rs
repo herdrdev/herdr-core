@@ -228,7 +228,7 @@ impl Core {
             .values()
             .filter(|t| t.parent.as_deref() == Some(address) && t.notify)
             .filter(|t| t.news > t.seen.max(t.noted) && (stuck(t) || !t.is_live()))
-            .filter(|t| !st.waited_removals.contains(&t.id()) && !st.waiting.contains_key(&(key.clone(), t.id())))
+            .filter(|t| !st.removal_holds.contains_key(&t.id()) && !st.waiting.contains_key(&(key.clone(), t.id())))
             .map(Terminal::id)
             .collect()
     }

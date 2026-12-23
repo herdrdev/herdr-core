@@ -99,26 +99,11 @@ pub(crate) fn not_stopping(st: &crate::runtime::State) -> Result<(), RpcError> {
     }
 }
 
-struct RemoveAfterRun<'a> {
-    core: &'a Core,
-    id: u32,
-}
-
-impl Drop for RemoveAfterRun<'_> {
-    fn drop(&mut self) {
-        let mut st = self.core.lock();
-        st.waited_removals.remove(&self.id);
-        if st.reg.terminals.get(&self.id).is_some_and(|t| !t.is_live()) {
-            self.core.remove(&mut st, self.id);
-        }
-    }
-}
-
 async fn start<'a>(
     core: &'a Arc<Core>,
     p: RunParams,
     template: Option<crate::templates::Template>,
-) -> Result<(Terminal, Option<RemoveAfterRun<'a>>), RpcError> {
+) -> Result<(Terminal, Option<crate::runtime::RemovalHold<'a>>), RpcError> {
     not_stopping(&core.lock())?;
     core.ensure_holder().await.map_err(|e| {
         RpcError::new(
@@ -150,7 +135,7 @@ async fn start<'a>(
             .map(crate::terminals::address),
         _ => None,
     };
-    let (id, rx) = {
+    let (id, rx, removal) = {
         let mut st = core.lock();
         not_stopping(&st)?;
         let instance = st
@@ -196,16 +181,13 @@ async fn start<'a>(
         terminal.holder = Some(instance);
         let (tx, rx) = tokio::sync::oneshot::channel();
         st.pending.insert(id, tx);
-        if p.wait && p.rm {
-            st.waited_removals.insert(id);
-        }
+        let removal = (p.wait && p.rm).then(|| core.hold_removal(&mut st, id));
         let spawn = proto::Spawn { argv: p.argv, env, cwd, cols, rows };
         // Queue the snapshot before spawning; the next start kills any unrecorded spawn.
         core.save(&st);
         st.link(id).expect("assigned holder").send(&proto::json_frame(proto::SPAWN, id, &spawn));
-        (id, rx)
+        (id, rx, removal)
     };
-    let removal = if p.wait && p.rm { Some(RemoveAfterRun { core, id }) } else { None };
     let spawn_ms = std::env::var("HC_SPAWN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
     let spawned = tokio::time::timeout(Duration::from_millis(spawn_ms), rx).await;
     let mut st = core.lock();
