@@ -87,8 +87,9 @@ pub(super) async fn watch(core: &Arc<Core>, caller: Option<String>, id: u32, spe
 pub(super) fn has_seen(core: &Core, caller: Option<&str>, id: u32) {
     core.saw(caller, id);
     let mut st = core.lock();
+    let caller = caller.map(|c| crate::remote::display_address(&st, c));
     if !st.waited_removals.contains(&id)
-        && st.reg.terminals.get(&id).is_some_and(|t| !t.is_live() && t.rm && t.parent.as_deref() == caller)
+        && st.reg.terminals.get(&id).is_some_and(|t| !t.is_live() && t.rm && t.parent == caller)
     {
         core.remove(&mut st, id);
     }
@@ -105,7 +106,7 @@ pub(super) fn as_is(t: &Terminal, ended: bool) -> WaitResult {
         terminal: t.address.clone(),
         ended,
         reason: reason.into(),
-        status: t.status.as_ref().map(|s| s.state.clone()),
+        status: crate::status::state(t).map(String::from),
         turn: t.turn,
         exit_code: t.exit_code,
         signal: t.signal,
@@ -151,7 +152,7 @@ pub(super) async fn wait_children_everywhere(
             .collect()
     };
     let Some(parent) = parent.filter(|_| !afar.is_empty()) else {
-        return wait_children(core, p, mode, timeout, false).await;
+        return wait_children(core, p, mode, timeout, (parent, address), false).await;
     };
     let listen = p.caller.as_deref() == Some(address.as_str());
     let mut sides = tokio::task::JoinSet::new();
@@ -163,7 +164,8 @@ pub(super) async fn wait_children_everywhere(
         caller: p.caller.clone(),
     };
     let (c, m) = (core.clone(), mode.to_string());
-    sides.spawn(async move { wait_children(&c, &local, &m, timeout, true).await });
+    let here = (Some(parent), address.clone());
+    sides.spawn(async move { wait_children(&c, &local, &m, timeout, here, true).await });
     for machine in afar {
         let params = json!({
             "terminal": format!("{}/{}", core.info.id, crate::terminals::address(parent)),
@@ -187,7 +189,7 @@ pub(super) async fn wait_children_everywhere(
             let changed = core.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let Some(from) = core.lock().messages.remove(&parent) {
+            if let Some(from) = core.lock().take_message(parent) {
                 return from;
             }
             changed.await;
@@ -247,14 +249,14 @@ pub(super) async fn wait_children(
     p: &WaitParams,
     mode: &str,
     timeout: Duration,
+    (parent, key): (Option<u32>, String),
     others: bool,
 ) -> Result<WaitResult, RpcError> {
     if p.output.is_some() {
         return Err(RpcError::invalid_params("children waits take no output; wait on one terminal for that"));
     }
-    let (parent, address) = children_of(core, p)?;
     let done = |children: Vec<WaitResult>| WaitResult {
-        terminal: address.clone(),
+        terminal: crate::remote::display_address(&core.lock(), &key),
         ended: true,
         reason: "children".into(),
         status: None,
@@ -266,8 +268,9 @@ pub(super) async fn wait_children(
     };
     let any = mode == "any";
     let caller = p.caller.clone();
-    let listen = caller.as_deref() == Some(address.as_str());
+    let listen = caller.as_deref() == Some(key.as_str());
     let kids_of = |st: &crate::runtime::State| -> Vec<Terminal> {
+        let address = crate::remote::display_address(st, &key);
         st.reg.terminals.values().filter(|t| t.parent.as_deref() == Some(address.as_str())).cloned().collect()
     };
     let busy = |t: &Terminal| {
@@ -302,7 +305,7 @@ pub(super) async fn wait_children(
         changed.as_mut().enable();
         let (kids, message) = {
             let mut st = core.lock();
-            (kids_of(&st), parent.filter(|_| listen && !others).and_then(|id| st.messages.remove(&id)))
+            (kids_of(&st), parent.filter(|_| listen && !others).and_then(|id| st.take_message(id)))
         };
         let ready: Option<Vec<&Terminal>> = match any {
             true => {

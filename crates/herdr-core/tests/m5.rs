@@ -194,3 +194,44 @@ fn a_send_that_did_not_start_work_is_never_reported_finished() {
     let r = waiting.join().unwrap();
     assert_eq!((r["ended"].as_bool(), r["status"].as_str(), r["turn"].as_u64()), (Some(true), Some("done"), Some(1)));
 }
+
+#[test]
+fn a_startup_blocked_child_record_ends_wait_and_blocks_send() {
+    let s = session();
+    let t = agent(
+        &s,
+        "w a; r state=blocked:app=codex:kind=permission:id=startup/trust; w b; r state=clear:id=startup/trust; r state=idle:app=codex; sleep 100",
+    );
+    // Wait started before the child blocked report arrives wakes up as blocked.
+    let waiting = wait_bg(&s, &[&t]);
+    touch(&s, "a");
+    let r = waiting.join().unwrap();
+    assert_eq!(
+        (r["ended"].as_bool(), r["reason"].as_str(), r["status"].as_str()),
+        (Some(true), Some("status"), Some("blocked"))
+    );
+
+    // Raw `get` stays faithful to root + records, while `ls` surfaces the effective state.
+    let info = s.json(&["get", &t]);
+    assert!(info["status"].is_null(), "{info}");
+    assert_eq!(info["records"]["startup/trust"]["state"], "blocked");
+    let listed = s.json(&["ls"]);
+    assert_eq!(listed["terminals"][0]["status"], "blocked", "{listed}");
+
+    // Plain wait and --output wait both return immediately while child-blocked.
+    let r2 = s.json(&["wait", &t, "--timeout", "5"]);
+    assert_eq!((r2["ended"].as_bool(), r2["status"].as_str()), (Some(true), Some("blocked")));
+    let r3 = s.json(&["wait", &t, "--output", "never", "--timeout", "5"]);
+    assert_eq!(
+        (r3["ended"].as_bool(), r3["reason"].as_str(), r3["status"].as_str()),
+        (Some(true), Some("status"), Some("blocked"))
+    );
+
+    // `send` refuses to type into the startup dialog and reports its kind.
+    let (code, err) = s.err(&["--json", "send", &t, "hello"]);
+    assert_eq!((code, err["error"]["kind"].as_str()), (9, Some("blocked")));
+    assert!(err["error"]["message"].as_str().unwrap_or("").contains("permission"), "{err}");
+
+    touch(&s, "b");
+    wait_until("idle after trust cleared", || state(&s, &t) == "idle");
+}

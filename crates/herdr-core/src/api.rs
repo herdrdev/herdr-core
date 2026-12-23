@@ -26,6 +26,7 @@ pub const FEATURES: &[&str] = &[
     "restart_environment",
     "put_chunks",
     crate::network::FEATURE,
+    crate::stream::FEATURE,
 ];
 
 pub const FINISHED_LINES: usize = 1000;
@@ -170,6 +171,12 @@ methods! { Ctx<'_>;
     "terminal.put_abort" => terminal_put_abort, PutTransferParams => Empty,
         "Between cores: give up a put; what came is removed. Also happens when its connection or terminal goes.",
         errors ["invalid_params", "unavailable", "needs_framed"];
+    "stream.check" => local_stream, StreamCheck => StreamReady,
+        "Local plain socket after hello only. Check a Herdr Network line and hold the connection until that session ends or the caller disconnects.",
+        errors ["denied","unavailable","needs_update"];
+    "stream.open" => local_stream, StreamOpen => StreamReady,
+        "Local plain socket after hello only. Upgrade to binary frames (32 KiB maximum). Channel 1 DATA for stdin/stdout or TCP, empty CLOSE for EOF, 2 DATA for stderr, 0 CLOSE for JSON exit status or error.",
+        errors ["denied","unavailable","needs_update","spawn_failed"];
     "machine.exec" => machine_exec, ExecParams => ExecResult,
         "Run one program here or on a machine (`on`) without a terminal; return its exit code and exactly what it wrote (base64). `argv` runs as given, `line` in that machine's shell. Everything it started ends with it: at its exit, at `timeout` (default 60 s), or when the caller goes away. A nonzero exit or a timeout is a result, not an error.",
         errors ["invalid_params", "spawn_failed", "machine_unknown", "unavailable", "needs_update", "denied"];
@@ -226,10 +233,16 @@ fn resolve(core: &Core, address: &str) -> Result<u32, RpcError> {
     core.lock().reg.resolve(local)
 }
 
-fn record(core: &Core, id: u32) -> Result<Terminal, RpcError> {
-    core.lock().reg.terminals.get(&id).cloned().ok_or_else(|| {
+fn record(core: Ctx<'_>, id: u32) -> Result<Terminal, RpcError> {
+    let afar = from_afar(core);
+    let st = core.lock();
+    let mut t = st.reg.terminals.get(&id).cloned().ok_or_else(|| {
         RpcError::new("not_found", format!("{} was removed", crate::terminals::address(id)), "see `hc ls --all`")
-    })
+    })?;
+    if afar && let Some(p) = &t.parent {
+        t.parent = Some(crate::remote::stable_address(&st, p));
+    }
+    Ok(t)
 }
 
 async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
@@ -242,6 +255,7 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
     }
     let (keeps_running_after_logout, logout_linger_user) = crate::platform::logout_linger();
     Ok(HelloResult {
+        stream_session: None,
         generation: GENERATION,
         version: version(),
         core: core.info.clone(),
@@ -328,8 +342,18 @@ async fn terminal_list(core: Ctx<'_>, p: ListParams) -> Result<ListResult, RpcEr
             .filter(|t| p.labels.iter().all(|Label(k, v)| t.labels.get(k) == Some(v)))
             .collect();
         let hidden = if p.all { 0 } else { matching.iter().filter(|t| !t.is_live()).count() };
-        let terminals: Vec<serde_json::Value> =
-            matching.into_iter().filter(|t| p.all || t.is_live()).cloned().map(|t| json!(Public(t))).collect();
+        let terminals: Vec<serde_json::Value> = matching
+            .into_iter()
+            .filter(|t| p.all || t.is_live())
+            .cloned()
+            .map(|t| {
+                let mut record = json!(Public(t));
+                if afar {
+                    crate::remote::wire_parent(&st, &mut record);
+                }
+                record
+            })
+            .collect();
         let machines = if afar || p.on.is_some() { Vec::new() } else { st.machines.clone() };
         (terminals, hidden, machines)
     };
@@ -450,9 +474,9 @@ async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcEr
                     .reg
                     .terminals
                     .get(&id)
-                    .and_then(|t| t.status.as_ref())
-                    .filter(|s| matches!(s.state.as_str(), "working" | "blocked" | "error"))
-                    .map(|s| s.state.clone());
+                    .and_then(crate::status::state)
+                    .filter(|w| matches!(*w, "working" | "blocked" | "error"))
+                    .map(String::from);
                 ReadResult { text, complete: false, how: "screen".into(), why }
             }
         };
@@ -579,12 +603,16 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
     Ok(SendResult { status: sent.status, turn: sent.turn, started: sent.started, wait: wait? })
 }
 
+async fn local_stream<T>(_: Ctx<'_>, _: T) -> Result<StreamReady, RpcError> {
+    Err(RpcError::new("denied", "streams require a fresh local unframed connection", ""))
+}
+
 async fn machine_exec(core: Ctx<'_>, p: ExecParams) -> Result<ExecResult, RpcError> {
     crate::exec::run(core, p, from_afar(core)).await
 }
 
 fn from_afar(core: Ctx<'_>) -> bool {
-    core.conn.is_some_and(|conn| conn.network || crate::remote::is_peer(core, conn))
+    core.conn.is_some_and(|conn| conn.network || conn.peer_id.get().is_some())
 }
 
 async fn file_read(core: Ctx<'_>, p: FileReadParams) -> Result<FileReadResult, RpcError> {
@@ -669,12 +697,19 @@ async fn events_subscribe(core: Ctx<'_>, p: SubscribeParams) -> Result<Subscribe
 }
 
 /// A machine name that is free: valid, not another machine's, not this core's own.
-fn free_name(core: &Core, st: &crate::runtime::State, name: &str) -> Result<(), RpcError> {
+fn free_name(core: &Core, st: &crate::runtime::State, name: &str, id: Option<&str>) -> Result<(), RpcError> {
     crate::addr::check_name(name)?;
-    if name == core.info.name || name == core.info.id || st.machines.iter().any(|m| m.name == name) {
+    if crate::remote::name_taken(core, st, name) {
         return Err(RpcError::new(
             "name_taken",
             format!("{name:?} is already a machine here"),
+            "pick another with --name",
+        ));
+    }
+    if id.is_some_and(|id| crate::remote::peer_conflict(st, id, name)) {
+        return Err(RpcError::new(
+            "name_taken",
+            format!("a machine that dialed in already goes by {name:?} here"),
             "pick another with --name",
         ));
     }
@@ -692,16 +727,16 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     if let Some(session) = &p.session {
         crate::addr::check_name(session)?;
     }
-    let name = |st: &crate::runtime::State| match &p.name {
-        Some(name) => free_name(core, st, name).map(|_| name.clone()),
+    let name = |st: &crate::runtime::State, id: Option<&str>| match &p.name {
+        Some(name) => free_name(core, st, name, id).map(|_| name.clone()),
         None => (!via)
-            .then(|| crate::machines::default_name(&target, |name| free_name(core, st, name).is_err()))
+            .then(|| crate::machines::default_name(&target, |name| free_name(core, st, name, id).is_err()))
             .flatten()
             .ok_or_else(|| {
                 RpcError::invalid_params(format!("can't make a name from {target:?}")).with_hint("give one with --name")
             }),
     };
-    name(&core.lock())?;
+    name(&core.lock(), None)?;
     let hello = crate::machines::hello(&core.paths, to, p.session.as_deref()).await?;
     let text = |k: &str| hello["core"][k].as_str().unwrap_or_default().to_string();
     let id = text("id");
@@ -710,7 +745,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     }
     let mut st = core.lock();
     let machine = crate::machines::Machine {
-        name: name(&st)?,
+        name: name(&st, Some(&id))?,
         target,
         via,
         temporary: p.temporary,
@@ -742,6 +777,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
         ));
     }
     st.machines.push(machine.clone());
+    crate::remote::assign_peer_name(core, &mut st, &machine.id, &machine.name);
     crate::machines::save(&core.paths.state, &st.machines);
     drop(st);
     crate::remote::keep_up(core.core, machine.id.clone());
@@ -887,11 +923,12 @@ async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::
         return Err(RpcError::new("denied", "this machine's name comes from the network", "hc network status"));
     }
     if p.new_name != p.machine {
-        free_name(core, &st, &p.new_name)?;
+        free_name(core, &st, &p.new_name, Some(&st.machines[i].id))?;
     }
     let id = st.machines[i].id.clone();
     st.machines[i].name = p.new_name.clone();
     if p.new_name != p.machine {
+        crate::remote::assign_peer_name(core, &mut st, &id, &p.new_name);
         crate::remote::rename_mirror(core, &mut st, &id, &p.machine, &p.new_name);
     }
     crate::machines::save(&core.paths.state, &st.machines);

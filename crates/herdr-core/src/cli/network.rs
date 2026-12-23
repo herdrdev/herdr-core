@@ -19,7 +19,7 @@ pub(super) struct LoginArgs {
 
 #[derive(clap::Args)]
 pub(super) struct InviteArgs {
-    /// Grant admin privileges (default unless --ttl or restricted --outbound is set).
+    /// Grant admin privileges (default unless --ttl is set or --inbound or --outbound is restricted).
     #[arg(long, conflicts_with = "no_admin")]
     pub admin: bool,
     /// Invite as a non-admin device.

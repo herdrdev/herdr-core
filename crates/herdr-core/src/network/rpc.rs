@@ -221,7 +221,7 @@ impl Network {
                     return Err(RpcError::invalid_params("admin invites cannot set --ttl or restrict --outbound"));
                 }
                 Some(v) => v,
-                None => !restricted,
+                None => !restricted && inbound == chain::Scope::Everyone,
             };
             let reaches_admin =
                 !admin && view.state.members.values().any(|m| m.admin && m.policy.live(now) && outbound.permits(m.key));

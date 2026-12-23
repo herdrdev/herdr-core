@@ -298,6 +298,9 @@ fn listing_an_unknown_machine_reports_the_routing_error() {
     assert_eq!(error["error"]["kind"], "machine_unknown");
 }
 
+#[path = "remote/peers.rs"]
+mod peers;
+
 #[test]
 fn two_machines_that_added_each_other_list_at_once() {
     let (mut rohan, mut s) = (Session::new(), Session::new()); // s stops first: it would dial rohan back up

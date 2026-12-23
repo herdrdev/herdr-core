@@ -98,7 +98,7 @@ pub struct State {
     pub relayed: HashMap<(usize, u32), crate::remote::Relayed>,
     /// Cores that dialed in, by id (kept), and the line to each while connected.
     pub peers: std::collections::BTreeMap<String, crate::remote::Peer>,
-    pub peer_lines: HashMap<String, (usize, Arc<crate::remote::Line>)>,
+    pub peer_lines: HashMap<String, (Arc<crate::wire::Conn>, Arc<crate::remote::Line>)>,
     /// Notes from other machines for parents here, until typed.
     pub afar_notes: HashMap<u32, Vec<crate::notes::AfarNote>>,
     /// Monotonic sequence number for queued `afar_notes`.
@@ -415,7 +415,10 @@ impl Core {
             !t.is_live()
                 && t.rm
                 && !st.waited_removals.contains(&id)
-                && !t.parent.as_ref().is_some_and(|p| st.waiting.contains_key(&(p.clone(), id)))
+                && !t
+                    .parent
+                    .as_ref()
+                    .is_some_and(|p| st.waiting.contains_key(&(crate::remote::stable_address(st, p), id)))
         });
         if rm {
             self.remove(st, id);

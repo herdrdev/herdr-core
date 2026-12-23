@@ -174,6 +174,44 @@ fn a_short_read_does_not_answer_a_longer_one() {
     assert!(whole(r["text"].as_str().unwrap(), 50), "{}", r["text"]);
 }
 
+fn type_during_probe(s: &Session, t: &str, v: &mut Viewer) -> std::time::Duration {
+    let probe = std::os::unix::net::UnixDatagram::bind(s.root.join("probe")).unwrap();
+    probe.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    let reader =
+        s.cmd().args(["--json", "read", t, "--lines", "80"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    probe.recv(&mut [0; 4]).expect("first wheel down");
+
+    let started = std::time::Instant::now();
+    v.typed(b"x");
+    v.shows("keys=x");
+    let elapsed = started.elapsed();
+    let r: Value = serde_json::from_slice(&reader.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(r["how"], "screen", "{r}");
+    elapsed
+}
+
+#[test]
+fn an_unmoved_probe_does_not_hold_a_key_for_a_quiet_second() {
+    let s = session();
+    let t = app(&s, &["--fixed", "--probe", s.root.join("probe").to_str().unwrap()]);
+    let mut v = Viewer::attach(&s, &t, 40, 12, json!({}));
+    v.shows("line 050");
+    let elapsed = type_during_probe(&s, &t, &mut v);
+    assert!(slow_runner() || elapsed < std::time::Duration::from_millis(400), "key took {elapsed:?}");
+}
+
+#[test]
+fn a_key_before_the_probe_redraw_still_puts_the_view_back() {
+    let s = session();
+    let t = app(&s, &["--slow", "60", "--probe", s.root.join("probe").to_str().unwrap()]);
+    let mut v = Viewer::attach(&s, &t, 40, 12, json!({}));
+    v.shows("line 050");
+    v.typed(b"\x1b[<64;5;5M");
+    v.shows("line 039");
+    type_during_probe(&s, &t, &mut v);
+    assert!(v.text().contains("line 039") && !v.text().contains("line 050"), "not put back:\n{}", v.text());
+}
+
 #[test]
 fn a_key_during_the_first_probe_still_puts_the_view_back() {
     let s = session();
