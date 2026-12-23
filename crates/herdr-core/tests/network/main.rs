@@ -746,6 +746,15 @@ fn invite_hidden_decoupled_from_ttl_and_rejects_nobody_off() {
     let _ = a.json(&["server", "status"]);
     wait_until("admin connected", || a.json(&["network", "status"])["sync_state"] == "connected");
 
+    assert_eq!(a.json(&["invite", "--inbound", "admin"])["admin"], false);
+    assert_eq!(a.json(&["invite", "--inbound", "nobody", "--admin"])["admin"], true);
+    assert_eq!(a.json(&["invite"])["admin"], true);
+
+    for (flag, value) in [("--ttl", "2h"), ("--outbound", "off")] {
+        let (_, err) = a.err(&["--json", "invite", "--admin", flag, value]);
+        assert_eq!(err["error"]["kind"], "invalid_params");
+    }
+
     // Nonsensical dead-end policy must be rejected on invite.
     let (_, bad_inv) = a.err(&["--json", "invite", "--inbound", "nobody", "--outbound", "off"]);
     assert_eq!(bad_inv["error"]["kind"], "invalid_params");
