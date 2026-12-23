@@ -456,6 +456,14 @@ impl Terminal {
         std::mem::take(&mut self.hooks.responses)
     }
 
+    /// Override a single reply only if it matches what the parser just emitted.
+    pub fn replace_response(&mut self, from: usize, expected: &[u8], replacement: &[u8]) {
+        if self.hooks.responses.get(from..) == Some(expected) {
+            self.hooks.responses.truncate(from);
+            self.hooks.responses.extend_from_slice(replacement);
+        }
+    }
+
     /// Drops replies made after the first `keep` bytes (ones someone else gives).
     pub fn drop_responses_after(&mut self, keep: usize) {
         self.hooks.responses.truncate(keep);

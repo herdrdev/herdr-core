@@ -380,26 +380,26 @@ impl Core {
         // step: a notch may redraw via in-between frames ("loading...").
         self.wheel(id, false, 1);
         let started = Instant::now();
+        let mut stoppable = Some(cancelled);
+        let mut probe_deadline = deadline;
         let probe = loop {
-            match self.next_page(id, started, &mut pace, deadline, Some(cancelled)).await {
+            match self.next_page(id, started, &mut pace, probe_deadline, stoppable).await {
                 Some((page, true)) => break page,
                 Some(_) => {}
-                None => {
-                    // A key (or the time limit) mid-probe. At the bottom the probe
-                    // did nothing; above it, it moved the view down: undo only that.
-                    // A screen that never settles can't be judged: leave it.
-                    let short = Instant::now() + MAX_PACE * 2;
-                    if self.quiet_page(id, short).await.is_some_and(|now| !similar(&now, &initial)) {
-                        self.undo_probe(id).await;
-                    }
-                    return None;
+                None if stoppable.is_some() => {
+                    // A key or timeout can beat the redraw. Finish this same step so we
+                    // can undo a moving probe without waiting a full quiet second.
+                    stoppable = None;
+                    probe_deadline = Instant::now() + MAX_PACE * 2;
                 }
+                None => return None,
             }
         };
         if !similar(&probe, &initial) {
             self.undo_probe(id).await;
             return None;
         }
+        stoppable?; // An interrupted probe only restores the view.
         let want = lines + initial.len();
         let (mut history, mut previous) = (initial.clone(), initial.clone());
         let (mut ups, mut top, mut valid, mut still) = (0, false, true, false);

@@ -30,9 +30,8 @@ pub struct Relay {
     held: Vec<u8>,
     /// Inside an APC: how many reply bytes were waiting when it began.
     apc: Option<usize>,
-    /// The program's latest win32-input-mode request (DEC 9001, ConPTY's ask
-    /// for key events), until taken. The screen doesn't keep it.
-    pub win32_input: Option<bool>,
+    /// Win32 input mode (DEC 9001) at this point in the output stream.
+    pub win32_input: bool,
     /// Mode 2048 was enabled with no viewer to report the grid.
     pub(crate) geometry_owed: bool,
     /// An image the screen answered went to viewers, and none has answered yet.
@@ -138,6 +137,10 @@ impl Relay {
     /// Feeds program output; returns what viewers should get. Replies the
     /// screen produced are left in it for the caller to send to the program.
     pub fn feed(&mut self, screen: &mut Screen, input: &[u8]) -> Vec<u8> {
+        self.feed_pty(screen, input, crate::platform::CONPTY)
+    }
+
+    fn feed_pty(&mut self, screen: &mut Screen, input: &[u8], conpty: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len());
         let mut run = 0;
         for (i, &b) in input.iter().enumerate() {
@@ -155,12 +158,17 @@ impl Relay {
                 if maybe_query {
                     let before = screen.pending_responses();
                     screen.write(&seq);
+                    if conpty && seq == b"\x1b[?9001$p" {
+                        // Ghostty doesn't track this mode. Keep the reply in its original position.
+                        let reply = if self.win32_input { b"\x1b[?9001;1$y" } else { b"\x1b[?9001;2$y" };
+                        screen.replace_response(before, b"\x1b[?9001;0$y", reply);
+                    }
                     if screen.pending_responses() == before {
                         out.extend_from_slice(&seq); // not answered here: the viewer may
                     }
                 } else {
                     if let Some(on) = win32_input(&seq) {
-                        self.win32_input = Some(on);
+                        self.win32_input = on;
                     }
                     if seq == b"\x1b_" {
                         self.apc = Some(screen.pending_responses());
@@ -306,6 +314,33 @@ mod tests {
 
     fn feed_bytewise(relay: &mut Relay, screen: &mut Screen, input: &[u8]) -> Vec<u8> {
         input.iter().flat_map(|b| relay.feed(screen, std::slice::from_ref(b))).collect()
+    }
+
+    #[test]
+    fn win32_input_queries_follow_mode_changes_in_order() {
+        let input = b"\x1b[?9001$p\x1b[?9001;2004h\x1b[?2004$p\x1b[?9001$p\x1b[?2004;9001l\x1b[?9001$p\x1b[?2004$p";
+        for chunk in [1, input.len()] {
+            let mut screen = Screen::new(80, 24, 1 << 20);
+            let mut relay = Relay::default();
+            let mut out = Vec::new();
+            let mut replies = Vec::new();
+            for bytes in input.chunks(chunk) {
+                out.extend(relay.feed_pty(&mut screen, bytes, true));
+                replies.extend(relay.take_replies(&mut screen, false, false).0);
+            }
+            assert_eq!(out, b"\x1b[?9001;2004h\x1b[?2004;9001l");
+            assert_eq!(
+                String::from_utf8_lossy(&replies),
+                "\x1b[?9001;2$y\x1b[?2004;1$y\x1b[?9001;1$y\x1b[?9001;2$y\x1b[?2004;2$y"
+            );
+        }
+    }
+
+    #[test]
+    fn win32_input_is_unknown_without_conpty() {
+        let mut screen = Screen::new(80, 24, 1 << 20);
+        Relay::default().feed_pty(&mut screen, b"\x1b[?9001h\x1b[?9001$p", false);
+        assert_eq!(screen.take_responses(), b"\x1b[?9001;0$y");
     }
 
     #[test]
