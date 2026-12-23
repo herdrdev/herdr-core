@@ -48,6 +48,21 @@ fn initial_display_answers_the_programs_first_color_query() {
 }
 
 #[test]
+fn a_program_started_from_a_terminal_answers_with_that_terminals_colors() {
+    use serde_json::json;
+    let s = Session::new();
+    s.json(&["server", "start"]);
+    let mut conn = s.connect();
+    let probe = "stty raw -echo min 0 time 10; printf '\\033]11;?\\033\\\\'; r=$(dd bs=256 count=1 2>/dev/null); \
+                 stty sane; printf '%s' \"$r\" | od -An -c | tr -d ' \\n'";
+    let parent = conn.call(1, "terminal.run", json!({"argv": ["sleep", "100"], "display": {"bg": "#fbfcfb"}}));
+    let caller = parent["result"]["address"].as_str().unwrap();
+    // What `hc run` sends from inside a terminal: no display, only who is calling.
+    let reply = conn.call(2, "terminal.run", json!({"argv": ["sh", "-c", probe], "wait": true, "caller": caller}));
+    assert!(reply["result"]["output"].as_str().unwrap().contains("fbfb/fcfc/fbfb"), "{reply}");
+}
+
+#[test]
 fn xtversion_matches_the_programs_terminal_identity() {
     use serde_json::json;
     let s = Session::new();
