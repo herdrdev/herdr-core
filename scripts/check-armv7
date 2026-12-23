@@ -1,0 +1,45 @@
+#!/bin/sh
+
+set -eu
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+
+target=armv7-unknown-linux-musleabihf
+work=$(mktemp -d "${TMPDIR:-/var/tmp}/hc-armv7.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+export CARGO_TARGET_DIR="$work/target"
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=rust-lld
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS='-C linker-flavor=ld.lld'
+cargo build --release --locked --target "$target" -p herdr-core
+
+release="$CARGO_TARGET_DIR/$target/release"
+set -- "$release"/build/ghostty-vt-*/out/lib/libghostty-vt.a
+if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+  printf 'expected exactly one libghostty-vt.a under %s/build\n' "$release" >&2
+  exit 1
+fi
+readelf -A "$1" >"$work/attrs"
+awk '
+    function check() {
+        if (member != "" && !(v7 && app && hard && d16)) {
+            print member " lacks ARMv7-A hard-float VFPv3-D16 attributes"
+            bad = 1
+        }
+    }
+    /^File:/ { check(); member = $0; v7 = app = hard = d16 = 0 }
+    /Tag_CPU_arch: v7$/ { v7 = 1 }
+    /Tag_CPU_arch_profile: Application$/ { app = 1 }
+    /Tag_ABI_VFP_args: VFP registers$/ { hard = 1 }
+    /Tag_FP_arch: VFPv3-D16$/ { d16 = 1 }
+    /Tag_Advanced_SIMD_arch:/ || (/Tag_FP_arch:/ && !/Tag_FP_arch: VFPv3-D16$/) {
+        print member ": " $0
+        bad = 1
+    }
+    END { check(); exit (member == "" || bad) }
+' "$work/attrs" >&2
+readelf -h "$release/herdr-core" | grep -q 'hard-float ABI'
+readelf -l "$release/herdr-core" >"$work/segments"
+if grep -Eq 'INTERP|DYNAMIC' "$work/segments"; then
+  printf '%s is not statically linked\n' "$release/herdr-core" >&2
+  exit 1
+fi
