@@ -60,9 +60,16 @@ fn a_full_screen_agent_is_read_whole_and_left_where_it_was() {
     // Nothing printed since: the same read comes from memory, without scrolling again.
     let wheels = |text: &str| text.split("wheels=").nth(1).and_then(|w| w.split_whitespace().next()).map(String::from);
     let after = wheels(&screen(&s, &t));
+    assert_eq!(wheels(r["text"].as_str().unwrap()), after, "the read includes the restored status row");
     let again = read(&s, &t);
     assert_eq!(again["text"], r["text"]);
     assert_eq!(wheels(&screen(&s, &t)), after);
+
+    // The app ignores SIGWINCH. Changing the grid alone invalidates the old read.
+    let mut viewer = Viewer::attach(&s, &t, 52, 12, json!({}));
+    viewer.shows("line 050");
+    let resized = read(&s, &t);
+    assert_ne!(wheels(resized["text"].as_str().unwrap()), after);
 }
 
 #[test]

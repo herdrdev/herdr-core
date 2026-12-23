@@ -82,6 +82,8 @@ pub struct State {
     pub output_seq: HashMap<u32, u64>,
     /// Terminals a read is scrolling right now (viewers paused).
     pub stitching: HashSet<u32>,
+    /// Reads that crossed a grid change, even if the viewer changed it back.
+    pub stitch_resized: HashSet<u32>,
     /// The last stitched read per terminal, good while it prints nothing:
     /// (output count after it, what it captured).
     pub stitched: HashMap<u32, (u64, crate::stitch::Capture)>,
