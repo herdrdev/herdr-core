@@ -52,8 +52,8 @@ mod ipc;
 mod tcp;
 
 pub use ipc::{
-    AsyncListener, AsyncRead, AsyncWrite, BoundListener, Listener, Stream, connect, listen, remove_endpoint,
-    reply_closed,
+    AsyncListener, AsyncRead, AsyncWrite, BoundListener, Listener, Stream, connect, listen, read_connect_reply,
+    remove_endpoint, reply_closed,
 };
 
 /// Replacing a binary needs write and search permission on its folder, not
