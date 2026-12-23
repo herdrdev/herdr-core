@@ -35,7 +35,8 @@ jobs:
           # Cross-build on Apple Silicon; verify the Intel binary under Rosetta.
           - { name: macos-x86_64, target: x86_64-apple-darwin, runner: macos-15 }
           - { name: windows-x86_64, target: x86_64-pc-windows-msvc, runner: windows-2022, conpty: x64 }
-          - { name: windows-aarch64, target: aarch64-pc-windows-msvc, runner: windows-11-arm, conpty: arm64 }
+          # Zig 0.16 can't build on the Arm runner (see ci.yml); windows-aarch64-runs tries the zip there.
+          - { name: windows-aarch64, target: aarch64-pc-windows-msvc, runner: windows-2022, conpty: arm64 }
     runs-on: ${{ matrix.runner }}
     # Only tag pushes can use the release environment's Apple certificate.
     environment: ${{ github.event_name == 'push' && github.ref_type == 'tag' && 'release' || 'build' }}
@@ -55,23 +56,6 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
-      # Zig 0.16.0's own Arm64 Windows build crashes (0xc0000005) building
-      # libghostty-vt; its x64 build, emulated, makes the same native Arm64
-      # library. Only Zig itself runs emulated: hc and its tests are Arm64.
-      - name: x64 Zig on Arm Windows
-        if: runner.os == 'Windows' && runner.arch == 'ARM64'
-        shell: pwsh
-        run: |
-          $name = "zig-x86_64-windows-0.16.0"
-          Invoke-WebRequest -UseBasicParsing "https://ziglang.org/download/0.16.0/$name.zip" -OutFile "$env:RUNNER_TEMP\zig.zip"
-          $sha = (Get-FileHash "$env:RUNNER_TEMP\zig.zip" -Algorithm SHA256).Hash
-          if ($sha -ne "68659EB5F1E4EB1437A722F1DD889C5A322C9954607F5EDCF337BC3684A75A7E") { throw "zig download: sha256 $sha" }
-          Expand-Archive "$env:RUNNER_TEMP\zig.zip" $env:RUNNER_TEMP
-          & "$env:RUNNER_TEMP\$name\zig.exe" version
-          if ($LASTEXITCODE) { throw "x64 zig does not run" }
-          "ZIG=$env:RUNNER_TEMP\$name\zig.exe" >> $env:GITHUB_ENV
-          # Its own cache: setup-zig's shared one was left by the crashing native Zig.
-          "ZIG_GLOBAL_CACHE_DIR=$env:RUNNER_TEMP\zig-x64-cache" >> $env:GITHUB_ENV
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}-release
@@ -131,8 +115,10 @@ jobs:
         shell: pwsh
         run: |
           $bin = "target/${{ matrix.target }}/release/herdr-core.exe"
-          & $bin --version
-          if ($LASTEXITCODE) { throw "it does not run" }
+          if ("${{ matrix.conpty }}" -eq "x64") {
+            & $bin --version
+            if ($LASTEXITCODE) { throw "it does not run" }
+          }
           # A clean Windows has no Visual C++ runtime.
           $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($bin)).ToLower()
           foreach ($dll in "vcruntime140", "msvcp140", "api-ms-win-crt-") { if ($text.Contains($dll)) { throw "herdr-core.exe imports $dll" } }
@@ -150,6 +136,23 @@ jobs:
           path: dist/herdr-core-${{ matrix.name }}.*
           if-no-files-found: error
           retention-days: 7
+
+  windows-aarch64-runs:
+    needs: build
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    env:
+      HC_SESSION: release-check
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: herdr-core-windows-aarch64
+      - shell: pwsh
+        run: |
+          tar -xf herdr-core-windows-aarch64.zip
+          $said = .\herdr-core.exe run cmd /c "echo ok-%PROCESSOR_ARCHITECTURE%"
+          $said
+          if ("$said" -notmatch "ok-ARM64") { throw "no command ran in its terminal" }
 
   # Sign Windows builds for maintainer tag/manual runs. ConPTY is already signed.
   # Azure trusts only the signing environment (v* tags and master).
@@ -212,12 +215,12 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: [build, sign-windows]
+    needs: [build, windows-aarch64-runs, sign-windows]
     # Only a tag push by Can publishes: anyone with write access can re-run an
     # old tag's run, which would point latest.json back at that version.
     # sign-windows may be skipped, not failed.
     if: >-
-      !cancelled() && needs.build.result == 'success' && needs.sign-windows.result != 'failure'
+      !cancelled() && needs.build.result == 'success' && needs.windows-aarch64-runs.result == 'success' && needs.sign-windows.result != 'failure'
       && github.event_name == 'push' && github.ref_type == 'tag' && github.triggering_actor == 'ogulcancelik'
     # The R2 keys live here, usable only from v* tags.
     environment: release

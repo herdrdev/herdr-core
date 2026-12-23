@@ -946,6 +946,7 @@ pub fn boot_id() -> io::Result<Option<String>> {
 pub(crate) fn unsupported_family(e: &std::io::Error) -> bool {
     e.raw_os_error() == Some(10047)
 }
+
 /// Windows' own CPU, not this process's: `aarch64` for an x64 hc emulated on
 /// an Arm PC. IsWow64Process2 is looked up, not linked: it is newer than
 /// some Windows hc still starts on.
