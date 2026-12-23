@@ -470,6 +470,11 @@ impl Core {
         let cell_changed = old_cell != screen.cell_size();
         if resized {
             screen.resize(cols, rows);
+            // A read belongs to the old grid, even if the app stays quiet.
+            if st.stitching.contains(&id) {
+                st.stitch_resized.insert(id);
+            }
+            *st.output_seq.entry(id).or_default() += 1;
         }
         let relay = st.relays.entry(id).or_default();
         let negotiated = viewers[leader].size_control;
