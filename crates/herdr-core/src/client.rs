@@ -155,6 +155,14 @@ pub(crate) fn connect_if_listening(paths: &Paths) -> Result<Option<Stream>, RpcE
     }
 }
 
+pub(crate) fn not_listening(paths: &Paths) -> RpcError {
+    RpcError::new(
+        "unavailable",
+        format!("no core is listening at {}", paths.socket.display()),
+        "start it with `hc server start`",
+    )
+}
+
 fn existing_connect_error(err: io::Error) -> RpcError {
     platform::connect_error(&err, true).unwrap_or_else(|| unavailable(err.to_string()))
 }
