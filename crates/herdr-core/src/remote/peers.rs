@@ -35,6 +35,7 @@ pub(crate) fn forget_network_peers(core: &Core, st: &mut State, permitted: &std:
         return;
     }
     for id in removed {
+        super::rename_peer(core, st, &id, &id);
         st.peers.remove(&id);
         if let Some((_, line)) = st.peer_lines.remove(&id) {
             line.close();

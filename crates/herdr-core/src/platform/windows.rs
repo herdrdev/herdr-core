@@ -940,6 +940,37 @@ pub fn boot_id() -> io::Result<Option<String>> {
     Ok(None)
 }
 
+pub(crate) fn unsupported_family(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(10047)
+}
+impl Stream {
+    pub(crate) fn into_async(
+        self,
+    ) -> io::Result<(impl tokio::io::AsyncRead + Unpin, impl tokio::io::AsyncWrite + Unpin)> {
+        use std::os::windows::io::IntoRawHandle;
+        let pipe = Arc::try_unwrap(self.0).map_err(|_| io::Error::other("shared stream"))?;
+        // The connected handle is overlapped and ownership passes to Tokio.
+        let client = unsafe {
+            tokio::net::windows::named_pipe::NamedPipeClient::from_raw_handle(pipe.handle.into_raw_handle())?
+        };
+        Ok(tokio::io::split(client))
+    }
+}
+
+#[tokio::test]
+async fn stream_eof_keeps_the_named_pipe_open_for_replies() {
+    use crate::{stream, wire};
+    use tokio::io::AsyncWriteExt;
+    let path = PathBuf::from(format!(r"\\.\pipe\herdr-stream-{}", crate::platform::random_hex()));
+    let mut listener = AsyncListener::serve(path.clone()).unwrap();
+    let (mut rx, mut tx) = connect(&path).unwrap().into_async().unwrap();
+    let (mut read, mut write) = listener.accept().await.unwrap();
+    tx.write_all(&wire::encode(1, wire::CLOSE, &[])).await.unwrap();
+    assert_eq!(stream::frame(&mut read, false).await.unwrap(), stream::Frame::Eof);
+    write.write_all(&wire::encode(1, wire::DATA, &[0, 255])).await.unwrap();
+    assert_eq!(stream::frame(&mut rx, false).await.unwrap(), stream::Frame::Data(1, vec![0, 255]));
+}
+
 #[cfg(test)]
 mod holder_discovery_tests {
     use super::*;
