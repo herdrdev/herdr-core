@@ -503,8 +503,8 @@ impl Network {
                         return Err(denied("this device is no longer a live network member"));
                     }
                 }
-                Err(ClientError::NotLiveMember(msg)) => {
-                    self.set_sync(SyncState::Removed);
+                Err(ClientError::NotLiveMember(msg) | ClientError::Cut(msg)) => {
+                    super::supervisor::mirror_refused(self, core);
                     return Err(denied(msg));
                 }
                 Err(err) => return Err(err.into()),
@@ -519,8 +519,8 @@ impl Network {
         for _ in 0..(MAX_CHAIN_ENTRIES / CHAIN_PAGE_LIMIT + 4) {
             let page = match client.chain_page(&self.secret_key, self.network_id, since, CHAIN_PAGE_LIMIT).await {
                 Ok(page) => page,
-                Err(ClientError::NotLiveMember(msg)) => {
-                    self.set_sync(SyncState::Removed);
+                Err(ClientError::NotLiveMember(msg) | ClientError::Cut(msg)) => {
+                    super::supervisor::mirror_refused(self, core);
                     return Err(denied(msg));
                 }
                 Err(err) => return Err(err.into()),

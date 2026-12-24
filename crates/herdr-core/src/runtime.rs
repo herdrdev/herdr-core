@@ -26,6 +26,7 @@ pub struct Core {
     pub info: CoreInfo,
     pub(crate) network: Mutex<Option<Arc<crate::network::Network>>>,
     pub(crate) network_enrollment: crate::network::Enrollment,
+    pub(crate) network_login: crate::network::LoginFlow,
     pub login_session: Option<platform::LoginSession>,
     pub started: Instant,
     pub stop: Notify,
@@ -97,7 +98,7 @@ pub struct State {
     pub relayed: HashMap<(usize, u32), crate::remote::Relayed>,
     /// Cores that dialed in, by id (kept), and the line to each while connected.
     pub peers: std::collections::BTreeMap<String, crate::remote::Peer>,
-    pub peer_lines: HashMap<String, (usize, Arc<crate::remote::Line>)>,
+    pub peer_lines: HashMap<String, (Arc<crate::wire::Conn>, Arc<crate::remote::Line>)>,
     /// Notes from other machines for parents here, until typed.
     pub afar_notes: HashMap<u32, Vec<crate::notes::AfarNote>>,
     /// Monotonic sequence number for queued `afar_notes`.
@@ -243,6 +244,7 @@ impl Core {
             info,
             network: Default::default(),
             network_enrollment: Default::default(),
+            network_login: Default::default(),
             login_session: platform::login_session(),
             started: Instant::now(),
             stop: Notify::new(),
@@ -267,10 +269,6 @@ impl Core {
     /// `run` reports it).
     pub fn settings(&self) -> crate::config::Config {
         crate::config::load(&self.paths.config).unwrap_or_default()
-    }
-
-    pub fn headless(&self) -> (u16, u16) {
-        self.settings().headless().unwrap_or((200, 120))
     }
 
     pub fn history_bytes(&self) -> usize {
@@ -417,7 +415,10 @@ impl Core {
             !t.is_live()
                 && t.rm
                 && !st.waited_removals.contains(&id)
-                && !t.parent.as_ref().is_some_and(|p| st.waiting.contains_key(&(p.clone(), id)))
+                && !t
+                    .parent
+                    .as_ref()
+                    .is_some_and(|p| st.waiting.contains_key(&(crate::remote::stable_address(st, p), id)))
         });
         if rm {
             self.remove(st, id);

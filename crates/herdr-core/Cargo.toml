@@ -15,9 +15,9 @@ base64 = "0.22"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-iroh = { version = "=1.5.0", default-features = false, features = ["tls-aws-lc-rs"] }
-iroh-relay = { version = "=1.5.0", default-features = false }
-noq = { version = "=1.5.0", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs"] }
+iroh-relay = { version = "=1.7.0", default-features = false }
+noq = { version = "=1.7.0", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 n0-future = "0.3"
 netwatch = "0.20"
 qrcode = { version = "0.15", default-features = false }
@@ -62,7 +62,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-iroh-relay = { version = "=1.5.0", default-features = false, features = ["server"] }
+iroh-relay = { version = "=1.7.0", default-features = false, features = ["server"] }
 rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs"] }
 tokio = { version = "1", features = ["test-util"] }
 

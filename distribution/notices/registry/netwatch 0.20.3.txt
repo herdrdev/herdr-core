@@ -1,6 +1,6 @@
-Source: https://raw.githubusercontent.com/n0-computer/iroh/ea3bbb6ab41fa23816d7f9e3220ab77d444435b2/LICENSE-MIT
+Source: https://raw.githubusercontent.com/n0-computer/net-tools/900a2e64d244f21bbf0dfd610506d511fae5a45a/LICENSE-MIT
 
-Copyright 2025 N0, INC.
+Copyright 2023 N0, INC.
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

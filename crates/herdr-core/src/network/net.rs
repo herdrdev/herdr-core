@@ -350,6 +350,7 @@ pub(crate) async fn endpoint(
     reports.captive_portal_check = false;
     let mut builder = Endpoint::builder(presets::Minimal)
         .crypto_provider(pq_provider())
+        .min_relay_protocol_version(iroh::RelayProtocolVersion::V3)
         .secret_key(key)
         .alpns(alpns.iter().map(|alpn| alpn.to_vec()).collect())
         .transport_config(transport)
@@ -703,9 +704,9 @@ mod tests {
                 SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 6000),
             ]
         );
-        assert_eq!(route_prefix("100.87.26.114".parse().unwrap(), Some(32)), 10);
+        assert_eq!(route_prefix("100.64.0.1".parse().unwrap(), Some(32)), 10);
         assert_eq!(route_prefix("fd7a:115c:a1e0::1".parse().unwrap(), Some(128)), 48);
-        assert_eq!(route_prefix("192.168.1.233".parse().unwrap(), Some(24)), 24);
+        assert_eq!(route_prefix("192.168.1.10".parse().unwrap(), Some(24)), 24);
         assert_eq!(route_prefix("127.0.0.1".parse().unwrap(), Some(8)), 0);
         assert_eq!(route_prefix("0.0.0.0".parse().unwrap(), Some(0)), 0);
     }

@@ -5,6 +5,12 @@
 mod session;
 pub use session::{LoginSession, holder_current};
 
+/// ConPTY requests Win32 key events with DEC mode 9001.
+pub(crate) const CONPTY: bool = cfg!(windows);
+
+/// Windows core and holder endpoints can alias in the shared pipe namespace.
+pub(crate) const HOLDER_CAN_ALIAS_CORE: bool = cfg!(windows);
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

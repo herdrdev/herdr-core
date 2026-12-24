@@ -290,7 +290,7 @@
             "type": "array"
           },
           "cwd": {
-            "description": "Its working directory now (resolved by the OS).",
+            "description": "Its working directory (from the OS, or a terminal report if access is denied).",
             "type": "string"
           },
           "name": {
@@ -360,6 +360,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "stream_session": {
+            "description": "Only on a verified network control line.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "version": {
             "type": "string"
@@ -865,6 +872,12 @@
               "null"
             ]
           },
+          "qr_svg": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "token": {
             "type": "string"
           }
@@ -903,6 +916,57 @@
         },
         "required": [
           "left"
+        ],
+        "type": "object"
+      },
+      "NetworkLoginCancelResult": {
+        "properties": {
+          "cancelled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cancelled"
+        ],
+        "type": "object"
+      },
+      "NetworkLoginStartResult": {
+        "properties": {
+          "expires_in_secs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          },
+          "user_code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "user_code",
+          "expires_in_secs"
+        ],
+        "type": "object"
+      },
+      "NetworkLoginWaitResult": {
+        "properties": {
+          "cloud_url": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "network_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "network_id",
+          "name",
+          "cloud_url"
         ],
         "type": "object"
       },
@@ -1055,6 +1119,13 @@
               "null"
             ]
           },
+          "relay_state": {
+            "description": "Hosted relay ticket state: ok, cut, expired, or unreachable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "relays": {
             "items": {
               "type": "string"
@@ -1124,6 +1195,12 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "joined": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "outbound": {
             "type": "string"
@@ -1661,6 +1738,23 @@
         },
         "required": [
           "stopped"
+        ],
+        "type": "object"
+      },
+      "StreamReady": {
+        "properties": {
+          "ready": {
+            "type": "boolean"
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ready"
         ],
         "type": "object"
       },
@@ -2261,6 +2355,160 @@
       }
     },
     {
+      "description": "Start a hosted login and return the browser approval URL and code. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "config"
+          },
+          "message": "config"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "conflict"
+          },
+          "message": "conflict"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "cancelled"
+          },
+          "message": "cancelled"
+        }
+      ],
+      "name": "network.login.start",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "cloud_url",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "name": "name",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetworkLoginStartResult"
+        }
+      }
+    },
+    {
+      "description": "Wait for hosted login approval and enroll this device. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "conflict"
+          },
+          "message": "conflict"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "cancelled"
+          },
+          "message": "cancelled"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "network.login.wait",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetworkLoginWaitResult"
+        }
+      }
+    },
+    {
+      "description": "Cancel this core's pending hosted login. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "network.login.cancel",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/NetworkLoginCancelResult"
+        }
+      }
+    },
+    {
       "description": "Create a 10-minute single-use invitation for another device to join this network.",
       "errors": [
         {
@@ -2752,7 +3000,7 @@
           }
         },
         {
-          "description": "Initial size before the program starts. Omitted: the configured\nheadless size (default 200 columns by 120 rows). Later viewers resize normally.",
+          "description": "Initial size before the program starts. Omitted: the configured\nheadless size (default 200 columns by 120 rows). Viewer claims set later sizes.",
           "name": "size",
           "required": false,
           "schema": {
@@ -2764,7 +3012,7 @@
                 "type": "null"
               }
             ],
-            "description": "Initial size before the program starts. Omitted: the configured\nheadless size (default 200 columns by 120 rows). Later viewers resize normally."
+            "description": "Initial size before the program starts. Omitted: the configured\nheadless size (default 200 columns by 120 rows). Viewer claims set later sizes."
           }
         },
         {
@@ -3409,12 +3657,12 @@
           }
         },
         {
-          "description": "Back after a dropped line: sets the size only once active again.",
+          "description": "Join passively. With no leader, take control only if the grid matches or has never been set.",
           "name": "resumed",
           "required": false,
           "schema": {
             "default": false,
-            "description": "Back after a dropped line: sets the size only once active again.",
+            "description": "Join passively. With no leader, take control only if the grid matches or has never been set.",
             "type": "boolean"
           }
         },
@@ -4275,6 +4523,166 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "description": "Local plain socket after hello only. Check a Herdr Network line and hold the connection until that session ends or the caller disconnects.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        }
+      ],
+      "name": "stream.check",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "on",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/StreamReady"
+        }
+      }
+    },
+    {
+      "description": "Local plain socket after hello only. Upgrade to binary frames (32 KiB maximum). Channel 1 DATA for stdin/stdout or TCP, empty CLOSE for EOF, 2 DATA for stderr, 0 CLOSE for JSON exit status or error.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_update"
+          },
+          "message": "needs_update"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        }
+      ],
+      "name": "stream.open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "argv",
+          "required": false,
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        {
+          "name": "cwd",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "tcp (port) or exec (argv or shell line, optional cwd).",
+          "name": "kind",
+          "required": true,
+          "schema": {
+            "description": "tcp (port) or exec (argv or shell line, optional cwd).",
+            "type": "string"
+          }
+        },
+        {
+          "name": "line",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "name": "on",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "port",
+          "required": false,
+          "schema": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Pin a previously checked control session.",
+          "name": "session",
+          "required": false,
+          "schema": {
+            "description": "Pin a previously checked control session.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/StreamReady"
         }
       }
     },
@@ -5309,6 +5717,16 @@
           "schema": {
             "description": "The machine's name.",
             "type": "string"
+          }
+        },
+        {
+          "description": "Remove only the SSH entry, even when a network device has the same name.",
+          "name": "ssh_only",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Remove only the SSH entry, even when a network device has the same name.",
+            "type": "boolean"
           }
         }
       ],

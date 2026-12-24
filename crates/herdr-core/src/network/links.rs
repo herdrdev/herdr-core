@@ -103,7 +103,8 @@ impl Shared {
 
 #[derive(Clone)]
 pub(crate) struct Peer {
-    pub(super) conn: Connection,
+    pub(crate) conn: Connection,
+    pub(crate) session: Option<String>,
     network: Arc<Network>,
     outgoing: bool,
     incoming_allowed_at_admission: bool,
@@ -121,6 +122,24 @@ impl Peer {
     pub fn trusted(&self) -> bool {
         let view = self.network.lock_view();
         !self.is_ended() && view.trusts(self.network.endpoint.id(), self.conn.remote_id(), self.outgoing)
+    }
+
+    pub fn is_live_admin(&self) -> bool {
+        let view = self.network.lock_view();
+        let me = self.network.endpoint.id();
+        let peer = self.conn.remote_id();
+        !self.is_ended()
+            && !self.restricted()
+            && view.trusts(me, peer, false)
+            && view.state.is_live_admin(peer, chain::clock())
+    }
+
+    pub fn remote_id(&self) -> EndpointId {
+        self.conn.remote_id()
+    }
+
+    pub fn same_network(&self, net: &Arc<Network>) -> bool {
+        Arc::ptr_eq(&self.network, net)
     }
 
     /// True when the reverse direction (`peer -> me`) was not allowed at admission.
@@ -159,7 +178,11 @@ impl Peer {
         self.ended.send_replace(true);
     }
 
-    pub(crate) fn verify_incoming_core(&self, core: &Core, peer_info: &crate::api::CoreInfo) -> Result<(), String> {
+    pub(crate) fn verify_incoming_core(
+        &self,
+        core: &Arc<Core>,
+        peer_info: &crate::api::CoreInfo,
+    ) -> Result<(), String> {
         self.network.bind_peer_core(core, self.conn.remote_id(), peer_info).map(|_| ())
     }
 }
@@ -263,7 +286,7 @@ pub(super) fn close_reason_text(conn: &Connection) -> Option<String> {
 impl Network {
     pub(super) fn bind_peer_core(
         &self,
-        core: &Core,
+        core: &Arc<Core>,
         peer_key: EndpointId,
         info: &crate::api::CoreInfo,
     ) -> Result<bool, String> {
@@ -284,13 +307,21 @@ impl Network {
         if view.peer_cores.iter().any(|(&k, existing)| k != peer_key && existing.id == info.id) {
             return Err("network core identity already claimed by another member".into());
         }
+        let changed = view.peer_cores.get(&peer_key) != Some(info);
         let mut st = core.lock();
         if let Some(ssh) = st.machines.iter().find(|m| !super::is_network_machine(m) && m.id == info.id) {
             let member_name = view.local.display_name_for(&view.state, peer_key);
-            return Err(format!(
-                "network member {member_name} shares a core with SSH machine {}; run `hc machine rm {}` to switch",
+            let reason = format!(
+                "network member {member_name} shares a core with SSH machine {}; run `hc machine rm --ssh {}` to switch",
                 ssh.name, ssh.name
-            ));
+            );
+            if changed {
+                // Keep the verified identity so reconciliation can hide the herd row while SSH owns the route.
+                view.peer_cores.insert(peer_key, info.clone());
+                drop(st);
+                self.reconcile(core, view);
+            }
+            return Err(reason);
         }
         if crate::remote::ssh_peer_claims(&st, &info.id) {
             return Err("network core identity collides with an SSH peer".into());
@@ -299,7 +330,6 @@ impl Network {
         if st.machines.iter().any(|m| m.target != target && m.id == info.id) {
             return Err("network core identity already claimed by another machine".into());
         }
-        let changed = view.peer_cores.get(&peer_key) != Some(info);
         if changed {
             view.peer_cores.insert(peer_key, info.clone());
         }
@@ -344,6 +374,7 @@ impl Network {
         view.lines.retain(|line| line.ended.strong_count() != 0);
         view.lines.push(Line { conn: conn.weak_handle(), outgoing, policy, ended: Arc::downgrade(&ended) });
         Ok(Peer {
+            session: None,
             conn,
             network: self.clone(),
             outgoing,
@@ -387,7 +418,7 @@ impl Network {
             {
                 let member_name = view.local.display_name_for(&view.state, key);
                 let reason = format!(
-                    "network member {member_name} shares a core with SSH machine {} on {}; run `hc machine rm {}` on {} to switch",
+                    "network member {member_name} shares a core with SSH machine {} on {}; run `hc machine rm --ssh {}` on {} to switch",
                     ssh_name.name, core.info.name, ssh_name.name, core.info.name
                 );
                 conn.close(2u32.into(), reason.as_bytes());
@@ -524,307 +555,7 @@ impl Network {
             }
         }
     }
-
-    pub(super) async fn serve_shared(self: Arc<Self>, core: Arc<Core>, conn: Connection) {
-        let mut tasks = tokio::task::JoinSet::new();
-        let mut previous: Option<Arc<watch::Sender<bool>>> = None;
-        loop {
-            tokio::select! {
-                accepted = conn.accept_bi(), if tasks.len() < 2 => {
-                    let Ok((tx, rx)) = accepted else { break };
-                    if let Ok(peer) = self.keep(conn.clone(), false) {
-                        if let Some(previous) = previous.replace(peer.ended.clone()) {
-                            previous.send_replace(true);
-                        }
-                        let (network, core) = (self.clone(), core.clone());
-                        tasks.spawn(async move { network.serve_stream(&core, &peer, rx, tx).await });
-                    }
-                }
-                _ = tasks.join_next(), if !tasks.is_empty() => {}
-            }
-        }
-        while tasks.join_next().await.is_some() {}
-    }
-
-    async fn serve_stream(
-        &self,
-        core: &Arc<Core>,
-        peer: &Peer,
-        rx: iroh::endpoint::RecvStream,
-        tx: iroh::endpoint::SendStream,
-    ) {
-        let identity = self.lock_view().peer_cores.get(&peer.conn.remote_id()).cloned();
-        let _ = crate::server::serve_network_peer(core.clone(), peer, identity.as_ref(), rx, tx).await;
-    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::chain::{ChainEntry, Op, RelayEndpoint, Scope, sign_join_pop};
-    use super::super::net::NET_SYNC_ALPN;
-    use super::super::store::{LOCAL_NETWORK_VERSION, LocalNetwork, NetworkMode};
-    use super::*;
-    use iroh::SecretKey;
-    use std::collections::BTreeMap;
-    use std::net::{Ipv4Addr, SocketAddr};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn test_state(
-        founder: &SecretKey,
-        peer: &SecretKey,
-        inbound: Scope,
-        outbound: Scope,
-        expires_at: Option<u64>,
-    ) -> (LocalNetwork, NetworkState) {
-        let genesis = ChainEntry::sign_genesis(
-            &Op::Genesis {
-                version: 1,
-                created_at: 1_700_000_000,
-                founding_admin: founder.public(),
-                relays: vec![RelayEndpoint { url: "https://relay.example".into(), qad_port: None, ca_sha256: None }],
-                recovery_pubkey: None,
-                salt: [9u8; 32],
-            },
-            founder,
-        )
-        .unwrap();
-        let s0 = NetworkState::from_genesis(&genesis).unwrap();
-        let add = ChainEntry::sign_next(
-            s0.network_id,
-            1,
-            s0.head_hash,
-            &Op::AddMember {
-                key: peer.public(),
-                core_id: None,
-                admin: false,
-                inbound,
-                outbound,
-                expires_at,
-                pop_signature: sign_join_pop(s0.network_id, peer),
-            },
-            founder,
-        )
-        .unwrap();
-        let s1 = s0.apply_entry(&add).unwrap();
-        let local = LocalNetwork {
-            version: LOCAL_NETWORK_VERSION,
-            key: founder.to_bytes(),
-            network_id: s1.network_id,
-            mode: NetworkMode::SelfHosted { mirror_url: "https://relay.example".into(), ca_sha256: None },
-            entries: vec![genesis, add],
-            seen_removed: BTreeSet::new(),
-            blocked: BTreeSet::new(),
-            hidden: BTreeSet::new(),
-            names: BTreeMap::new(),
-            ticket: None,
-            equivocation: None,
-            self_name: Some("founder".into()),
-        };
-        (local, s1)
-    }
-
-    async fn loopback_endpoint(alpn: &'static [u8]) -> iroh::Endpoint {
-        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-            .secret_key(SecretKey::generate())
-            .alpns(vec![alpn.to_vec()])
-            .relay_mode(iroh::RelayMode::Disabled)
-            .clear_address_lookup()
-            .clear_ip_transports()
-            .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .unwrap()
-            .bind()
-            .await
-            .unwrap()
-    }
-
-    #[test]
-    fn pair_policy_requires_cut_on_narrowing_expiry_and_incoming_toggle() {
-        let full = PairPolicy { outgoing_allowed: true, incoming_allowed: true, expires_at: None };
-        let incoming_off = PairPolicy { outgoing_allowed: true, incoming_allowed: false, expires_at: None };
-        let outgoing_off = PairPolicy { outgoing_allowed: false, incoming_allowed: true, expires_at: None };
-        let denied = PairPolicy { outgoing_allowed: false, incoming_allowed: false, expires_at: None };
-        let expiring = PairPolicy { expires_at: Some(2_000_000_000), ..full };
-        let earlier = PairPolicy { expires_at: Some(1_900_000_000), ..full };
-        let later = PairPolicy { expires_at: Some(2_100_000_000), ..full };
-
-        assert!(full.requires_cut(incoming_off), "narrowing incoming cuts");
-        assert!(incoming_off.requires_cut(full), "widening incoming cuts to refresh Peer::restricted");
-        assert!(full.requires_cut(outgoing_off), "narrowing outgoing cuts");
-        assert!(full.requires_cut(denied), "blocking or revoking cuts");
-        assert!(full.requires_cut(expiring), "adding expiry cuts");
-        assert!(expiring.requires_cut(earlier), "tightening expiry cuts");
-        assert!(!outgoing_off.requires_cut(full), "widening outgoing alone keeps connection");
-        assert!(!expiring.requires_cut(later), "extending expiry keeps connection");
-        assert!(!expiring.requires_cut(full), "removing expiry keeps connection");
-        assert!(!full.requires_cut(full), "unchanged policy keeps connection");
-    }
-
-    #[test]
-    fn allowed_and_can_sync_enforce_scope_block_removed_and_expiry() {
-        let founder = SecretKey::generate();
-        let peer = SecretKey::generate();
-        let (_, state) = test_state(&founder, &peer, Scope::Nobody, Scope::Nobody, None);
-        let mut blocked = BTreeSet::new();
-        let mut seen_removed = BTreeSet::new();
-
-        // Scope::Nobody denies terminal access in both directions, while sync remains allowed.
-        assert!(!allowed(&state, &blocked, &seen_removed, founder.public(), peer.public(), true));
-        assert!(!allowed(&state, &blocked, &seen_removed, founder.public(), peer.public(), false));
-        assert!(can_sync(&state, &blocked, &seen_removed, founder.public(), peer.public()));
-
-        // Local block disables both terminal access and sync.
-        let (_, open) = test_state(&founder, &peer, Scope::Everyone, Scope::Everyone, None);
-        assert!(allowed(&open, &blocked, &seen_removed, founder.public(), peer.public(), true));
-        blocked.insert(peer.public());
-        assert!(!allowed(&open, &blocked, &seen_removed, founder.public(), peer.public(), true));
-        assert!(!can_sync(&open, &blocked, &seen_removed, founder.public(), peer.public()));
-
-        // Seen-removed disables both terminal access and sync.
-        blocked.clear();
-        seen_removed.insert(peer.public());
-        assert!(!allowed(&open, &blocked, &seen_removed, founder.public(), peer.public(), true));
-        assert!(!can_sync(&open, &blocked, &seen_removed, founder.public(), peer.public()));
-
-        // Expired member fails both allowed and can_sync.
-        seen_removed.clear();
-        let (_, expired) = test_state(&founder, &peer, Scope::Everyone, Scope::Everyone, Some(1));
-        assert!(!allowed(&expired, &blocked, &seen_removed, founder.public(), peer.public(), true));
-        assert!(!can_sync(&expired, &blocked, &seen_removed, founder.public(), peer.public()));
-    }
-
-    #[tokio::test]
-    async fn closed_future_fires_on_ended_conn_closed_and_expiry() {
-        // 1. Fires when `ended` watch channel flips true.
-        let (tx, rx) = watch::channel(false);
-        let wait = tokio::spawn(closed_future(rx, std::future::pending(), None, || 100));
-        tokio::task::yield_now().await;
-        assert!(!wait.is_finished());
-        tx.send_replace(true);
-        tokio::time::timeout(Duration::from_secs(1), wait).await.unwrap().unwrap();
-
-        // 2. Fires immediately when clock is already at or past expiry.
-        let (_tx2, rx2) = watch::channel(false);
-        let now = Arc::new(AtomicU64::new(500));
-        let now_ref = now.clone();
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            closed_future(rx2, std::future::pending(), Some(500), move || now_ref.load(Ordering::Relaxed)),
-        )
-        .await
-        .unwrap();
-
-        // 3. Fires when `conn_closed` resolves.
-        let (_tx3, rx3) = watch::channel(false);
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        let wait3 = tokio::spawn(closed_future(
-            rx3,
-            async move {
-                let _ = done_rx.await;
-            },
-            None,
-            || 100,
-        ));
-        done_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), wait3).await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn cut_lines_closes_lines_shared_and_sync_conns_on_policy_and_block() {
-        let ep_a = loopback_endpoint(SHARED_CORE_ALPN).await;
-        ep_a.set_alpns(vec![SHARED_CORE_ALPN.to_vec(), NET_SYNC_ALPN.to_vec()]);
-        let ep_b = loopback_endpoint(SHARED_CORE_ALPN).await;
-        ep_b.set_alpns(vec![SHARED_CORE_ALPN.to_vec(), NET_SYNC_ALPN.to_vec()]);
-
-        let b_accept = ep_b.clone();
-        let acceptor = tokio::spawn(async move {
-            let mut conns = Vec::new();
-            for _ in 0..3 {
-                let Some(inc) = b_accept.accept().await else { break };
-                conns.push(inc.await.unwrap());
-            }
-            conns
-        });
-        let b_addr = EndpointAddr::new(ep_b.id()).with_ip_addr(ep_b.bound_sockets()[0]);
-        let shared = ep_a.connect(b_addr.clone(), SHARED_CORE_ALPN).await.unwrap();
-        let sync1 = ep_a.connect(b_addr.clone(), NET_SYNC_ALPN).await.unwrap();
-        let sync2 = ep_a.connect(b_addr, NET_SYNC_ALPN).await.unwrap();
-
-        // Build state where both endpoints are live members with Everyone scopes.
-        let founder = SecretKey::generate();
-        let genesis = ChainEntry::sign_genesis(
-            &Op::Genesis {
-                version: 1,
-                created_at: 1_700_000_000,
-                founding_admin: founder.public(),
-                relays: vec![RelayEndpoint { url: "https://relay.example".into(), qad_port: None, ca_sha256: None }],
-                recovery_pubkey: None,
-                salt: [3u8; 32],
-            },
-            &founder,
-        )
-        .unwrap();
-        let mut state = NetworkState::from_genesis(&genesis).unwrap();
-        for id in [ep_a.id(), ep_b.id()] {
-            state.members.insert(
-                id,
-                chain::Member {
-                    key: id,
-                    core_id: None,
-                    admin: false,
-                    policy: chain::Policy { inbound: Scope::Everyone, outbound: Scope::Everyone, expires_at: None },
-                },
-            );
-        }
-        let local = LocalNetwork {
-            version: LOCAL_NETWORK_VERSION,
-            key: founder.to_bytes(),
-            network_id: state.network_id,
-            mode: NetworkMode::SelfHosted { mirror_url: "https://relay.example".into(), ca_sha256: None },
-            entries: vec![genesis],
-            seen_removed: BTreeSet::new(),
-            blocked: BTreeSet::new(),
-            hidden: BTreeSet::new(),
-            names: BTreeMap::new(),
-            ticket: None,
-            equivocation: None,
-            self_name: None,
-        };
-        let ended = Arc::new(watch::channel(false).0);
-        let policy = pair_policy(&state, &local.blocked, &local.seen_removed, ep_a.id(), ep_b.id());
-        let mut view = View {
-            local,
-            state,
-            hints: BTreeMap::new(),
-            peer_relays: BTreeMap::new(),
-            peer_cores: BTreeMap::new(),
-            lines: vec![Line { conn: shared.weak_handle(), outgoing: true, policy, ended: Arc::downgrade(&ended) }],
-            shared: BTreeMap::new(),
-            sync_conns: BTreeMap::from([(ep_b.id(), vec![sync1.weak_handle(), sync2.weak_handle()])]),
-            peer_wake: BTreeMap::new(),
-            next_shared_id: 0,
-        };
-        insert_shared(&mut view, ep_a.id(), ep_b.id(), &shared, [1u8; 32]);
-
-        // Narrowing terminal scope cuts `lines` and `shared`, while keeping `sync_conns` alive.
-        view.state.members.get_mut(&ep_b.id()).unwrap().policy.inbound = Scope::Nobody;
-        view.cut_lines(ep_a.id());
-        assert!(*ended.borrow());
-        assert!(shared.close_reason().is_some());
-        assert!(view.lines.is_empty());
-        assert!(view.shared.is_empty());
-        assert!(sync1.close_reason().is_none(), "sync connections must survive terminal scope narrowing");
-        assert!(sync2.close_reason().is_none(), "sync connections must survive terminal scope narrowing");
-        assert_eq!(view.sync_conns[&ep_b.id()].len(), 2);
-
-        // Blocking the peer immediately cuts EVERY tracked sync connection.
-        view.local.blocked.insert(ep_b.id());
-        view.cut_lines(ep_a.id());
-        assert!(sync1.close_reason().is_some(), "blocking must cut first sync connection");
-        assert!(sync2.close_reason().is_some(), "blocking must cut second sync connection");
-        assert!(view.sync_conns.is_empty());
-
-        let _ = acceptor.await;
-        ep_a.close().await;
-        ep_b.close().await;
-    }
-}
+mod tests;

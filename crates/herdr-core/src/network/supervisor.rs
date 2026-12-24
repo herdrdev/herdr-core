@@ -17,11 +17,39 @@ use std::time::Duration;
 
 const MAX_INCOMING_HANDSHAKES: usize = 256;
 const INCOMING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const MIRROR_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const MIRROR_POLL_ISOLATED: Duration = Duration::from_secs(60);
+const MIRROR_POLL_CONNECTED: Duration = Duration::from_secs(300);
+const RATE_LIMIT_DEFAULT_WAIT: Duration = Duration::from_secs(60);
+const RATE_LIMIT_MAX_WAIT: Duration = Duration::from_secs(3600);
 const HELLO_SYNC_INTERVAL: Duration = Duration::from_secs(60);
 const EXPIRED_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 const TICKET_REFRESH_LEAD_SECS: u64 = 3600;
 const TICKET_MIN_WAIT_SECS: u64 = 30;
+
+enum PollOutcome {
+    Continue { retry_after: Option<Duration> },
+    Reload,
+}
+
+fn rate_limit_wait(retry_after: Option<u64>, min: Duration) -> Duration {
+    retry_after.map(Duration::from_secs).unwrap_or(RATE_LIMIT_DEFAULT_WAIT).clamp(min, RATE_LIMIT_MAX_WAIT)
+}
+
+fn mirror_poll_delay(hosted: bool, has_live_peer: bool, retry_after: Option<Duration>, jitter_u16: u16) -> Duration {
+    if let Some(ra) = retry_after {
+        let clamped = ra.clamp(Duration::from_secs(1), RATE_LIMIT_MAX_WAIT);
+        let extra_ms = u64::from(jitter_u16) % 5_001;
+        return clamped + Duration::from_millis(extra_ms);
+    }
+    let base_ms = if hosted && has_live_peer {
+        MIRROR_POLL_CONNECTED.as_millis() as u64
+    } else {
+        MIRROR_POLL_ISOLATED.as_millis() as u64
+    };
+    // Spread polls across +-15% (850..=1150 per mille) to prevent fleet-wide bursts.
+    let factor = 850 + (u64::from(jitter_u16) * 301 / 65_536);
+    Duration::from_millis(base_ms * factor / 1000)
+}
 
 enum RunOutcome {
     Stop,
@@ -210,6 +238,15 @@ async fn poll_mirror_for_recovery(
     }
 }
 
+fn needs_startup_ticket(local: &LocalNetwork, member_exp: Option<u64>, now: u64) -> bool {
+    // A relay can deny a grant that cloud still issues. Retry only from the parked endpoint's refresh loop.
+    !local.relay_cut
+        && local.ticket.as_ref().is_none_or(|ticket| {
+            let capped = member_exp.is_some_and(|exp| ticket.exp >= exp && now < ticket.exp);
+            !capped && now.saturating_add(TICKET_REFRESH_LEAD_SECS) >= ticket.exp
+        })
+}
+
 async fn run(
     core: &Arc<Core>,
     mut local: LocalNetwork,
@@ -268,18 +305,15 @@ async fn run(
         let cloud_url = cloud_url.clone();
         let now = clock();
         let member_exp = state.members.get(&me).and_then(|m| m.policy.expires_at);
-        let capped_and_valid =
-            |ticket: &CachedTicket| member_exp.is_some_and(|m_exp| ticket.exp >= m_exp && now < ticket.exp);
-        let needs_ticket = local.ticket.as_ref().is_none_or(|ticket| {
-            !capped_and_valid(ticket) && now.saturating_add(TICKET_REFRESH_LEAD_SECS) >= ticket.exp
-        });
-        if needs_ticket {
+        if needs_startup_ticket(&local, member_exp, now) {
             let client = HttpClient::cloud(&cloud_url).map_err(|e| RunError::Permanent(io::Error::from(e)))?;
             let net_hex = hex_encode(&local.network_id);
-            match client.fetch_member_ticket(&key, &net_hex).await {
+            let device_name = local.self_name.as_deref().unwrap_or(&core.info.name);
+            match client.fetch_member_ticket(&key, &net_hex, device_name).await {
                 Ok(resp) => {
                     let mut candidate = local.clone();
                     candidate.ticket = Some(CachedTicket { token: resp.ticket, exp: resp.exp });
+                    candidate.relay_cut = false;
                     if let NetworkMode::Hosted { relays, .. } = &mut candidate.mode
                         && !resp.relays.is_empty()
                     {
@@ -291,12 +325,10 @@ async fn run(
                         Err(err) => eprintln!("core: failed to cache refreshed relay ticket: {err}"),
                     }
                 }
-                Err(ClientError::NotLiveMember(msg)) => {
-                    eprintln!("core: network membership ended: {msg}");
-                    return Err(RunError::Permanent(removed_error()));
-                }
-                Err(ClientError::Cut(msg)) => {
+                Err(ClientError::NotLiveMember(msg) | ClientError::Cut(msg)) => {
                     eprintln!("core: hosted relay access cut (starting endpoint for direct P2P): {msg}");
+                    mark_relay_cut(&mut local);
+                    let _ = store::save_matching_network(&core.paths, &local);
                 }
                 Err(err) => {
                     eprintln!(
@@ -308,8 +340,10 @@ async fn run(
     }
 
     let endpoint_relays = state.relays.clone();
+    let configured_endpoints = relay_endpoints_for(&local.mode, &state);
     let relay_specs = build_relay_specs(&local, &state).map_err(RunError::Permanent)?;
-    let loopback_only = !relay_specs.is_empty() && relay_specs.iter().all(|r| net::is_loopback_url(&r.url));
+    let loopback_only =
+        !configured_endpoints.is_empty() && configured_endpoints.iter().all(|r| net::is_loopback_url(&r.url));
     let saved_ports = store::load_ports(&core.paths);
     let binds: Vec<_> = net::binds(loopback_only, saved_ports.v4, saved_ports.v6)
         .into_iter()
@@ -331,6 +365,10 @@ async fn run(
         eprintln!("core: failed to save network UDP ports: {err}");
     }
 
+    let ticket_deadline = match &local.mode {
+        NetworkMode::Hosted { .. } if !relay_specs.is_empty() => local.ticket.as_ref().map(|t| t.exp),
+        _ => None,
+    };
     let initial_sync = if local.equivocation.is_some() { SyncState::Equivocated } else { SyncState::Offline };
     let hints = store::load_hints(&core.paths);
     let peer_relays = store::load_peer_relays(&core.paths);
@@ -375,7 +413,9 @@ async fn run(
 
     let result = tokio::select! {
         res = mirror_poll_loop(&network, core) => res,
-        res = ticket_refresh_loop(&network, core) => res,
+        res = refresh_until_reload(ticket_deadline, |active| {
+            ticket_refresh_cycle(&network, core, active, &configured_endpoints)
+        }) => res,
         outcome = watch_self_hosted_relay_change(&network, core, endpoint_relays) => Ok(outcome),
         res = changes.changed() => Ok(if res.is_ok() { RunOutcome::Reload } else { RunOutcome::Stop }),
         _ = expiry_loop(&network, core) => {
@@ -425,17 +465,17 @@ async fn watch_self_hosted_relay_change(
         if relays_changed && !network.relay_migrating.load(Ordering::Acquire) {
             // Wait for any in-flight local append_op (and its P2P push) to finish before reloading.
             let _writer = network.writer_lock.lock().await;
-            let snapshot = {
-                let mut view = network.lock_view();
-                if let Some(primary) = view.state.relays.first().cloned() {
-                    view.local.mode = NetworkMode::SelfHosted { mirror_url: primary.url, ca_sha256: primary.ca_sha256 };
-                    Some(view.local.clone())
-                } else {
-                    None
-                }
+            let candidate = {
+                let view = network.lock_view();
+                view.state.relays.first().cloned().map(|primary| {
+                    let mut candidate = view.local.clone();
+                    candidate.mode = NetworkMode::SelfHosted { mirror_url: primary.url, ca_sha256: primary.ca_sha256 };
+                    candidate
+                })
             };
-            if let Some(snapshot) = snapshot {
-                let _ = store::save_matching_network(&core.paths, &snapshot);
+            if let Some(candidate) = candidate
+                && save_relay_state(network, core, candidate)
+            {
                 return RunOutcome::Reload;
             }
         }
@@ -444,9 +484,27 @@ async fn watch_self_hosted_relay_change(
 }
 
 fn build_relay_specs(local: &LocalNetwork, state: &chain::NetworkState) -> io::Result<Vec<RelayConfigSpec>> {
+    build_relay_specs_at(local, state, clock())
+}
+
+fn build_relay_specs_at(
+    local: &LocalNetwork,
+    state: &chain::NetworkState,
+    now: u64,
+) -> io::Result<Vec<RelayConfigSpec>> {
+    if local.relay_cut {
+        return Ok(Vec::new());
+    }
     let endpoints = relay_endpoints_for(&local.mode, state);
     let auth_token = match &local.mode {
-        NetworkMode::Hosted { .. } => local.ticket.as_ref().map(|t| t.token.clone()),
+        NetworkMode::Hosted { .. } => {
+            // Do not hand iroh missing or expired hosted tickets; reload into RelayMode::Disabled so
+            // direct P2P stays alive with zero zombie relay dials.
+            let Some(ticket) = local.ticket.as_ref().filter(|t| t.exp > now) else {
+                return Ok(Vec::new());
+            };
+            Some(ticket.token.clone())
+        }
         NetworkMode::SelfHosted { .. } => None,
     };
     endpoints.iter().map(|ep| RelayConfigSpec::from_endpoint(ep, auth_token.clone())).collect()
@@ -539,12 +597,10 @@ const RELAY_FAILOVER_GRACE: Duration = Duration::from_secs(2);
 
 async fn mirror_poll_loop(network: &Arc<Network>, core: &Arc<Core>) -> Result<RunOutcome, RunError> {
     let mut last_etag: Option<String> = None;
-    let mut poll_tick = tokio::time::interval(MIRROR_POLL_INTERVAL);
-    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_poll_at = tokio::time::Instant::now();
+    let mut rate_limited = false;
     let mut hello_tick = tokio::time::interval(HELLO_SYNC_INTERVAL);
     hello_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Poll immediately on startup so revocations apply without waiting 60s.
-    poll_tick.tick().await;
     hello_tick.tick().await;
 
     let mut addr_watch = network.endpoint.watch_addr();
@@ -566,8 +622,8 @@ async fn mirror_poll_loop(network: &Arc<Network>, core: &Arc<Core>) -> Result<Ru
         }
         if !first {
             tokio::select! {
-                _ = poll_tick.tick() => {}
-                _ = network.poll_now.notified() => {}
+                _ = tokio::time::sleep_until(next_poll_at) => {}
+                _ = network.poll_now.notified(), if !rate_limited => {}
                 _ = hello_tick.tick() => {
                     spawn_hello_peers(network, core, false, &mut hello_tasks, &mut hello_cursor);
                     continue;
@@ -636,11 +692,23 @@ async fn mirror_poll_loop(network: &Arc<Network>, core: &Arc<Core>) -> Result<Ru
         first = false;
 
         match poll_mirror_once(network, core, &mut last_etag).await {
-            Ok(Some(outcome)) => return Ok(outcome),
-            Ok(None) => {
+            Ok(PollOutcome::Reload) => return Ok(RunOutcome::Reload),
+            Ok(PollOutcome::Continue { retry_after }) => {
                 if startup {
                     pending_announce = true;
                 }
+                let (hosted, has_live_peer) = {
+                    let view = network.lock_view();
+                    let me = network.own_key();
+                    (
+                        matches!(view.local.mode, NetworkMode::Hosted { .. }),
+                        view.state.members.keys().any(|&k| k != me && view.peer_live(k)),
+                    )
+                };
+                let jitter = u16::from_le_bytes(random_bytes::<2>());
+                let delay = mirror_poll_delay(hosted, has_live_peer, retry_after, jitter);
+                next_poll_at = tokio::time::Instant::now() + delay;
+                rate_limited = retry_after.is_some();
             }
             Err(err) => return Err(err),
         }
@@ -736,10 +804,6 @@ async fn pull_mirror_pages(
             Err(if revoked { RunError::Permanent(removed_error()) } else { RunError::Expired })
         }
         Ok(false) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            set_sync_state(network, SyncState::Removed);
-            Err(RunError::Permanent(removed_error()))
-        }
         Err(err) => {
             eprintln!("core: {err_label}: {err}");
             set_sync_state(network, SyncState::Offline);
@@ -752,7 +816,7 @@ async fn poll_mirror_once(
     network: &Arc<Network>,
     core: &Arc<Core>,
     last_etag: &mut Option<String>,
-) -> Result<Option<RunOutcome>, RunError> {
+) -> Result<PollOutcome, RunError> {
     let me = network.own_key();
     let net_hex = network.id_hex();
     let (mode, local_rev, local_head_hex, prev_relays, client) = {
@@ -762,7 +826,7 @@ async fn poll_mirror_once(
             Err(err) => {
                 eprintln!("core: invalid mirror client config: {err}");
                 set_sync_state(network, SyncState::Offline);
-                return Ok(None);
+                return Ok(PollOutcome::Continue { retry_after: None });
             }
         };
         (view.local.mode.clone(), view.state.rev, hex_encode(&view.state.head_hash), view.state.relays.clone(), client)
@@ -772,15 +836,21 @@ async fn poll_mirror_once(
         NetworkMode::Hosted { .. } => {
             let head = match client.hosted_head(&net_hex, last_etag.as_deref()).await {
                 Ok(head) => head,
-                Err(ClientError::NotLiveMember(msg)) => {
-                    eprintln!("core: network membership ended: {msg}");
-                    set_sync_state(network, SyncState::Removed);
-                    return Err(RunError::Permanent(removed_error()));
+                Err(ClientError::NotLiveMember(msg) | ClientError::Cut(msg)) => {
+                    eprintln!("core: hosted head poll denied: {msg}");
+                    mirror_refused(network, core);
+                    return Ok(PollOutcome::Continue { retry_after: None });
+                }
+                Err(ClientError::RateLimited { retry_after, message }) => {
+                    eprintln!("core: hosted head poll rate-limited: {message}");
+                    return Ok(PollOutcome::Continue {
+                        retry_after: Some(rate_limit_wait(retry_after, Duration::from_secs(1))),
+                    });
                 }
                 Err(err) => {
                     eprintln!("core: hosted head poll failed: {err}");
                     set_sync_state(network, SyncState::Offline);
-                    return Ok(None);
+                    return Ok(PollOutcome::Continue { retry_after: None });
                 }
             };
             match head {
@@ -790,7 +860,7 @@ async fn poll_mirror_once(
                 HeadPoll::Changed { rev, head_hash, etag } => {
                     if rev > local_rev {
                         if !pull_mirror_pages(network, &client, core, "hosted chain poll failed").await? {
-                            return Ok(None);
+                            return Ok(PollOutcome::Continue { retry_after: None });
                         }
                     } else if head_hash != local_head_hex {
                         // Head hash diverged at <= local_rev: fetch from rev 0 to verify equivocation.
@@ -800,10 +870,15 @@ async fn poll_mirror_once(
                                     eprintln!("core: hosted chain conflict: {err}");
                                 }
                             }
+                            Err(err @ (ClientError::NotLiveMember(_) | ClientError::Cut(_))) => {
+                                eprintln!("core: hosted chain conflict fetch denied: {err}");
+                                mirror_refused(network, core);
+                                return Ok(PollOutcome::Continue { retry_after: None });
+                            }
                             Err(err) => {
                                 eprintln!("core: hosted chain conflict fetch failed: {err}");
                                 set_sync_state(network, SyncState::Offline);
-                                return Ok(None);
+                                return Ok(PollOutcome::Continue { retry_after: None });
                             }
                         }
                     }
@@ -814,27 +889,30 @@ async fn poll_mirror_once(
         }
         NetworkMode::SelfHosted { .. } => {
             if !pull_mirror_pages(network, &client, core, "self-hosted mirror poll failed").await? {
-                return Ok(None);
+                return Ok(PollOutcome::Continue { retry_after: None });
             }
             set_sync_state(network, SyncState::Connected);
 
             // If a self-hosted SetRelays entry landed, persist the new mirror origin and reload.
             if !network.relay_migrating.load(Ordering::Acquire) {
                 let updated = {
-                    let mut view = network.lock_view();
-                    if view.state.relays != prev_relays
+                    let view = network.lock_view();
+                    if (view.local.relay_cut || view.state.relays != prev_relays)
                         && let Some(primary) = view.state.relays.first().cloned()
                     {
-                        view.local.mode =
+                        let mut candidate = view.local.clone();
+                        candidate.relay_cut = false;
+                        candidate.mode =
                             NetworkMode::SelfHosted { mirror_url: primary.url, ca_sha256: primary.ca_sha256 };
-                        Some(view.local.clone())
+                        Some(candidate)
                     } else {
                         None
                     }
                 };
-                if let Some(snapshot) = updated {
-                    let _ = store::save_matching_network(&core.paths, &snapshot);
-                    return Ok(Some(RunOutcome::Reload));
+                if let Some(candidate) = updated
+                    && save_relay_state(network, core, candidate)
+                {
+                    return Ok(PollOutcome::Reload);
                 }
             }
         }
@@ -855,10 +933,92 @@ async fn poll_mirror_once(
         set_sync_state(network, SyncState::Removed);
         return Err(if revoked { RunError::Permanent(removed_error()) } else { RunError::Expired });
     }
-    Ok(None)
+    Ok(PollOutcome::Continue { retry_after: None })
 }
 
-async fn ticket_refresh_loop(network: &Arc<Network>, core: &Arc<Core>) -> Result<RunOutcome, RunError> {
+async fn sleep_until_wall_clock(deadline: u64) {
+    loop {
+        let now = clock();
+        if now >= deadline {
+            return;
+        }
+        // Short sleep slices bound wall-clock drift across host suspend/resume (where CLOCK_MONOTONIC pauses).
+        tokio::time::sleep(Duration::from_secs(deadline.saturating_sub(now).min(30))).await;
+    }
+}
+
+mod renewal;
+
+async fn refresh_until_reload<F: Future<Output = Result<Option<u64>, RunError>>>(
+    mut deadline: Option<u64>,
+    mut cycle: impl FnMut(bool) -> F,
+) -> Result<RunOutcome, RunError> {
+    loop {
+        let expiry = async {
+            match deadline {
+                Some(exp) => sleep_until_wall_clock(exp).await,
+                None => std::future::pending().await,
+            }
+        };
+        // Keep the old deadline armed through fetch, persistence and relay acknowledgements.
+        let next = tokio::select! {
+            biased;
+            _ = expiry => None,
+            result = cycle(deadline.is_some()) => result?,
+        };
+        let Some(exp) = next else { return Ok(RunOutcome::Reload) };
+        deadline = Some(exp);
+    }
+}
+
+fn mark_relay_cut(local: &mut LocalNetwork) {
+    local.relay_cut = true;
+    local.ticket = None;
+}
+
+// Only the signed chain can remove us. Rebind once without relays and keep polling.
+pub(super) fn mirror_refused(network: &Network, core: &Arc<Core>) {
+    set_sync_state(network, SyncState::Offline);
+    if park_relays(network, core) {
+        let _ = reload(core);
+    }
+}
+
+fn park_relays(network: &Network, core: &Core) -> bool {
+    let mut candidate = {
+        let view = network.lock_view();
+        if view.local.relay_cut && view.local.ticket.is_none() {
+            return false;
+        }
+        view.local.clone()
+    };
+    mark_relay_cut(&mut candidate);
+    save_relay_state(network, core, candidate)
+}
+
+fn save_relay_state(network: &Network, core: &Core, candidate: LocalNetwork) -> bool {
+    match store::save_matching_network(&core.paths, &candidate) {
+        Ok(true) => {
+            let mut view = network.lock_view();
+            view.local.relay_cut = candidate.relay_cut;
+            view.local.ticket = candidate.ticket;
+            view.local.mode = candidate.mode;
+            true
+        }
+        Ok(false) => false,
+        Err(err) => {
+            eprintln!("core: failed to save relay state: {err}");
+            false
+        }
+    }
+}
+
+async fn ticket_refresh_cycle(
+    network: &Arc<Network>,
+    core: &Arc<Core>,
+    relays_active: bool,
+    configured: &[RelayEndpoint],
+) -> Result<Option<u64>, RunError> {
     let mut err_backoff = Duration::from_secs(TICKET_MIN_WAIT_SECS);
     let mut retry_delay: Option<Duration> = None;
     loop {
@@ -869,15 +1029,16 @@ async fn ticket_refresh_loop(network: &Arc<Network>, core: &Arc<Core>) -> Result
         let next_hosted = {
             let view = network.lock_view();
             let member_exp = view.state.members.get(&network.own_key()).and_then(|m| m.policy.expires_at);
+            let device_name = network.own_name(core, &view);
             match &view.local.mode {
                 NetworkMode::Hosted { cloud_url, .. } => {
                     let exp = view.local.ticket.as_ref().map(|t| t.exp).unwrap_or(0);
-                    Some((cloud_url.clone(), exp, member_exp))
+                    Some((cloud_url.clone(), exp, member_exp, device_name))
                 }
                 NetworkMode::SelfHosted { .. } => None,
             }
         };
-        let Some((cloud_url, exp, member_exp)) = next_hosted else {
+        let Some((cloud_url, exp, member_exp, device_name)) = next_hosted else {
             return std::future::pending().await;
         };
 
@@ -888,8 +1049,13 @@ async fn ticket_refresh_loop(network: &Arc<Network>, core: &Arc<Core>) -> Result
             continue;
         }
 
-        let delay = retry_delay.take().unwrap_or_else(|| ticket_refresh_delay(clock(), exp));
-        tokio::time::sleep(delay).await;
+        if let Some(delay) = retry_delay.take() {
+            tokio::time::sleep(delay).await;
+        } else {
+            let now = clock();
+            let target = now.saturating_add(ticket_refresh_delay(now, exp).as_secs());
+            sleep_until_wall_clock(target).await;
+        }
 
         let client = match HttpClient::cloud(&cloud_url) {
             Ok(c) => c,
@@ -901,7 +1067,7 @@ async fn ticket_refresh_loop(network: &Arc<Network>, core: &Arc<Core>) -> Result
             }
         };
 
-        match client.fetch_member_ticket(&network.secret_key, &network.id_hex()).await {
+        match client.fetch_member_ticket(&network.secret_key, &network.id_hex(), &device_name).await {
             Ok(resp) => {
                 if resp.exp <= exp && exp > clock() {
                     // Cloud returned a ticket capped at or before our current expiry; avoid reload churn.
@@ -909,38 +1075,41 @@ async fn ticket_refresh_loop(network: &Arc<Network>, core: &Arc<Core>) -> Result
                     continue;
                 }
                 let mut candidate = network.lock_view().local.clone();
-                candidate.ticket = Some(CachedTicket { token: resp.ticket, exp: resp.exp });
+                candidate.ticket = Some(CachedTicket { token: resp.ticket.clone(), exp: resp.exp });
+                candidate.relay_cut = false;
                 if let NetworkMode::Hosted { relays, .. } = &mut candidate.mode
                     && !resp.relays.is_empty()
                 {
                     *relays = resp.relays;
                 }
-                match store::save_matching_network(&core.paths, &candidate) {
-                    Ok(false) => return Ok(RunOutcome::Reload),
-                    Ok(true) => {
-                        let mut view = network.lock_view();
-                        view.local.ticket = candidate.ticket;
-                        view.local.mode = candidate.mode;
-                        // Reload so iroh spawns fresh ActiveRelayActors with the new auth_token
-                        // (iroh 1.5 caches connection_opts.auth_token when each relay actor starts).
-                        return Ok(RunOutcome::Reload);
-                    }
-                    Err(err) => {
-                        eprintln!("core: failed saving refreshed relay ticket: {err}");
-                        retry_delay = Some(err_backoff);
-                        err_backoff = (err_backoff * 2).min(Duration::from_secs(300));
+                if save_relay_state(network, core, candidate) {
+                    let specs = {
+                        let view = network.lock_view();
+                        if !relays_active || relay_endpoints_for(&view.local.mode, &view.state) != configured {
+                            return Ok(None);
+                        }
+                        build_relay_specs(&view.local, &view.state).map_err(RunError::Permanent)?
+                    };
+                    match renewal::extend(network, specs, &resp.ticket).await {
+                        renewal::Decision::Covered => return Ok(Some(resp.exp)),
+                        renewal::Decision::Cut if !park_relays(network, core) => {}
+                        _ => return Ok(None),
                     }
                 }
-            }
-            Err(ClientError::NotLiveMember(msg)) => {
-                eprintln!("core: network membership ended during ticket refresh: {msg}");
-                set_sync_state(network, SyncState::Removed);
-                return Err(RunError::Permanent(removed_error()));
-            }
-            Err(ClientError::Cut(msg)) => {
-                eprintln!("core: hosted relay access cut during ticket refresh: {msg}");
                 retry_delay = Some(err_backoff);
                 err_backoff = (err_backoff * 2).min(Duration::from_secs(300));
+            }
+            Err(ClientError::NotLiveMember(msg) | ClientError::Cut(msg)) => {
+                eprintln!("core: hosted relay access cut during ticket refresh (parking relays): {msg}");
+                if park_relays(network, core) && relays_active {
+                    return Ok(None);
+                }
+                retry_delay = Some(err_backoff);
+                err_backoff = (err_backoff * 2).min(Duration::from_secs(300));
+            }
+            Err(ClientError::RateLimited { retry_after, message }) => {
+                eprintln!("core: hosted relay ticket refresh rate-limited: {message}");
+                retry_delay = Some(rate_limit_wait(retry_after, Duration::from_secs(TICKET_MIN_WAIT_SECS)));
             }
             Err(err) => {
                 eprintln!("core: hosted relay ticket refresh failed (keeping current endpoint alive): {err}");
@@ -952,119 +1121,4 @@ async fn ticket_refresh_loop(network: &Arc<Network>, core: &Arc<Core>) -> Result
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ticket_refresh_delay_bounds_refresh_window() {
-        let now = 1_700_000_000;
-        // 24h ticket refreshes 1h before expiry (23h).
-        assert_eq!(ticket_refresh_delay(now, now + 86_400), Duration::from_secs(82_800));
-        // 2h exactly uses half-life (1h).
-        assert_eq!(ticket_refresh_delay(now, now + 7_200), Duration::from_secs(3_600));
-        // 1h remaining uses half-life (30m).
-        assert_eq!(ticket_refresh_delay(now, now + 3_600), Duration::from_secs(1_800));
-        // Near/past expiry clamps to minimum 30s to prevent tight loops.
-        assert_eq!(ticket_refresh_delay(now, now + 20), Duration::from_secs(30));
-        assert_eq!(ticket_refresh_delay(now, now.saturating_sub(100)), Duration::from_secs(30));
-    }
-
-    #[test]
-    fn select_hello_peers_skips_offline_in_hosted_connected_and_rotates_when_offline() {
-        use crate::network::chain::{ChainEntry, NetworkState, Op, Scope};
-        use crate::network::store::{LOCAL_NETWORK_VERSION, LocalNetwork};
-        use std::collections::{BTreeMap, BTreeSet};
-
-        let founder = SecretKey::generate();
-        let g = ChainEntry::sign_genesis(
-            &Op::Genesis {
-                version: 1,
-                created_at: 1_700_000_000,
-                founding_admin: founder.public(),
-                relays: vec![crate::network::chain::RelayEndpoint {
-                    url: "https://relay-eu1.herdr.dev".into(),
-                    qad_port: None,
-                    ca_sha256: None,
-                }],
-                recovery_pubkey: None,
-                salt: [9u8; 32],
-            },
-            &founder,
-        )
-        .unwrap();
-        let mut state = NetworkState::from_genesis(&g).unwrap();
-        let net_id = state.network_id;
-        let mut entries = vec![g];
-
-        // 19 regular members (outbound=everyone, inbound=everyone) + 1 outbound-off admin-reachable member.
-        let mut peer_keys = Vec::new();
-        for i in 0..20 {
-            let k = SecretKey::generate();
-            let op = Op::AddMember {
-                key: k.public(),
-                core_id: None,
-                admin: false,
-                inbound: Scope::Everyone,
-                outbound: if i == 19 { Scope::Nobody } else { Scope::Everyone },
-                expires_at: None,
-                pop_signature: chain::sign_join_pop(net_id, &k),
-            };
-            let e = ChainEntry::sign_next(net_id, state.rev + 1, state.head_hash, &op, &founder).unwrap();
-            state = state.apply_entry(&e).unwrap();
-            entries.push(e);
-            peer_keys.push(k.public());
-        }
-
-        let local = LocalNetwork {
-            version: LOCAL_NETWORK_VERSION,
-            key: founder.to_bytes(),
-            network_id: net_id,
-            mode: NetworkMode::Hosted {
-                cloud_url: "https://cloud.herdr.dev".into(),
-                relays: vec!["https://relay-eu1.herdr.dev".into()],
-            },
-            entries,
-            seen_removed: BTreeSet::new(),
-            blocked: BTreeSet::new(),
-            hidden: BTreeSet::new(),
-            names: BTreeMap::new(),
-            ticket: None,
-            equivocation: None,
-            self_name: None,
-        };
-        let view = View {
-            local,
-            state,
-            hints: BTreeMap::new(),
-            peer_relays: BTreeMap::new(),
-            peer_cores: BTreeMap::new(),
-            lines: Vec::new(),
-            shared: BTreeMap::new(),
-            sync_conns: BTreeMap::new(),
-            peer_wake: BTreeMap::new(),
-            next_shared_id: 0,
-        };
-
-        // Hosted + Connected: never dials offline outbound peers when none are live.
-        let (picked, _) = select_hello_peers(&view, SyncState::Connected, founder.public(), false, 0);
-        assert!(picked.is_empty(), "hosted connected must not dial offline peers: {picked:?}");
-
-        // From the outbound=off peer's perspective: on startup it announces once to members that can dial it.
-        let inbound_only = peer_keys[19];
-        let (startup_picked, _) = select_hello_peers(&view, SyncState::Connected, inbound_only, true, 0);
-        assert_eq!(startup_picked.len(), MAX_HELLO_PEERS_PER_TICK);
-        let (steady_picked, _) = select_hello_peers(&view, SyncState::Connected, inbound_only, false, 0);
-        assert!(steady_picked.is_empty(), "steady-state hosted connected must not dial offline peers");
-
-        // Hosted + Offline: rotates across all 20 peers without starving peers 17..20.
-        let (batch1, cursor1) = select_hello_peers(&view, SyncState::Offline, founder.public(), false, 0);
-        assert_eq!(batch1.len(), MAX_HELLO_PEERS_PER_TICK);
-        assert_eq!(cursor1, MAX_HELLO_PEERS_PER_TICK);
-        let (batch2, cursor2) = select_hello_peers(&view, SyncState::Offline, founder.public(), false, cursor1);
-        assert_eq!(batch2.len(), MAX_HELLO_PEERS_PER_TICK);
-        assert_eq!(cursor2, (MAX_HELLO_PEERS_PER_TICK * 2) % 20);
-        let mut seen: BTreeSet<EndpointId> = batch1.into_iter().collect();
-        seen.extend(batch2);
-        assert_eq!(seen.len(), 20, "rotation across ticks must reach every member");
-    }
-}
+mod tests;

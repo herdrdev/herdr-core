@@ -66,6 +66,30 @@ pub fn can_replace(path: &Path) -> bool {
     unsafe { libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
+/// The legacy holder and this session's generations (`<prefix><id>.sock`) in
+/// the holder's dir, sorted.
+pub(crate) fn holder_endpoints(legacy: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
+    let dir = legacy.parent().expect("socket has a dir");
+    let legacy = legacy.display().to_string();
+    let mut sockets: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let p = p.display().to_string();
+            p == legacy || (p.starts_with(prefix) && p.ends_with(".sock"))
+        })
+        .collect();
+    sockets.sort();
+    Ok(sockets)
+}
+
+/// Any socket path that fits can keep its holders beside it.
+pub fn check_socket(_socket: &Path) -> Result<(), crate::rpc::RpcError> {
+    Ok(())
+}
+
 pub fn may_autostart(_explicit: bool) -> Result<(), crate::rpc::RpcError> {
     Ok(())
 }
@@ -995,5 +1019,25 @@ pub mod console {
         let mut buf = [0u8; 8192];
         let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
         (n > 0).then(|| buf[..n as usize].to_vec())
+    }
+}
+
+pub(crate) fn unsupported_family(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(libc::EAFNOSUPPORT)
+}
+impl Stream {
+    pub(crate) fn into_async(self) -> std::io::Result<(AsyncRead, AsyncWrite)> {
+        match self {
+            Stream::Unix(s) => {
+                s.set_nonblocking(true)?;
+                let (r, w) = tokio::net::UnixStream::from_std(s)?.into_split();
+                Ok((AsyncRead::Unix(r), AsyncWrite::Unix(w)))
+            }
+            Stream::Tcp(s) => {
+                s.set_nonblocking(true)?;
+                let (r, w) = tokio::net::TcpStream::from_std(s)?.into_split();
+                Ok((AsyncRead::Tcp(r), AsyncWrite::Tcp(w)))
+            }
+        }
     }
 }

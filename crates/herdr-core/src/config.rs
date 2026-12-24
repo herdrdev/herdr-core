@@ -23,7 +23,7 @@ pub struct Config {
     /// Seconds an unfinished draft holds sends and notes after the last key (default 60); 0 disables it.
     #[serde(default, deserialize_with = "seconds")]
     pub draft_wait: Option<Duration>,
-    /// Size of a terminal nobody is typing in, `COLSxROWS` (default 200x120).
+    /// Initial size for terminals started without a size, `COLSxROWS` (default 200x120).
     pub headless: Option<String>,
     /// Scrollback kept per live terminal, in MB (default 5).
     pub history_mb: Option<f64>,

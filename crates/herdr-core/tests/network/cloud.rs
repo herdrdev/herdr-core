@@ -10,7 +10,9 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode, header};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use iroh::{EndpointId, SecretKey, Signature};
-use iroh_relay::server::http_server::{BytesBody, Handlers, RelayService};
+use iroh_relay::http::ProtocolVersion;
+use iroh_relay::server::RelayUrls;
+use iroh_relay::server::http_server::{BytesBody, RelayService};
 use iroh_relay::server::streams::MaybeTlsStream;
 use iroh_relay::server::{Access, AccessControl, ClientRequest, ConnectionId, Metrics};
 use serde::{Deserialize, Serialize};
@@ -106,14 +108,15 @@ impl HostedRelay {
         let (addr, relay, task) = handle.block_on(async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let relay = RelayService::new(
-                Handlers::default(),
-                Default::default(),
-                None,
-                iroh_relay::KeyCache::new(1024),
-                access,
-                Arc::new(Metrics::default()),
-            );
+            let relay_urls = RelayUrls::new([format!("http://{addr}").parse().unwrap()]).unwrap();
+            let relay = RelayService::builder()
+                .key_cache(iroh_relay::KeyCache::new(1024))
+                .access(access)
+                .metrics(Arc::new(Metrics::default()))
+                .relay_urls(relay_urls)
+                .min_protocol_version(ProtocolVersion::V3)
+                .build()
+                .unwrap();
             let accept_relay = relay.clone();
             let task = tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
@@ -150,8 +153,12 @@ struct CloudState {
     first_login_ttl: u64,
     refresh_ticket_ttl: u64,
     ticket_refresh_calls: usize,
+    ticket_names: BTreeMap<EndpointId, String>,
     head_and_chain_503: bool,
     force_403_not_live: bool,
+    cut_relay: bool,
+    hold_login: bool,
+    login_conflict: bool,
     synthetic_head_rev_bump: u64,
 }
 
@@ -183,8 +190,12 @@ impl MockCloud {
             first_login_ttl: 3600,
             refresh_ticket_ttl: 3600,
             ticket_refresh_calls: 0,
+            ticket_names: BTreeMap::new(),
             head_and_chain_503: false,
             force_403_not_live: false,
+            cut_relay: false,
+            hold_login: false,
+            login_conflict: false,
             synthetic_head_rev_bump: 0,
         }));
         let st_clone = state.clone();
@@ -228,8 +239,25 @@ impl MockCloud {
         self.state.lock().unwrap().refresh_ticket_ttl = ttl;
     }
 
+    pub(super) fn cut_relay(&self, cut: bool) {
+        self.state.lock().unwrap().cut_relay = cut;
+    }
+
+    pub(super) fn hold_login(&self, hold: bool) {
+        self.state.lock().unwrap().hold_login = hold;
+    }
+
+    pub(super) fn set_login_conflict(&self) {
+        self.state.lock().unwrap().login_conflict = true;
+    }
+
     pub(super) fn ticket_refresh_calls(&self) -> usize {
         self.state.lock().unwrap().ticket_refresh_calls
+    }
+
+    pub(super) fn ticket_name(&self, key: &str) -> Option<String> {
+        let id: EndpointId = key.parse().unwrap();
+        self.state.lock().unwrap().ticket_names.get(&id).cloned()
     }
 
     pub(super) fn set_force_403_not_live(&self, on: bool, bump_head_rev: u64) {
@@ -323,6 +351,12 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
         (&Method::POST, "/api/v1/login/poll") => {
             let v: Value = serde_json::from_slice(&body).unwrap();
             let mut st = state.lock().unwrap();
+            if st.login_conflict {
+                return err_resp(StatusCode::CONFLICT, "account already has a network");
+            }
+            if st.hold_login {
+                return json_resp(StatusCode::OK, &json!({ "status": "pending" }));
+            }
             let Some(pending) = st.pending_logins.remove(v["device_code"].as_str().unwrap_or_default()) else {
                 return json_resp(StatusCode::OK, &json!({ "status": "expired" }));
             };
@@ -399,6 +433,12 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
             let net_id = hex_decode_32(v["network_id"].as_str().unwrap_or_default()).unwrap();
             let mut st = state.lock().unwrap();
             st.ticket_refresh_calls += 1;
+            if st.cut_relay {
+                return err_resp(StatusCode::FORBIDDEN, "relay access cut by account owner");
+            }
+            if let Some(name) = v.get("name").and_then(Value::as_str) {
+                st.ticket_names.insert(caller, name.to_string());
+            }
             if st.force_403_not_live {
                 return err_resp(StatusCode::FORBIDDEN, "caller is not a live network member");
             }
@@ -462,7 +502,7 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
                     let Some((entries, net_state)) = st.networks.get(&net_id) else {
                         return err_resp(StatusCode::NOT_FOUND, "unknown network");
                     };
-                    if !net_state.is_live_member(caller, clock()) {
+                    if !net_state.members.contains_key(&caller) && !net_state.revoked.contains(&caller) {
                         return err_resp(StatusCode::FORBIDDEN, "caller is not a live network member");
                     }
                     let (since, limit) = parse_chain_query(&query);

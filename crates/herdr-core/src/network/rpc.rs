@@ -32,6 +32,19 @@ impl Drop for MigrationGuard<'_> {
     }
 }
 
+struct PendingInviteGuard<'a> {
+    net: &'a Network,
+    id: Option<String>,
+}
+
+impl Drop for PendingInviteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.net.cancel_invite(Some(&id));
+        }
+    }
+}
+
 /// Put the admin's currently active home relay(s) first while preserving full endpoint metadata.
 fn prioritize_active_relays(
     mut relays: Vec<chain::RelayEndpoint>,
@@ -53,15 +66,30 @@ fn prioritize_active_relays(
 async fn replay_entries_to_mirror(
     client: &client::HttpClient,
     key: &SecretKey,
+    network_id: [u8; 32],
     net_hex: &str,
     entries: &[chain::ChainEntry],
     after_rev: u64,
 ) -> Result<(), RpcError> {
     for entry in entries.iter().filter(|e| e.rev > after_rev) {
         let prev_hex = chain::hex_encode(&entry.prev_hash);
+        let entry_hex = chain::hex_encode(&entry.entry_hash());
         match client.append(key, net_hex, &prev_hex, entry).await {
             Ok(client::AppendOutcome::Committed { .. }) => {}
-            Ok(client::AppendOutcome::Conflict { head_rev, .. }) if head_rev >= entry.rev => {}
+            Ok(client::AppendOutcome::Conflict { head_rev, head_hash, .. })
+                if head_rev == entry.rev && head_hash == entry_hex => {}
+            Ok(client::AppendOutcome::Conflict { head_rev, .. }) if head_rev > entry.rev => {
+                let page = client.chain_page(key, network_id, entry.rev, 1).await.map_err(client_rpc_error)?;
+                let matches =
+                    page.entries.first().is_some_and(|e| e.rev == entry.rev && e.entry_hash() == entry.entry_hash());
+                if !matches {
+                    return Err(RpcError::new(
+                        "conflict",
+                        format!("new relay chain diverged at rev {} (mirror head rev {head_rev})", entry.rev),
+                        "",
+                    ));
+                }
+            }
             Ok(client::AppendOutcome::Conflict { head_rev, .. }) => {
                 return Err(RpcError::new(
                     "conflict",
@@ -79,10 +107,27 @@ async fn probe_matching_genesis_head(
     client: &client::HttpClient,
     key: &SecretKey,
     network_id: [u8; 32],
-    genesis: &chain::ChainEntry,
+    entries: &[chain::ChainEntry],
 ) -> Result<Option<u64>, client::ClientError> {
+    let Some(genesis) = entries.first() else {
+        return Ok(None);
+    };
     let page = client.chain_page(key, network_id, 0, 1).await?;
-    Ok(page.entries.first().is_some_and(|e| e.entry_hash() == genesis.entry_hash()).then_some(page.head_rev))
+    if !page.entries.first().is_some_and(|e| e.rev == 0 && e.entry_hash() == genesis.entry_hash()) {
+        return Ok(None);
+    }
+    if page.head_rev == 0 {
+        return Ok(Some(0));
+    }
+    let Some(local_at_head) = entries.iter().find(|e| e.rev == page.head_rev) else {
+        return Ok(None);
+    };
+    let head_page = client.chain_page(key, network_id, page.head_rev, 1).await?;
+    let head_matches = head_page
+        .entries
+        .first()
+        .is_some_and(|e| e.rev == page.head_rev && e.entry_hash() == local_at_head.entry_hash());
+    Ok(head_matches.then_some(page.head_rev))
 }
 
 impl Network {
@@ -146,6 +191,7 @@ impl Network {
     pub(crate) async fn create_invite_rpc(
         &self,
         p: NetworkInviteCreateParams,
+        requested_by: Option<EndpointId>,
     ) -> Result<NetworkInviteResult, RpcError> {
         let me = self.endpoint.id();
         let active_relays: Vec<iroh::RelayUrl> = self.endpoint.addr().relay_urls().cloned().collect();
@@ -175,7 +221,7 @@ impl Network {
                     return Err(RpcError::invalid_params("admin invites cannot set --ttl or restrict --outbound"));
                 }
                 Some(v) => v,
-                None => !restricted,
+                None => !restricted && inbound == chain::Scope::Everyone,
             };
             let reaches_admin =
                 !admin && view.state.members.values().any(|m| m.admin && m.policy.live(now) && outbound.permits(m.key));
@@ -199,8 +245,10 @@ impl Network {
                 expires_at: member_expires_at,
                 ttl_secs: Some(sync::INVITE_TTL_SECS),
                 hidden: p.hidden,
+                requested_by,
             })
             .map_err(append_rpc_error)?;
+        let mut guard = PendingInviteGuard { net: self, id: Some(pending.id.clone()) };
 
         let net_hex = self.id_hex();
         let mut expires_at = pending.invite_expires_at;
@@ -221,13 +269,10 @@ impl Network {
             store::NetworkMode::Hosted { cloud_url, .. } => {
                 let bootstrap_secret = chain::hex_encode(&random_bytes::<32>());
                 let secret_hash = client::sha256_hex(bootstrap_secret.as_bytes());
-                let cloud_exp = match mirror.register_bootstrap(&self.secret_key, &net_hex, &secret_hash).await {
-                    Ok(exp) => exp,
-                    Err(err) => {
-                        self.cancel_invite(Some(&pending.id));
-                        return Err(client_rpc_error(err));
-                    }
-                };
+                let cloud_exp = mirror
+                    .register_bootstrap(&self.secret_key, &net_hex, &secret_hash)
+                    .await
+                    .map_err(client_rpc_error)?;
                 if cloud_exp > now && cloud_exp < expires_at {
                     expires_at = cloud_exp;
                     if let Some(slot) = self.invites.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&pending.id) {
@@ -238,53 +283,55 @@ impl Network {
                 invite.bootstrap_secret = Some(bootstrap_secret);
             }
             store::NetworkMode::SelfHosted { .. } => {
-                let ticket = match chain::AdminBootstrapTicket::sign(
+                let ticket = chain::AdminBootstrapTicket::sign(
                     self.network_id,
                     &self.secret_key,
                     expires_at,
                     random_bytes::<16>(),
                 )
                 .encode()
-                {
-                    Ok(ticket) => ticket,
-                    Err(err) => {
-                        self.cancel_invite(Some(&pending.id));
-                        return Err(RpcError::internal(err.to_string()));
-                    }
-                };
+                .map_err(|err| RpcError::internal(err.to_string()))?;
                 invite.mode = chain::InviteMode::SelfHosted;
                 invite.relays = relays.into_iter().take(1).collect();
                 invite.admin_bootstrap = Some(ticket);
             }
         }
 
-        let token = match invite.encode() {
-            Ok(token) => token,
-            Err(err) => {
-                self.cancel_invite(Some(&pending.id));
-                return Err(RpcError::internal(err.to_string()));
-            }
-        };
-        Ok(NetworkInviteResult { id: pending.id, token, admin, expires_at, os_warning })
+        let token = invite.encode().map_err(|err| RpcError::internal(err.to_string()))?;
+        guard.id = None;
+        let qr_svg = invite_qr_svg(&token);
+        Ok(NetworkInviteResult { id: pending.id, token, admin, expires_at, os_warning, qr_svg })
     }
 
-    pub(crate) fn cancel_invite_rpc(&self, id: Option<&str>) -> NetworkInviteCancelResult {
+    pub(crate) fn cancel_invite_rpc(
+        &self,
+        id: Option<&str>,
+        requested_by: Option<EndpointId>,
+    ) -> NetworkInviteCancelResult {
+        let mut invites = self.live_invites(chain::clock());
+        let matches_caller = |inv: &sync::PendingInvite| requested_by.is_none() || inv.requested_by == requested_by;
         let cancelled = match id {
-            None => self.cancel_invite(None),
+            None => {
+                let before = invites.len();
+                invites.retain(|_, inv| !matches_caller(inv));
+                before - invites.len()
+            }
             Some(target) => {
                 let q = target.trim().to_ascii_lowercase();
-                let exact = {
-                    let invites = self.invites.lock().unwrap_or_else(|p| p.into_inner());
-                    if invites.contains_key(&q) {
-                        Some(q)
-                    } else {
-                        let matches: Vec<String> = invites.keys().filter(|k| k.starts_with(&q)).cloned().collect();
-                        (matches.len() == 1).then(|| matches[0].clone())
-                    }
+                let exact = if invites.get(&q).is_some_and(matches_caller) {
+                    Some(q)
+                } else {
+                    let matches: Vec<String> = invites
+                        .iter()
+                        .filter(|(k, inv)| k.starts_with(&q) && matches_caller(inv))
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    (matches.len() == 1).then(|| matches[0].clone())
                 };
-                exact.map_or(0, |key| self.cancel_invite(Some(&key)))
+                exact.map_or(0, |key| usize::from(invites.remove(&key).is_some()))
             }
         };
+        drop(invites);
         let is_hosted = matches!(self.lock_view().local.mode, store::NetworkMode::Hosted { .. });
         let note = (is_hosted && cancelled > 0).then(|| {
             "local invite cancelled; hosted cloud voucher slots release automatically after their 10-minute TTL".into()
@@ -467,7 +514,13 @@ impl Network {
                 match new_client.self_hosted_claim(token, genesis).await {
                     Ok(_) => 0,
                     Err(err @ client::ClientError::Conflict(_)) => {
-                        match probe_matching_genesis_head(&new_client, &self.secret_key, self.network_id, genesis).await
+                        match probe_matching_genesis_head(
+                            &new_client,
+                            &self.secret_key,
+                            self.network_id,
+                            &current_entries,
+                        )
+                        .await
                         {
                             Ok(Some(head_rev)) => head_rev,
                             _ => return Err(client_rpc_error(err)),
@@ -476,7 +529,9 @@ impl Network {
                     Err(err) => return Err(client_rpc_error(err)),
                 }
             } else {
-                match probe_matching_genesis_head(&new_client, &self.secret_key, self.network_id, genesis).await {
+                match probe_matching_genesis_head(&new_client, &self.secret_key, self.network_id, &current_entries)
+                    .await
+                {
                     Ok(Some(head_rev)) => head_rev,
                     Err(client::ClientError::Transport(msg)) => {
                         return Err(RpcError::new(
@@ -487,14 +542,21 @@ impl Network {
                     }
                     _ => {
                         return Err(RpcError::invalid_params(
-                            "moving to a new self-hosted relay requires --claim <token> from the new relay",
+                            "moving to a new self-hosted relay requires --claim <token> from the new relay (or the destination mirror has a divergent chain)",
                         ));
                     }
                 }
             };
 
-            replay_entries_to_mirror(&new_client, &self.secret_key, &net_hex, &current_entries, remote_head_rev)
-                .await?;
+            replay_entries_to_mirror(
+                &new_client,
+                &self.secret_key,
+                self.network_id,
+                &net_hex,
+                &current_entries,
+                remote_head_rev,
+            )
+            .await?;
             let seeded_rev = current_entries.last().map(|e| e.rev).unwrap_or(0).max(remote_head_rev);
             Some((new_client, seeded_rev))
         } else {
@@ -504,12 +566,36 @@ impl Network {
         let entry =
             self.append_op(core, chain::Op::SetRelays { relays: relays.clone() }).await.map_err(append_rpc_error)?;
 
+        let mut sync_err = None;
         if let Some((new_client, seeded_rev)) = migration_client {
             let all_entries = self.lock_view().local.entries.clone();
-            if let Err(err) =
-                replay_entries_to_mirror(&new_client, &self.secret_key, &net_hex, &all_entries, seeded_rev).await
+            if let Err(first_err) = replay_entries_to_mirror(
+                &new_client,
+                &self.secret_key,
+                self.network_id,
+                &net_hex,
+                &all_entries,
+                seeded_rev,
+            )
+            .await
             {
-                eprintln!("core: warning: failed to append committed SetRelays entry to new mirror: {}", err.message);
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if let Err(err) = replay_entries_to_mirror(
+                    &new_client,
+                    &self.secret_key,
+                    self.network_id,
+                    &net_hex,
+                    &all_entries,
+                    seeded_rev,
+                )
+                .await
+                {
+                    eprintln!(
+                        "core: warning: failed to append committed SetRelays entry to new mirror: {} (retry: {})",
+                        first_err.message, err.message
+                    );
+                    sync_err = Some(err);
+                }
             }
         }
 
@@ -524,6 +610,16 @@ impl Network {
         store::save_matching_network(&core.paths, &snapshot).map_err(|e| RpcError::internal(e.to_string()))?;
         drop(_guard);
         let _ = reload(core);
+        if let Some(err) = sync_err {
+            return Err(RpcError::new(
+                "unavailable",
+                format!(
+                    "relays updated at rev {} on the previous mirror, but syncing that entry to the new mirror failed: {}",
+                    entry.rev, err.message
+                ),
+                "verify the new relay is reachable and re-run the same command (include --claim <token>) to finish syncing",
+            ));
+        }
         Ok(NetworkRelaysResult { relays, rev: entry.rev })
     }
 
@@ -545,6 +641,7 @@ impl Network {
                 if let Some(member) = members.iter().find(|m| m.key == key) {
                     view.key = Some(member.key.clone());
                     view.admin = Some(member.admin);
+                    view.machine.temporary |= member.inbound == "nobody";
                     view.inbound = Some(member.inbound.clone());
                     view.outbound = Some(member.outbound.clone());
                     view.expires_at = member.expires_at;
@@ -565,7 +662,8 @@ impl Network {
                     name: member.name,
                     target,
                     via: false,
-                    temporary: member.key.parse::<EndpointId>().ok().is_some_and(|k| hidden.contains(&k)),
+                    temporary: member.inbound == "nobody"
+                        || member.key.parse::<EndpointId>().ok().is_some_and(|k| hidden.contains(&k)),
                     session: None,
                     id,
                     host: String::new(),
@@ -586,6 +684,25 @@ impl Network {
             });
         }
     }
+}
+
+fn invite_qr_svg(token: &str) -> Option<String> {
+    use std::fmt::Write as _;
+
+    let qr = qrcode::QrCode::with_error_correction_level(token.as_bytes(), qrcode::EcLevel::L).ok()?;
+    let margin = 4;
+    let size = qr.width() + 2 * margin;
+    let mut modules = String::new();
+    for y in 0..qr.width() {
+        for x in 0..qr.width() {
+            if qr[(x, y)] == qrcode::Color::Dark {
+                let _ = write!(modules, "M{} {}h1v1h-1z", x + margin, y + margin);
+            }
+        }
+    }
+    Some(format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" shape-rendering="crispEdges"><path fill="white" d="M0 0h{size}v{size}H0z"/><path fill="black" d="{modules}"/></svg>"#
+    ))
 }
 
 fn client_rpc_error(err: client::ClientError) -> RpcError {
@@ -689,6 +806,7 @@ fn status_with(
             sync_state: Some(sync.as_str().into()),
             sync_error,
             ticket_exp: local.ticket.as_ref().map(|t| t.exp),
+            relay_state: local.hosted_relay_state(now).map(str::to_string),
             equivocated: local.equivocation.is_some(),
             members: state.map(|s| member_views(local, s, peer_cores, own)).unwrap_or_default(),
             blocked,

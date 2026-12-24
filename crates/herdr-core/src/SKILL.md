@@ -12,6 +12,9 @@ of them and take over. Exact flags: `hc <command> --help`.
   when you stop watching. `$HC_TERMINAL_ID` is your own address. In `hc ls`,
   the `where` field shows the app space/tab name (e.g. `app / tab`) when a
   terminal has no explicit `name`.
+  In `hc get` JSON, `cwd` is the launch folder and `foreground.cwd` is the
+  current folder when known. On Linux, a local OSC 7 shell report can supply
+  the current folder when the OS denies the lookup.
 - **Sub-agent.** An agent you start is your child. Give it one clear job and
   a clear scope. Children end when you end.
 - **Talking.** You type into a terminal with `hc send`. A child answers you
@@ -25,7 +28,8 @@ of them and take over. Exact flags: `hc <command> --help`.
   message to you, a program exiting, or a line you're waiting for. Never use
   sleep or polling loops.
 - **Machines.** Another computer you reach over SSH (`hc machine add`).
-  The same commands work there with `--on <machine>`.
+  The same commands work there with `--on <machine>`. If an SSH entry and a
+  herd device share a name, use `hc machine rm --ssh <name>` to remove the SSH entry.
 
 ## Delegate work and collect it
 
@@ -104,6 +108,16 @@ hc ls --on vps                          # terminal addresses like vps/t7 (check 
 hc exec --on vps git status             # short command, exact output
 hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
 ```
+
+### Herdr Network streams
+
+On a Herdr Network machine, `hc stream --on box -- cat` pipes binary stdin
+and stdout, with stderr separate and the remote exit code. Use `--cwd`
+before the command to change its working directory. Ctrl-C ends the process tree.
+`hc forward box 8080:80` listens on 127.0.0.1:8080 and connects each client
+to port 80 on box's loopback (IPv4 first, then IPv6). A single port uses
+the same number on both ends. It runs until Ctrl-C or the network line ends.
+Both commands require updated Cores on both ends and do not use SSH.
 
 ## Clean up and stay safe
 
