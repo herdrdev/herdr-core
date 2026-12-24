@@ -7,6 +7,10 @@
 #include <string.h>
 #include <unistd.h>
 
+// For the core alone: with SIP off, as on CI, Apple's own programs would try to load this too and
+// fail, being built for another architecture (arm64e).
+__attribute__((constructor)) static void only_here(void) { unsetenv("DYLD_INSERT_LIBRARIES"); }
+
 static int slow_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int size) {
     int got = proc_pidinfo(pid, flavor, arg, buffer, size);
     const char *root = getenv("HC_TEST_SLOW_CWD");
