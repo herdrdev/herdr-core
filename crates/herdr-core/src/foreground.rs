@@ -5,8 +5,11 @@
 use crate::runtime::Core;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 pub struct Foreground {
@@ -98,10 +101,11 @@ fn about(pid: i32, _reported_cwd: impl FnOnce() -> Option<String>) -> Option<For
 
 #[cfg(target_os = "macos")]
 fn about(pid: i32, _reported_cwd: impl FnOnce() -> Option<String>) -> Option<Foreground> {
+    // First: on a slow mount it takes seconds, and the name must match the arguments.
+    let cwd = process_cwd(pid)?;
     let mut name = [0u8; 256];
     let n = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
     let name = String::from_utf8_lossy(&name[..n.max(0) as usize]).into_owned();
-    let cwd = process_cwd(pid)?;
     let (argv, _) = procargs(pid)?;
     Some(Foreground { pid, name, argv, cwd })
 }
@@ -226,44 +230,63 @@ impl Core {
     /// Keeps every live terminal's `foreground` current, with an event on each change.
     pub async fn watch_foreground(self: Arc<Self>) {
         let ms = std::env::var("HC_FOREGROUND_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
-        let hostname = crate::platform::hostname();
+        let hostname: Arc<str> = crate::platform::hostname().into();
+        let mut reading = HashMap::new();
         loop {
             tokio::time::sleep(Duration::from_millis(ms)).await;
+            reading.retain(|_, read: &mut JoinHandle<()>| !read.is_finished());
             let live: Vec<u32> = self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect();
             for id in live {
                 self.reconcile_resume(id);
-                let pgid = self.foreground(id).await;
-                let now = (pgid > 0).then_some(pgid).and_then(|pid| {
-                    about(pid, || {
-                        let st = self.lock();
-                        reported_directory(st.screens.get(&id)?.reported_pwd()?, &hostname)
-                    })
-                });
-                let mut st = self.lock();
-                let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else {
-                    continue;
-                };
-                let at_shell = crate::platform::foreground_tracks_jobs()
-                    && now.as_ref().is_some_and(|n| Some(n.pid as u32) == t.pid && shell_root(n));
-                let change = (at_shell && (t.status.is_some() || !t.records.is_empty())).then(|| {
-                    t.first_task_turn = None;
-                    crate::status::reset(t)
-                });
-                let foreground_changed = t.foreground != now;
-                if let Some(f) = &now {
-                    t.last_cwd = Some(f.cwd.clone());
-                }
-                t.foreground = now.clone();
-                if change.is_some() || foreground_changed {
-                    self.save_soon();
-                }
-                if let Some(change) = change {
-                    self.status_changed(&mut st, id, change);
-                }
-                if foreground_changed {
-                    self.emit(&mut st, "foreground", id, serde_json::to_value(&now).unwrap_or_default());
-                }
+                reading.entry(id).or_insert_with(|| tokio::spawn(self.clone().read_foreground(id, hostname.clone())));
             }
+        }
+    }
+
+    /// Reads the facts on a thread of their own: macOS asks the file system about
+    /// the folder, and one on a network mount can take seconds to answer. Not
+    /// `spawn_blocking`: stopping the core would wait for it.
+    async fn read_foreground(self: Arc<Self>, id: u32, hostname: Arc<str>) {
+        let pgid = self.foreground(id).await;
+        let mut now = None;
+        if pgid > 0 {
+            let (tx, rx) = oneshot::channel();
+            let core = self.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(about(pgid, || {
+                    let st = core.lock();
+                    reported_directory(st.screens.get(&id)?.reported_pwd()?, &hostname)
+                }));
+            });
+            now = rx.await.ok().flatten();
+            // Something else came in front meanwhile: these facts are old.
+            if self.foreground(id).await != pgid {
+                return;
+            }
+        }
+        let mut st = self.lock();
+        let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else {
+            return;
+        };
+        let at_shell = crate::platform::foreground_tracks_jobs()
+            && now.as_ref().is_some_and(|n| Some(n.pid as u32) == t.pid && shell_root(n));
+        let change = (at_shell && (t.status.is_some() || !t.records.is_empty())).then(|| {
+            t.first_task_turn = None;
+            crate::status::reset(t)
+        });
+        let foreground_changed = t.foreground != now;
+        if let Some(f) = &now {
+            t.last_cwd = Some(f.cwd.clone());
+        }
+        t.foreground = now.clone();
+        if change.is_some() || foreground_changed {
+            self.save_soon();
+        }
+        if let Some(change) = change {
+            self.status_changed(&mut st, id, change);
+        }
+        if foreground_changed {
+            self.emit(&mut st, "foreground", id, serde_json::to_value(&now).unwrap_or_default());
         }
     }
 }
