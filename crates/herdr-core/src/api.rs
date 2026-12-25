@@ -23,6 +23,7 @@ pub const FEATURES: &[&str] = &[
     "resize_notifications",
     "automatic_input",
     "size_control",
+    "line_changes",
     "restart_environment",
     "put_chunks",
     crate::network::FEATURE,
@@ -543,6 +544,7 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
     };
     let channel = core.attach(conn, id, req)?;
     Ok(AttachResult {
+        line_changes: false,
         channel,
         terminal: Public(record(core, id)?),
         resize_notifications: p.observe && p.resize_notifications && !p.size_control,

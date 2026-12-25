@@ -59,6 +59,7 @@ most 16 MiB.
 | 5 | FACTS | viewer → core: JSON display facts (`Display` in the schema) |
 | 6 | AUTOMATIC_INPUT | viewer → core: terminal-generated reply bytes, not human activity |
 | 7 | SIZE_CONTROL | core → viewer: u16 LE cols, u16 LE rows, u8 flags (bit 0 means this viewer leads) |
+| 8 | LINE | core → viewer: u64 LE, the number of the new line to the terminal's machine |
 
 Channel 0 carries JSON-RPC both ways. Calls on it run side by side.
 
@@ -119,6 +120,16 @@ current geometry. If nobody can answer when the program subscribes, the
 core defers its report until a negotiated viewer takes control, even at
 the same geometry. Negotiated viewers suppress their locally generated
 mode 2048 replies. A legacy leader sends its own reports.
+
+### Replaced machine lines
+
+A viewer of a terminal on another machine can request `line_changes: true` on
+`terminal.attach` when `hello.features` includes `line_changes`. When the reply
+confirms it, the core sends LINE each time the line to that machine was
+replaced, before anything the new line brings. Input sent before that notice
+may be lost. The payload is the number of the new line; `machine.list` shows
+the same number as `line` while the machine is connected. LINE uses no DATA
+credit. Only the core that dials needs the feature.
 
 ### Legacy observer resize notifications
 
