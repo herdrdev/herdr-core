@@ -630,7 +630,9 @@ async fn file_edit(core: Ctx<'_>, p: FileEditParams) -> Result<FileResult, RpcEr
     blocking(move || crate::files::edit(p, afar)).await
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, RpcError> + Send + 'static) -> Result<T, RpcError> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, RpcError> + Send + 'static,
+) -> Result<T, RpcError> {
     tokio::task::spawn_blocking(f).await.map_err(|e| RpcError::internal(e.to_string()))?
 }
 
