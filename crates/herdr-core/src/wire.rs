@@ -23,6 +23,13 @@ pub const FACTS: u8 = 5;
 pub const AUTOMATIC_INPUT: u8 = 6;
 /// Core → viewer: u16 LE cols, u16 LE rows, flags (bit 0: this viewer leads).
 pub const SIZE_CONTROL: u8 = 7;
+/// Core → viewer: u64 LE, the number of the new line to the terminal's machine. Input sent before it may be lost.
+pub const LINE: u8 = 8;
+
+/// Markers a viewer hears even while it has no credit for the DATA behind them.
+fn needs_no_credit(kind: u8) -> bool {
+    matches!(kind, SIZE_CONTROL | LINE)
+}
 
 /// Credit a stream starts with before the viewer acknowledges anything.
 pub const WINDOW: usize = 256 * 1024;
@@ -324,7 +331,7 @@ impl Outbox {
             !s.paused
                 && s.ending.is_some()
                 && s.pending.is_empty()
-                && s.markers.front().is_none_or(|(_, kind, _)| *kind != SIZE_CONTROL)
+                && s.markers.front().is_none_or(|(_, kind, _)| !needs_no_credit(*kind))
         }) {
             let reason = self.streams.remove(&channel).and_then(|s| s.ending).unwrap_or_default();
             return Some(encode(channel, CLOSE, &reason));
@@ -335,7 +342,7 @@ impl Outbox {
             .filter(|(_, s)| {
                 !s.paused
                     && ((s.credit > 0 && !s.pending.is_empty())
-                        || s.markers.front().is_some_and(|(at, kind, _)| *at == 0 && *kind == SIZE_CONTROL))
+                        || s.markers.front().is_some_and(|(at, kind, _)| *at == 0 && needs_no_credit(*kind)))
             })
             .map(|(ch, _)| *ch)
             .collect();

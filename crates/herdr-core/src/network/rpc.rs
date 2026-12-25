@@ -658,6 +658,7 @@ impl Network {
             let target = format!("{}{}", super::TARGET, member.key);
             let id = member.core_id.unwrap_or_else(|| target.clone());
             machines.push(crate::remote::MachineView {
+                line: None,
                 machine: Machine {
                     name: member.name,
                     target,

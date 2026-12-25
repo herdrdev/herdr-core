@@ -953,3 +953,49 @@ fn a_machine_that_drops_off_is_shown_not_waited_on_and_comes_back() {
     wait_until("rohan back", || s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
     assert_eq!(addresses(&s.json(&["ls"])), ["rohan/t1"]);
 }
+
+fn frames_until(v: &mut Viewer, mut wanted: impl FnMut(u8, &str) -> bool) {
+    for _ in 0..5000 {
+        let Some((ch, kind, bytes)) = v.conn.read(std::time::Duration::from_millis(50)) else { continue };
+        if kind == wire::DATA {
+            v.conn.send(ch, wire::CREDIT, &(bytes.len() as u32).to_le_bytes());
+        }
+        if wanted(kind, &String::from_utf8_lossy(&bytes)) {
+            return;
+        }
+    }
+    panic!("no such frame");
+}
+
+#[test]
+fn a_viewer_hears_of_a_replaced_line_before_anything_from_the_new_one() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    let (ssh, line_pid) = recording_ssh(&s, &rohan);
+    s.env.extend([("HC_SSH".into(), ssh), ("HC_RECONNECT_MS".into(), "20".into())]);
+    s.json(&["machine", "add", "rohan"]);
+    let line = || s.json(&["machine", "ls"])["machines"][0]["line"].as_u64();
+    let t = run(&s, &["--on", "rohan", "sh", "-c", "while :; do echo tick; sleep 0.01; done"]);
+    let mut asked = Viewer::attach(&s, &t, 80, 24, json!({"line_changes": true}));
+    let mut other = Viewer::attach(&s, &t, 80, 24, json!({}));
+    for _ in 0..5 {
+        let next = line().expect("connected") + 1;
+        let pid: i32 = std::fs::read_to_string(&line_pid).unwrap().trim().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        frames_until(&mut asked, |_, text| text.contains("to rohan lost"));
+        // The very next frame, whatever the program prints.
+        frames_until(&mut asked, |kind, text| {
+            assert_eq!((kind, text.as_bytes()), (wire::LINE, &next.to_le_bytes()[..]));
+            true
+        });
+        wait_until("its number", || line() == Some(next));
+        // Unasked: only DATA. Both go on.
+        let mut lost = false;
+        frames_until(&mut other, |kind, text| {
+            assert_eq!(kind, wire::DATA);
+            lost |= text.contains("to rohan lost");
+            lost && text.ends_with("tick\r\n")
+        });
+        frames_until(&mut asked, |_, text| text.contains("tick"));
+    }
+}
