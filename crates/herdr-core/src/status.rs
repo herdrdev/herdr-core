@@ -145,6 +145,18 @@ pub fn apply(t: &mut Terminal, r: &StatusReport) -> Change {
     }
 }
 
+type Facts = (Option<Status>, std::collections::BTreeMap<String, Status>);
+
+pub fn facts(t: &Terminal) -> Facts {
+    (t.status.clone(), t.records.clone())
+}
+
+/// Whether its facts are all from `before` the foreground was sampled: a newer
+/// report can be from a program that sample missed.
+pub fn left_behind(t: &Terminal, before: Option<Facts>) -> bool {
+    (t.status.is_some() || !t.records.is_empty()) && before == Some(facts(t))
+}
+
 /// The program ended: its status facts reset.
 pub fn reset(t: &mut Terminal) -> Change {
     let (was_working, was_word) = (working(t), word(t));
@@ -225,6 +237,19 @@ mod tests {
         t.status_ms = Some(1);
         reset(&mut t);
         assert!(t.status_ms > Some(1), "exiting clears the word");
+    }
+
+    #[test]
+    fn only_facts_from_before_the_sample_are_left_behind() {
+        let mut t = terminal();
+        let before = facts(&t);
+        assert!(!left_behind(&t, Some(before.clone())), "it said nothing");
+        apply(&mut t, &report("working", ""));
+        assert!(!left_behind(&t, Some(before)), "said since the sample began");
+        let before = facts(&t);
+        assert!(left_behind(&t, Some(before.clone())));
+        apply(&mut t, &report("working", "sub"));
+        assert!(!left_behind(&t, Some(before)), "a child record counts too");
     }
 
     #[test]

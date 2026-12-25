@@ -166,20 +166,41 @@ pub fn procargs(pid: i32) -> Option<(Vec<String>, Vec<u8>)> {
 }
 
 fn shell_root(root: &Foreground) -> bool {
-    // Command and script wrappers can share their foreground group with a live agent.
-    if root.argv.iter().skip(1).any(|arg| {
-        (!arg.starts_with('-') && !arg.starts_with('+'))
-            || matches!(arg.split('=').next(), Some("--command" | "--commands"))
-            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c'))
-    }) {
-        return false;
-    }
     let program =
         if root.name.is_empty() { root.argv.first().map(String::as_str).unwrap_or_default() } else { &root.name };
     let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let lower = name.to_ascii_lowercase();
-    let base = lower.strip_suffix(".exe").unwrap_or(&lower);
-    matches!(base, "sh" | "bash" | "zsh" | "fish" | "nu" | "dash" | "ksh" | "tcsh" | "pwsh" | "powershell" | "cmd")
+    // Short and long options that take a value: when it is the next argument, it is not a script.
+    let (short, long): (&str, &[&str]) = match lower.strip_suffix(".exe").unwrap_or(&lower) {
+        "fish" => {
+            ("Cdfop", &["--init-command", "--debug", "--debug-output", "--features", "--profile", "--profile-startup"])
+        }
+        "bash" => ("oO", &["--rcfile", "--init-file"]),
+        "zsh" => ("o", &[]),
+        "sh" | "nu" | "dash" | "ksh" | "tcsh" | "pwsh" | "powershell" | "cmd" => ("", &[]),
+        _ => return false,
+    };
+    // Command and script wrappers can share their foreground group with a live agent.
+    let mut args = root.argv.iter().skip(1);
+    while let Some(arg) = args.next() {
+        let value_is_next = if arg.starts_with("--") {
+            if matches!(arg.split('=').next(), Some("--command" | "--commands")) {
+                return false;
+            }
+            long.contains(&arg.as_str())
+        } else {
+            let Some(flags) = arg.strip_prefix(['-', '+']) else { return false };
+            let (flags, value) = flags.split_at(flags.find(|flag| short.contains(flag)).unwrap_or(flags.len()));
+            if flags.contains('c') {
+                return false;
+            }
+            value.len() == 1
+        };
+        if value_is_next {
+            args.next();
+        }
+    }
+    true
 }
 
 fn reported_directory(report: &str, hostname: &str) -> Option<String> {
@@ -232,6 +253,7 @@ impl Core {
             let live: Vec<u32> = self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect();
             for id in live {
                 self.reconcile_resume(id);
+                let before = self.lock().reg.terminals.get(&id).map(crate::status::facts);
                 let pgid = self.foreground(id).await;
                 let now = (pgid > 0).then_some(pgid).and_then(|pid| {
                     about(pid, || {
@@ -239,13 +261,16 @@ impl Core {
                         reported_directory(st.screens.get(&id)?.reported_pwd()?, &hostname)
                     })
                 });
+                let idle_shell = now
+                    .as_ref()
+                    .filter(|n| shell_root(n) && !crate::platform::group_has_child(n.pid as u32))
+                    .map(|n| n.pid as u32);
                 let mut st = self.lock();
                 let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else {
                     continue;
                 };
-                let at_shell = crate::platform::foreground_tracks_jobs()
-                    && now.as_ref().is_some_and(|n| Some(n.pid as u32) == t.pid && shell_root(n));
-                let change = (at_shell && (t.status.is_some() || !t.records.is_empty())).then(|| {
+                let at_shell = crate::platform::foreground_tracks_jobs() && idle_shell.is_some() && idle_shell == t.pid;
+                let change = (at_shell && crate::status::left_behind(t, before)).then(|| {
                     t.first_task_turn = None;
                     crate::status::reset(t)
                 });
@@ -313,6 +338,41 @@ mod tests {
                 root.argv = vec![shell.into(), arg.into()];
                 assert!(!shell_root(&root), "{shell} {arg}");
             }
+        }
+    }
+
+    #[test]
+    fn an_options_value_is_not_a_script() {
+        let at_prompt = |argv: &[&str]| {
+            shell_root(&Foreground {
+                pid: 1,
+                name: argv[0].into(),
+                argv: argv.iter().map(|arg| arg.to_string()).collect(),
+                cwd: "/".into(),
+            })
+        };
+        for argv in [
+            &["fish", "-C", "agent"][..],
+            &["fish", "-iC", "agent"],
+            &["fish", "-Cagent --resume abc"],
+            &["fish", "--init-command", "agent", "-i"],
+            &["bash", "--rcfile", "file", "-i"],
+            &["bash", "-o", "vi", "-O", "extglob"],
+            &["zsh", "-o", "vi"],
+        ] {
+            assert!(at_prompt(argv), "{argv:?}");
+        }
+        for argv in [
+            &["fish", "-C", "setup", "-c", "agent"][..],
+            &["fish", "-C", "setup", "script.fish"],
+            &["fish", "-cC", "agent"],
+            &["bash", "--rcfile", "file", "script.sh"],
+            &["bash", "-eo", "pipefail", "script.sh"],
+            &["bash", "-eo", "pipefail", "-c", "agent"],
+            &["bash", "-C", "script.sh"],
+            &["zsh", "-C", "script.zsh"],
+        ] {
+            assert!(!at_prompt(argv), "{argv:?}");
         }
     }
 }

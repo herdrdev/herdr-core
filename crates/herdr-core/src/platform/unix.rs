@@ -347,6 +347,50 @@ pub fn parent_pid() -> u32 {
     std::os::unix::process::parent_id()
 }
 
+/// Whether a child of `leader` runs in its process group, as a program an
+/// interactive shell starts from its rc file does, before job control is on.
+/// One that ended does not count: a shell can leave it unreaped for hours, as
+/// fish does with a disowned job.
+pub fn group_has_child(leader: u32) -> bool {
+    children(leader).into_iter().any(|child| {
+        let group = unsafe { libc::getpgid(child) };
+        group == leader as libc::pid_t && !ended(child as u32)
+    })
+}
+
+/// Whether `pid` ended and only waits to be reaped.
+#[cfg(target_os = "linux")]
+fn ended(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else { return false };
+    let stat = String::from_utf8_lossy(&stat);
+    let mut fields = stat.rsplit(')').next().unwrap_or_default().split_ascii_whitespace();
+    // Fields 3 and 20. A main thread that ended is a zombie too while other threads go on.
+    let (state, threads) = (fields.next(), fields.nth(16));
+    matches!(state, Some("Z" | "X")) && threads == Some("1")
+}
+
+/// Whether `pid` ended and only waits to be reaped.
+#[cfg(target_os = "macos")]
+fn ended(pid: u32) -> bool {
+    matches!(super::resume_process(pid), super::ProcessState::Gone)
+}
+
+#[cfg(target_os = "linux")]
+fn children(pid: u32) -> Vec<libc::pid_t> {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .map(|list| list.split_whitespace().filter_map(|child| child.parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+fn children(pid: u32) -> Vec<libc::pid_t> {
+    let mut pids = vec![0 as libc::pid_t; 256];
+    let size = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+    let count = unsafe { libc::proc_listchildpids(pid as libc::pid_t, pids.as_mut_ptr().cast(), size) };
+    pids.truncate(count.max(0) as usize);
+    pids
+}
+
 pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
     status.signal()
 }
@@ -473,6 +517,78 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "display socket stayed live after listener drop");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn a_child_that_ended_unreaped_is_not_in_the_group() {
+        let mut leader = Command::new("sh")
+            .args(["-c", "sleep 30 & exec cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = leader.id();
+        // The answer comes from cat, so the shell, which would reap its child, is gone.
+        leader.stdin.as_ref().unwrap().write_all(b"x").unwrap();
+        leader.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        let started = children(pid);
+        let running = group_has_child(pid);
+        for child in &started {
+            unsafe { libc::kill(*child, libc::SIGKILL) };
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while group_has_child(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let ended = !group_has_child(pid);
+        let unreaped = children(pid);
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+        assert_eq!(started.len(), 1);
+        assert!(running, "a running child was not seen");
+        assert_eq!(unreaped, started, "somebody reaped the child");
+        assert!(ended, "a child that ended still counts");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_runs_on_after_its_main_thread_ended() {
+        const ROLE: &str = "HC_TEST_END_MAIN_THREAD";
+        if std::env::var_os(ROLE).is_some() {
+            extern "C" fn end_thread(_: libc::c_int) {
+                unsafe { libc::syscall(libc::SYS_exit, 0) };
+            }
+            // Tests run on a thread of their own, so the main one is ended from here.
+            unsafe {
+                libc::signal(libc::SIGUSR1, end_thread as *const () as libc::sighandler_t);
+                libc::syscall(libc::SYS_tgkill, libc::getpid(), libc::getpid(), libc::SIGUSR1);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            std::process::exit(0);
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::unix::tests::a_process_runs_on_after_its_main_thread_ended"])
+            .env(ROLE, "1")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let until = |done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !done() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            done()
+        };
+        let main_ended = until(&|| matches!(super::super::resume_process(pid), super::super::ProcessState::Gone));
+        let ran_on = !ended(pid);
+        child.kill().unwrap();
+        let all_ended = until(&|| ended(pid));
+        child.wait().unwrap();
+        assert!(main_ended, "the main thread did not end");
+        assert!(ran_on, "a running thread was missed");
+        assert!(all_ended, "a killed process still counts");
     }
 
     #[test]
