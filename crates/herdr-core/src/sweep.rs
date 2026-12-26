@@ -112,8 +112,8 @@ pub fn members(tokens: &[String]) -> Vec<i32> {
     let runtime = format!("{RUNTIME}=1").into_bytes();
     let me = std::process::id() as i32;
     let (mut set, mut hc) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-    let live: Vec<(i32, i32, u64)> = processes().into_iter().filter(|(pid, ..)| *pid != me).collect();
     let oldest = oldest(tokens);
+    let live: Vec<(i32, i32, u64)> = processes(oldest).into_iter().filter(|(pid, ..)| *pid != me).collect();
     for &(pid, ..) in live.iter().filter(|(.., started)| *started >= oldest) {
         let Some(env) = environ(pid) else { continue };
         let mut vars = env.split(|b| *b == 0);
@@ -138,19 +138,11 @@ pub fn members(tokens: &[String]) -> Vec<i32> {
 }
 
 /// Every live process as (pid, parent pid, start on `now()`'s clock or
-/// later, `u64::MAX` when unknown); zombies left out.
+/// later, `u64::MAX` when unknown); zombies left out. Those that started
+/// before `oldest` may be left out too: none is a token's.
 #[cfg(target_os = "linux")]
-fn processes() -> Vec<(i32, i32, u64)> {
-    let stat = |pid: i32| -> Option<(i32, i32, u64)> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-        let (state, ppid) = (*fields.first()?, fields.get(1)?.parse().ok()?);
-        let started = fields.get(19).and_then(|t| t.parse().ok()).unwrap_or(u64::MAX); // field 22, in ticks
-        (state != "Z" && state != "X").then_some((pid, ppid, started))
-    };
-    let pids =
-        std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok());
-    pids.filter_map(stat).collect()
+fn processes(oldest: u64) -> Vec<(i32, i32, u64)> {
+    crate::platform::linux_processes::processes(oldest)
 }
 
 /// NUL-separated `KEY=value` entries; a zombie has none.
@@ -160,7 +152,7 @@ fn environ(pid: i32) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_os = "macos")]
-fn processes() -> Vec<(i32, i32, u64)> {
+fn processes(_oldest: u64) -> Vec<(i32, i32, u64)> {
     let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     let mut pids = vec![0i32; n.max(0) as usize + 64];
     let size = (pids.len() * std::mem::size_of::<i32>()) as libc::c_int;
