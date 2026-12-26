@@ -1,5 +1,36 @@
 use super::*;
 
+fn overflow_kitty_upload(t: &mut Terminal, action: char) {
+    let chunk = format!("\x1b_Ga={action},m=1;{}\x1b\\", "A".repeat(4096));
+    // Each chunk adds 3072 bytes. Cross libghostty-vt's 10 MB limit without a final chunk.
+    for _ in 0..10_000_000 / 3072 {
+        t.write(chunk.as_bytes());
+    }
+    assert!(t.take_responses().is_empty());
+    t.write(chunk.as_bytes());
+    assert_eq!(t.take_responses(), b"\x1b_Gi=7;ENOMEM: out of memory\x1b\\");
+}
+
+#[test]
+fn unfinished_kitty_upload_stops_at_the_image_storage_limit() {
+    let mut t = Terminal::new(80, 24, 0);
+    t.write(b"\x1b_Ga=T,i=7,f=32,s=2500,v=1001,m=1;AAAA\x1b\\");
+    overflow_kitty_upload(&mut t, 't');
+    t.write(b"\x1b_Ga=T,i=8,f=24,s=1,v=1;AAAA\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1b_Gi=8;OK\x1b\\");
+}
+
+#[test]
+fn overflowing_kitty_frame_preserves_the_original_image() {
+    let mut t = Terminal::new(80, 24, 0);
+    t.write(b"\x1b_Ga=t,i=7,f=24,s=1,v=1;AAAA\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1b_Gi=7;OK\x1b\\");
+    t.write(b"\x1b_Ga=f,i=7,f=24,s=1,v=1,m=1;AAAA\x1b\\");
+    overflow_kitty_upload(&mut t, 'f');
+    t.write(b"\x1b_Ga=p,i=7\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1b_Gi=7;OK\x1b\\");
+}
+
 #[test]
 fn continuation_restores_split_sequences_and_long_strings_resume_at_ground() {
     for prefix in [b"\x1b_Gm=1;AAAA".as_slice(), b"\x1b]2;title", b"\x1bP+q544", b"\x1b[31", b"\xf0\x9f"] {

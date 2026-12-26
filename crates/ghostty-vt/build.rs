@@ -1,19 +1,16 @@
 //! Builds libghostty-vt from the pinned Ghostty submodule with Zig.
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let src = manifest
-        .join("../../vendor/ghostty")
-        .canonicalize()
-        .expect("vendor/ghostty missing: run `git submodule update --init --depth 1`");
+    let src = manifest.join("../../vendor/ghostty");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    for path in ["src", "build.zig", "build.zig.zon", "include"] {
-        println!("cargo:rerun-if-changed={}", src.join(path).display());
-    }
-    let zon = std::fs::read_to_string(src.join("build.zig.zon")).expect("cannot read vendor/ghostty/build.zig.zon");
+    let zon = fs::read_to_string(src.join("build.zig.zon"))
+        .expect("vendor/ghostty missing: run `git submodule update --init --depth 1`");
+    let patched = patched_source(&src, &out);
     let version = zon
         .lines()
         .find_map(|line| {
@@ -43,7 +40,9 @@ fn main() {
     let mut build = Command::new(&zig);
     // Baseline CPU, never this machine's: hc is copied to other machines
     // (releases, `hc machine add`), whose CPUs may lack this one's features.
-    build.current_dir(&src).args(["build", "-Demit-lib-vt", "-Doptimize=ReleaseFast", "-Dcpu=baseline"]);
+    build.current_dir(&patched).args(["build", "-Demit-lib-vt", "-Doptimize=ReleaseFast", "-Dcpu=baseline"]);
+    // The copy lives under our checkout, where Git would report hc's release tag.
+    build.arg(format!("-Dversion-string={version}"));
     if let Some(path) = clean_path {
         build.env("PATH", path);
     }
@@ -70,11 +69,55 @@ fn main() {
     // Keep only the static archive in the search path so the linker can't pick
     // the shared one. On Windows (MSVC) the static one has its own name.
     let lib = out.join("lib");
-    std::fs::create_dir_all(&lib).unwrap();
+    fs::create_dir_all(&lib).unwrap();
     let name = if windows { "ghostty-vt-static.lib" } else { "libghostty-vt.a" };
-    std::fs::copy(out.join("zig-out/lib").join(name), lib.join(name)).unwrap();
+    fs::copy(out.join("zig-out/lib").join(name), lib.join(name)).unwrap();
+    fs::remove_dir_all(patched).unwrap();
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=static={}", if windows { "ghostty-vt-static" } else { "ghostty-vt" });
+}
+
+fn patched_source(src: &Path, out: &Path) -> PathBuf {
+    let dst = out.join("ghostty");
+    if dst.exists() {
+        fs::remove_dir_all(&dst).unwrap();
+    }
+    fs::create_dir_all(&dst).unwrap();
+    for name in ["src", "build.zig", "build.zig.zon", "include", "pkg", "vendor"] {
+        let path = src.join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        copy(&path, &dst.join(name));
+    }
+
+    let patch = "kitty-upload.patch";
+    println!("cargo:rerun-if-changed={patch}");
+    fs::write(out.join(patch), include_str!("kitty-upload.patch").replace("\r\n", "\n")).unwrap();
+    // Git silently skips paths outside the current subdirectory of a checkout.
+    let result = Command::new("git")
+        .current_dir(&dst)
+        .env("GIT_CEILING_DIRECTORIES", out)
+        .args(["apply", "--numstat", "--apply", "--ignore-space-change"])
+        .arg(out.join(patch))
+        .output()
+        .expect("git is required to patch libghostty-vt");
+    assert!(
+        result.status.success() && !result.stdout.is_empty(),
+        "failed to apply {patch}: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    dst
+}
+
+fn copy(src: &Path, dst: &Path) {
+    if src.is_dir() {
+        fs::create_dir(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            copy(&entry.path(), &dst.join(entry.file_name()));
+        }
+    } else {
+        fs::copy(src, dst).unwrap();
+    }
 }
 
 /// Cargo's target triple as Zig names it: `x86_64-unknown-linux-musl` ->
