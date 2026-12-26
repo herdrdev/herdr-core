@@ -98,8 +98,17 @@ pub fn status_may_start_core() -> bool {
     true
 }
 
-pub fn connect_error(_error: &io::Error, _existing_only: bool) -> Option<crate::rpc::RpcError> {
-    None
+/// Only the system's own refusal of an endpoint that exists: where AF_UNIX is
+/// blocked, connecting fails the same way with no core, and one can still start over TCP.
+pub fn connect_error(path: &Path, error: &io::Error, _existing_only: bool) -> Option<crate::rpc::RpcError> {
+    let refused = matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES));
+    (refused && path.exists()).then(|| {
+        crate::rpc::RpcError::new(
+            "unavailable",
+            format!("this process may not connect to the core's socket at {}: {error}", path.display()),
+            "a sandbox may be blocking it; run hc outside the sandbox, or let it use that socket",
+        )
+    })
 }
 
 pub fn merge_env(

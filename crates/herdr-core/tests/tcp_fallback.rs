@@ -84,3 +84,66 @@ fn loopback_tcp_transport_runs_terminals_survives_restart_and_ignores_stalled_pe
     let _ = s.json(&["server", "stop"]);
     assert!(!core_sock.exists());
 }
+
+#[test]
+fn a_core_socket_that_refuses_this_process_is_reported_and_nothing_starts() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // Root can use any socket.
+    }
+    let s = Session::new();
+    std::fs::create_dir_all(s.socket().parent().unwrap()).unwrap();
+    let _core = std::os::unix::net::UnixListener::bind(s.socket()).unwrap();
+    std::fs::set_permissions(s.socket(), std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (code, err) = s.err(&["ls"]);
+    let err = &err["error"];
+    assert_eq!((code, err["kind"].as_str()), (5, Some("unavailable")), "{err}");
+    let message = err["message"].as_str().unwrap();
+    assert!(message.contains(&s.socket().display().to_string()) && message.contains("Permission denied"), "{err}");
+    assert!(err["hint"].as_str().unwrap().contains("sandbox"), "{err}");
+    assert!(!s.root.join("state/herdr-core/test/start.lock").exists(), "tried to start a second core");
+
+    std::fs::remove_file(s.socket()).unwrap();
+}
+
+/// Makes `socket(AF_UNIX)` fail with EPERM in `cmd` and everything it starts, like a sandbox does.
+#[cfg(target_os = "linux")]
+fn block_unix_sockets(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    let op = |code: u32, jt, jf, k| libc::sock_filter { code: code as u16, jt, jf, k };
+    let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    let ret = libc::BPF_RET | libc::BPF_K;
+    // The low half of the first argument, on either byte order.
+    let family = std::mem::offset_of!(libc::seccomp_data, args) + if cfg!(target_endian = "big") { 4 } else { 0 };
+    let mut filter = [
+        op(load, 0, 0, std::mem::offset_of!(libc::seccomp_data, nr) as u32),
+        op(equal, 0, 3, libc::SYS_socket as u32),
+        op(load, 0, 0, family as u32),
+        op(equal, 0, 1, libc::AF_UNIX as u32),
+        op(ret, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        op(ret, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    unsafe {
+        cmd.pre_exec(move || {
+            let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_core_still_starts_over_loopback_where_unix_sockets_are_blocked() {
+    let s = Session::new();
+    let mut cmd = s.cmd();
+    block_unix_sockets(cmd.args(["--json", "ls"]));
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    parse_tcp_endpoint(&s.socket());
+}

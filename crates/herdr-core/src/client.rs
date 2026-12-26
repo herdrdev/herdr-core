@@ -86,7 +86,7 @@ fn connect_starting(paths: &Paths, explicit: bool) -> Result<Stream, RpcError> {
     match platform::connect(&paths.socket) {
         Ok(stream) => return Ok(stream),
         Err(e) => {
-            if let Some(error) = platform::connect_error(&e, false) {
+            if let Some(error) = platform::connect_error(&paths.socket, &e, false) {
                 return Err(error);
             }
         }
@@ -142,7 +142,7 @@ pub(crate) fn spawn_core(paths: &Paths, explicit: bool) -> Result<Stream, RpcErr
 }
 
 pub fn require_existing(paths: &Paths) -> Result<Stream, RpcError> {
-    platform::connect(&paths.socket).map_err(existing_connect_error)
+    platform::connect(&paths.socket).map_err(|e| existing_connect_error(paths, e))
 }
 
 pub(crate) fn connect_if_listening(paths: &Paths) -> Result<Option<Stream>, RpcError> {
@@ -151,12 +151,12 @@ pub(crate) fn connect_if_listening(paths: &Paths) -> Result<Option<Stream>, RpcE
         Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
             listening_elsewhere(paths).map_or(Ok(None), Err)
         }
-        Err(err) => Err(existing_connect_error(err)),
+        Err(err) => Err(existing_connect_error(paths, err)),
     }
 }
 
-fn existing_connect_error(err: io::Error) -> RpcError {
-    platform::connect_error(&err, true).unwrap_or_else(|| unavailable(err.to_string()))
+fn existing_connect_error(paths: &Paths, err: io::Error) -> RpcError {
+    platform::connect_error(&paths.socket, &err, true).unwrap_or_else(|| unavailable(err.to_string()))
 }
 
 /// This session's core runs, but on a socket this env doesn't point at.
