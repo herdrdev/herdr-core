@@ -18,7 +18,7 @@ pub struct Terminal {
     pub labels: BTreeMap<String, String>,
     pub argv: Vec<String>,
     pub cwd: String,
-    /// Replace a lost program with this machine’s shell, in place. Exit with a code and kill remain final.
+    /// Recover a lost terminal in place using its OSC 7577 resume command or a shell. Ordinary exits and kills are final.
     #[serde(default)]
     pub keep: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +50,9 @@ pub struct Terminal {
     pub screen: String,
     pub cols: u16,
     pub rows: u16,
+    /// A launch size or viewer has set the grid at least once.
+    #[serde(default = "default_true")]
+    pub(crate) sized: bool,
     /// Which terminal the program believes it runs in (TERM_PROGRAM and
     /// version), fixed at start; XTVERSION answers with it.
     #[serde(default)]
@@ -113,6 +116,9 @@ pub struct Terminal {
     /// Crash-only cleanup token: used if its holder is lost, never on a normal end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub(crate) resume: Option<crate::resume::Resume>,
     #[serde(default)]
     pub seen_ms: Option<u64>,
     /// The template that started it.
@@ -210,6 +216,9 @@ pub struct Registry {
     pub next_id: u32,
     /// The holder these terminals run under.
     pub holder: Option<String>,
+    /// Last observed holder PIDs, retained for startup loss diagnostics.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub holder_pids: BTreeMap<String, u32>,
     pub terminals: BTreeMap<u32, Terminal>,
     /// Viewer drafts saved only for planned handover; older cores ignore this field.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -232,6 +241,7 @@ pub struct NewTerminal {
     pub cwd: String,
     pub cols: u16,
     pub rows: u16,
+    pub sized: bool,
     pub identity: String,
 }
 
@@ -282,6 +292,7 @@ impl Registry {
                 screen: "exact".into(),
                 cols: new.cols,
                 rows: new.rows,
+                sized: new.sized,
                 identity: new.identity,
                 status: None,
                 status_ms: None,
@@ -299,6 +310,7 @@ impl Registry {
                 noted: 0,
                 told_parent: false,
                 scope: None,
+                resume: None,
                 printed: 0,
                 full_screen: false,
                 win32_input: false,
@@ -346,9 +358,16 @@ impl Registry {
                 t.last_cwd = Some(f.cwd.clone());
             }
             if pending {
+                if let Some(resume) = &mut t.resume {
+                    let drop_root = reason == "signaled"
+                        && signal.is_some_and(|signal| !crate::platform::resume_shutdown_signal(signal));
+                    resume.lost(t.program_started_ms, now_ms, drop_root);
+                }
                 t.schedule_restart(now_ms);
                 t.pid = None;
                 t.holder = None;
+            } else {
+                t.resume = None;
             }
             t.exit_code = code;
             t.signal = signal;
@@ -409,6 +428,7 @@ impl Registry {
 
 /// The core's own bookkeeping in the record: saved with it, never shown.
 const PRIVATE: &[&str] = &[
+    "sized",
     "first_task_turn",
     "news",
     "seen",
@@ -416,6 +436,7 @@ const PRIVATE: &[&str] = &[
     "seen_ms",
     "told_parent",
     "scope",
+    "resume",
     "holder",
     "printed",
     "full_screen",
@@ -465,6 +486,10 @@ fn retain_ms() -> u64 {
     std::env::var("HC_RETAIN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(RETAIN_MS)
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
@@ -479,6 +504,20 @@ fn check_label_key(key: &str) -> Result<(), RpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizing_survives_registry_reload_and_defaults_to_sticky_for_old_records() {
+        let mut reg = Registry::default();
+        let id = reg.create(new(None), 0).unwrap();
+        let mut saved = serde_json::to_value(&reg.terminals[&id]).unwrap();
+        assert_eq!(saved["sized"], false);
+        let restored: Terminal = serde_json::from_value(saved.clone()).unwrap();
+        assert!(!restored.sized);
+        saved.as_object_mut().unwrap().remove("sized");
+        let upgraded: Terminal = serde_json::from_value(saved).unwrap();
+        assert!(upgraded.sized);
+        assert!(serde_json::to_value(Public(upgraded)).unwrap().get("sized").is_none());
+    }
 
     fn new(name: Option<&str>) -> NewTerminal {
         NewTerminal { name: name.map(Into::into), argv: vec!["true".into()], cwd: "/".into(), ..Default::default() }

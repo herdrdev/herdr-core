@@ -6,6 +6,7 @@ screen, scrolled by the mouse wheel, with a status row at the bottom.
   --scrollbar      a scrollbar in the last column
   --loading        draw a "loading" frame before each real one
   --sync           wrap each frame in synchronized output
+  --probe PATH     notify a Unix socket before drawing the first wheel-down
   --slow MS        wait before redrawing after a wheel notch
   --chatty         keep changing the title, so output never goes quiet
   --no-mouse       never ask for mouse reports
@@ -14,8 +15,11 @@ screen, scrolled by the mouse wheel, with a status row at the bottom.
   --fixed          ignore wheel scrolling, like a permission prompt
   --blocked        report a permission prompt
   --error          report status error
+  --picture N      N blank rows mid-transcript, like an inline image
+  --after K        K transcript lines after the picture (default: half)
+  --still-status   a status row that never changes
 """
-import os, re, sys, termios, time, tty, select
+import os, re, socket, sys, termios, time, tty, select
 
 args = sys.argv[1:]
 flag = lambda name: name in args
@@ -23,6 +27,8 @@ def value(name, default):
     return int(args[args.index(name) + 1]) if name in args else default
 
 lines = [f"line {i:03}" for i in range(1, value("--lines", 50) + 1)]
+cut = len(lines) - value("--after", len(lines) // 2)
+lines[cut:cut] = [""] * value("--picture", 0)
 slow = value("--slow", 0) / 1000
 cols, rows = os.get_terminal_size()
 view = rows - 1  # the last row is the status row
@@ -47,7 +53,7 @@ def frame():
             thumb = int((top / max(1, len(lines) - view)) * (view - 3))
             row += "┃" if thumb <= i < thumb + 3 else "│"
         body.append(row)
-    status = f"status wheels={wheels} keys={keys}"
+    status = "status" if flag("--still-status") else f"status wheels={wheels} keys={keys}"
     if flag("--blocked"):
         status += " approve shell? [Yes] No"
     if blink:
@@ -76,6 +82,7 @@ elif flag("--error"):
     state = "error"
 out("\x1b]7501;state=" + state + "\x1b\\")
 draw()
+probe = args[args.index("--probe") + 1] if flag("--probe") else None
 pending = b""
 try:
     while True:
@@ -94,6 +101,10 @@ try:
                 pending = pending[m.end():]
                 button = int(m.group(1))
                 if button in (64, 65):
+                    if button == 65 and probe:
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as signal:
+                            signal.sendto(b"down", probe)
+                        probe = None
                     wheels += 1
                     step = 1 if button == 64 else -1
                     if not flag("--fixed"):
