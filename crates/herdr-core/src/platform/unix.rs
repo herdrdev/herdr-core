@@ -52,8 +52,8 @@ mod ipc;
 mod tcp;
 
 pub use ipc::{
-    AsyncListener, AsyncRead, AsyncWrite, BoundListener, Listener, Stream, connect, listen, remove_endpoint,
-    reply_closed,
+    AsyncListener, AsyncRead, AsyncWrite, BoundListener, Listener, Stream, connect, connect_error, listen,
+    remove_endpoint, reply_closed,
 };
 
 /// Replacing a binary needs write and search permission on its folder, not
@@ -96,29 +96,6 @@ pub fn may_autostart(_explicit: bool) -> Result<(), crate::rpc::RpcError> {
 
 pub fn status_may_start_core() -> bool {
     true
-}
-
-/// The system refused the connection, e.g. in a sandbox. Where AF_UNIX is blocked that happens
-/// with no core too, and one can still start over TCP: only a free core.lock shows there is none.
-pub fn connect_error(
-    paths: &crate::paths::Paths,
-    error: &io::Error,
-    _existing_only: bool,
-) -> Option<crate::rpc::RpcError> {
-    let refused = matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES))
-        && !matches!(paths.socket.try_exists(), Ok(false));
-    let no_core = || match File::open(paths.state.join("core.lock")) {
-        // Shared: NFS refuses an exclusive lock on a file opened for reading.
-        Ok(lock) => unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0 },
-        Err(e) => e.kind() == io::ErrorKind::NotFound,
-    };
-    (refused && !no_core()).then(|| {
-        crate::rpc::RpcError::new(
-            "unavailable",
-            format!("this process may not connect to the core at {}: {error}", paths.socket.display()),
-            "a sandbox may be blocking it; run hc outside the sandbox, or let it use that socket",
-        )
-    })
 }
 
 pub fn merge_env(

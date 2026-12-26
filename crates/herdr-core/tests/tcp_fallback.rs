@@ -108,9 +108,9 @@ fn a_running_core_whose_socket_refuses_this_process_is_reported() {
     assert_reports_refusal(&s, out, "Permission denied");
 }
 
-/// Makes `socket(AF_UNIX)` fail with EPERM in `cmd` and everything it starts, like a sandbox does.
+/// Makes `socket(AF_UNIX)` fail with `errno` in `cmd` and everything it starts, like a sandbox does.
 #[cfg(target_os = "linux")]
-fn block_unix_sockets(cmd: &mut std::process::Command) {
+fn block_unix_sockets(cmd: &mut std::process::Command, errno: i32) {
     use std::os::unix::process::CommandExt;
     let op = |code: u32, jt, jf, k| libc::sock_filter { code: code as u16, jt, jf, k };
     let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
@@ -123,7 +123,7 @@ fn block_unix_sockets(cmd: &mut std::process::Command) {
         op(equal, 0, 3, libc::SYS_socket as u32),
         op(load, 0, 0, family as u32),
         op(equal, 0, 1, libc::AF_UNIX as u32),
-        op(ret, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        op(ret, 0, 0, libc::SECCOMP_RET_ERRNO | errno as u32),
         op(ret, 0, 0, libc::SECCOMP_RET_ALLOW),
     ];
     unsafe {
@@ -142,22 +142,40 @@ fn block_unix_sockets(cmd: &mut std::process::Command) {
 #[cfg(target_os = "linux")]
 #[test]
 fn blocked_unix_sockets_start_a_core_over_loopback_unless_one_is_running() {
+    use std::os::fd::AsRawFd;
     let s = Session::new();
-    let blocked_ls = || {
+    let blocked_ls = |errno| {
         let mut cmd = s.cmd();
-        block_unix_sockets(cmd.args(["--json", "ls"]));
+        block_unix_sockets(cmd.args(["--json", "ls"]), errno);
         cmd.output().unwrap()
     };
+    let starts_over_loopback = || {
+        let out = blocked_ls(libc::EPERM);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        parse_tcp_endpoint(&s.socket());
+        s.json(&["server", "stop"]);
+    };
+
+    // A core that is still starting holds its lock before it has an endpoint: wait, don't report.
+    let state = s.root.join("state/herdr-core/test");
+    std::fs::create_dir_all(&state).unwrap();
+    let lock = std::fs::File::create(state.join("core.lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let starting = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(lock);
+    });
+    starts_over_loopback();
+    starting.join().unwrap();
 
     // A core outside the sandbox listens on a Unix socket.
     s.json(&["ls"]);
-    assert_reports_refusal(&s, blocked_ls(), "Operation not permitted");
+    assert_reports_refusal(&s, blocked_ls(libc::EPERM), "Operation not permitted");
+    assert_reports_refusal(&s, blocked_ls(libc::EAFNOSUPPORT), "Address family not supported");
     s.json(&["server", "stop"]);
 
     // The files a core that is gone leaves behind must not stop the start.
-    assert!(s.root.join("state/herdr-core/test/core.lock").exists());
+    assert!(state.join("core.lock").exists());
     drop(std::os::unix::net::UnixListener::bind(s.socket()).unwrap());
-    let out = blocked_ls();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    parse_tcp_endpoint(&s.socket());
+    starts_over_loopback();
 }
