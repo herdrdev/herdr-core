@@ -59,6 +59,8 @@ pub(crate) fn resume_executable() -> std::io::Result<std::path::PathBuf> {
     Err(std::io::ErrorKind::NotFound.into())
 }
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub mod linux_processes;
 #[cfg(target_os = "linux")]
 pub mod systemd;
 #[cfg(unix)]
