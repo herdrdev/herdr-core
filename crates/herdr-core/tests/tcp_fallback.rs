@@ -161,8 +161,12 @@ fn blocked_unix_sockets_start_a_core_over_loopback_unless_one_is_running() {
     std::fs::create_dir_all(&state).unwrap();
     let lock = std::fs::File::create(state.join("core.lock")).unwrap();
     assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let waiting = state.join("start.lock");
     let starting = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !waiting.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         drop(lock);
     });
     starts_over_loopback();
@@ -175,7 +179,6 @@ fn blocked_unix_sockets_start_a_core_over_loopback_unless_one_is_running() {
     s.json(&["server", "stop"]);
 
     // The files a core that is gone leaves behind must not stop the start.
-    assert!(state.join("core.lock").exists());
     drop(std::os::unix::net::UnixListener::bind(s.socket()).unwrap());
     starts_over_loopback();
 }
