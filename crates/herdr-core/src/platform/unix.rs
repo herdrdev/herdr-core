@@ -98,8 +98,8 @@ pub fn status_may_start_core() -> bool {
     true
 }
 
-/// A running core this process isn't allowed to reach, e.g. from a sandbox. Where AF_UNIX
-/// is blocked, connecting fails the same way with no core, and one can still start over TCP.
+/// The system refused the connection, e.g. in a sandbox. Where AF_UNIX is blocked that happens
+/// with no core too, and one can still start over TCP: only a free core.lock shows there is none.
 pub fn connect_error(
     paths: &crate::paths::Paths,
     error: &io::Error,
@@ -107,11 +107,15 @@ pub fn connect_error(
 ) -> Option<crate::rpc::RpcError> {
     let refused = matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES))
         && !matches!(paths.socket.try_exists(), Ok(false));
-    let running = || File::open(paths.state.join("core.lock")).is_ok_and(|lock| !try_lock(&lock));
-    (refused && running()).then(|| {
+    let no_core = || match File::open(paths.state.join("core.lock")) {
+        // Shared: NFS refuses an exclusive lock on a file opened for reading.
+        Ok(lock) => unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0 },
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    };
+    (refused && !no_core()).then(|| {
         crate::rpc::RpcError::new(
             "unavailable",
-            format!("a core is running, but this process may not connect to {}: {error}", paths.socket.display()),
+            format!("this process may not connect to the core at {}: {error}", paths.socket.display()),
             "a sandbox may be blocking it; run hc outside the sandbox, or let it use that socket",
         )
     })

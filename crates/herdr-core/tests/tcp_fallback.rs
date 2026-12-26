@@ -149,15 +149,15 @@ fn blocked_unix_sockets_start_a_core_over_loopback_unless_one_is_running() {
         cmd.output().unwrap()
     };
 
-    // A socket file left by a core that is gone must not stop the start.
-    std::fs::create_dir_all(s.socket().parent().unwrap()).unwrap();
+    // A core outside the sandbox listens on a Unix socket.
+    s.json(&["ls"]);
+    assert_reports_refusal(&s, blocked_ls(), "Operation not permitted");
+    s.json(&["server", "stop"]);
+
+    // The files a core that is gone leaves behind must not stop the start.
+    assert!(s.root.join("state/herdr-core/test/core.lock").exists());
     drop(std::os::unix::net::UnixListener::bind(s.socket()).unwrap());
     let out = blocked_ls();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     parse_tcp_endpoint(&s.socket());
-    s.json(&["server", "stop"]);
-
-    // A core outside the sandbox listens on a Unix socket.
-    s.json(&["ls"]);
-    assert_reports_refusal(&s, blocked_ls(), "Operation not permitted");
 }
