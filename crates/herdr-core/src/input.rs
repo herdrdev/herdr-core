@@ -313,7 +313,7 @@ impl Gate {
     }
 
     pub(crate) fn viewer_from(&mut self, bytes: &[u8], human: bool, viewer: Option<(&Arc<Conn>, u32)>) -> Vec<u8> {
-        if human {
+        if human && !(self.sequence.is_empty() && !self.pasting && only_reports(bytes)) {
             self.last_human = Some(Instant::now());
             self.track(bytes, viewer);
         }
@@ -325,6 +325,24 @@ impl Gate {
             bytes.to_vec()
         }
     }
+}
+
+/// Whether these are whole mouse and focus reports and nothing else: a pointer
+/// over the terminal, a scroll or a window switch is not a person typing.
+fn only_reports(mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        let len = match bytes {
+            [0x1b, b'[', b'I' | b'O', ..] => 3,
+            [0x1b, b'[', b'M', _, _, _, ..] => 6,
+            [0x1b, b'[', b'<', rest @ ..] => match rest.iter().position(|b| !matches!(b, b'0'..=b'9' | b';' | b'-')) {
+                Some(end) if matches!(rest[end], b'M' | b'm') => 3 + end + 1,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        bytes = &bytes[len..];
+    }
+    true
 }
 
 pub enum Step {

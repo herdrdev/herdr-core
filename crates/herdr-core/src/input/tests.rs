@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn only_whole_mouse_and_focus_reports_are_no_typing() {
+    for report in [&b"\x1b[<35;10;10M\x1b[<0;1;1m\x1b[<0;-1;2M"[..], b"\x1b[M !!", b"\x1b[I\x1b[O", b""] {
+        assert!(only_reports(report), "{report:?}");
+    }
+    for typed in [&b"a"[..], b"\x1b", b"\x1b[A", b"\x1b[<35;1", b"\x1b[M !", b"\x1b[Ia", b"\x1b[<0;1;1Mx", b"\r"] {
+        assert!(!only_reports(typed), "{typed:?}");
+    }
+    let mut gate = Gate::default();
+    gate.viewer(b"\x1b[<35;10;10M", true);
+    assert!(gate.last_human.is_none());
+    // An unfinished report, and one inside a paste, stay the person's input.
+    gate.viewer(b"\x1b[<35;1", true);
+    assert!(gate.last_human.is_some());
+    let mut gate = Gate::default();
+    gate.viewer(b"\x1b[200~x", true);
+    gate.last_human = None;
+    gate.viewer(b"\x1b[I", true);
+    assert!(gate.last_human.is_some());
+}
+
+#[test]
 fn automatic_replies_preserve_the_human_quiet_gate() {
     let mut gate = Gate::default();
     assert_eq!(gate.viewer(b"reply", false), b"reply");

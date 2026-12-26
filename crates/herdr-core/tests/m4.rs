@@ -167,6 +167,20 @@ fn agents_wait_for_a_person_to_pause() {
 }
 
 #[test]
+fn a_send_does_not_wait_for_a_pointer_or_a_window_switch() {
+    let mut s = session();
+    s.env.push(("HC_QUIET_MS".into(), "5000".into()));
+    let t = s.json(&["run", "--bg", "cat"])["address"].as_str().unwrap().to_string();
+    let mut person = Viewer::attach(&s, &t, 80, 24, json!({}));
+    for report in [&b"\x1b[<35;10;10M\x1b[<35;11;10M"[..], b"\x1b[<64;10;10M", b"\x1b[M !!", b"\x1b[I\x1b[O"] {
+        person.typed(report);
+        let started = Instant::now();
+        s.json(&["send", &t, "x"]);
+        assert!(started.elapsed() < Duration::from_secs(3), "{report:?} held the send {:?}", started.elapsed());
+    }
+}
+
+#[test]
 fn a_send_waits_for_the_person_to_send_or_clear_their_draft() {
     let mut s = session();
     s.env.push(("HC_DRAFT_MS".into(), "2000".into()));
