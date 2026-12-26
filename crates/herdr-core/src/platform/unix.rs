@@ -98,14 +98,20 @@ pub fn status_may_start_core() -> bool {
     true
 }
 
-/// Only the system's own refusal of an endpoint that exists: where AF_UNIX is
-/// blocked, connecting fails the same way with no core, and one can still start over TCP.
-pub fn connect_error(path: &Path, error: &io::Error, _existing_only: bool) -> Option<crate::rpc::RpcError> {
-    let refused = matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES));
-    (refused && path.exists()).then(|| {
+/// A running core this process isn't allowed to reach, e.g. from a sandbox. Where AF_UNIX
+/// is blocked, connecting fails the same way with no core, and one can still start over TCP.
+pub fn connect_error(
+    paths: &crate::paths::Paths,
+    error: &io::Error,
+    _existing_only: bool,
+) -> Option<crate::rpc::RpcError> {
+    let refused = matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+        && !matches!(paths.socket.try_exists(), Ok(false));
+    let running = || File::open(paths.state.join("core.lock")).is_ok_and(|lock| !try_lock(&lock));
+    (refused && running()).then(|| {
         crate::rpc::RpcError::new(
             "unavailable",
-            format!("this process may not connect to the core's socket at {}: {error}", path.display()),
+            format!("a core is running, but this process may not connect to {}: {error}", paths.socket.display()),
             "a sandbox may be blocking it; run hc outside the sandbox, or let it use that socket",
         )
     })

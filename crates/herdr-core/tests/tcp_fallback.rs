@@ -85,25 +85,27 @@ fn loopback_tcp_transport_runs_terminals_survives_restart_and_ignores_stalled_pe
     assert!(!core_sock.exists());
 }
 
+fn assert_reports_refusal(s: &Session, out: std::process::Output, reason: &str) {
+    let err: serde_json::Value = serde_json::from_slice(&out.stderr).expect("a json error");
+    let err = &err["error"];
+    assert_eq!((out.status.code(), err["kind"].as_str()), (Some(5), Some("unavailable")), "{err}");
+    let message = err["message"].as_str().unwrap();
+    assert!(message.contains(&s.socket().display().to_string()) && message.contains(reason), "{err}");
+    assert!(err["hint"].as_str().unwrap().contains("sandbox"), "{err}");
+}
+
 #[test]
-fn a_core_socket_that_refuses_this_process_is_reported_and_nothing_starts() {
+fn a_running_core_whose_socket_refuses_this_process_is_reported() {
     if unsafe { libc::geteuid() } == 0 {
         return; // Root can use any socket.
     }
     let s = Session::new();
-    std::fs::create_dir_all(s.socket().parent().unwrap()).unwrap();
-    let _core = std::os::unix::net::UnixListener::bind(s.socket()).unwrap();
-    std::fs::set_permissions(s.socket(), std::fs::Permissions::from_mode(0o000)).unwrap();
-
-    let (code, err) = s.err(&["ls"]);
-    let err = &err["error"];
-    assert_eq!((code, err["kind"].as_str()), (5, Some("unavailable")), "{err}");
-    let message = err["message"].as_str().unwrap();
-    assert!(message.contains(&s.socket().display().to_string()) && message.contains("Permission denied"), "{err}");
-    assert!(err["hint"].as_str().unwrap().contains("sandbox"), "{err}");
-    assert!(!s.root.join("state/herdr-core/test/start.lock").exists(), "tried to start a second core");
-
-    std::fs::remove_file(s.socket()).unwrap();
+    s.json(&["ls"]);
+    let mode = |mode| std::fs::set_permissions(s.socket(), std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o000);
+    let out = s.hc(&["ls"]);
+    mode(0o700);
+    assert_reports_refusal(&s, out, "Permission denied");
 }
 
 /// Makes `socket(AF_UNIX)` fail with EPERM in `cmd` and everything it starts, like a sandbox does.
@@ -139,11 +141,23 @@ fn block_unix_sockets(cmd: &mut std::process::Command) {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_core_still_starts_over_loopback_where_unix_sockets_are_blocked() {
+fn blocked_unix_sockets_start_a_core_over_loopback_unless_one_is_running() {
     let s = Session::new();
-    let mut cmd = s.cmd();
-    block_unix_sockets(cmd.args(["--json", "ls"]));
-    let out = cmd.output().unwrap();
+    let blocked_ls = || {
+        let mut cmd = s.cmd();
+        block_unix_sockets(cmd.args(["--json", "ls"]));
+        cmd.output().unwrap()
+    };
+
+    // A socket file left by a core that is gone must not stop the start.
+    std::fs::create_dir_all(s.socket().parent().unwrap()).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(s.socket()).unwrap());
+    let out = blocked_ls();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     parse_tcp_endpoint(&s.socket());
+    s.json(&["server", "stop"]);
+
+    // A core outside the sandbox listens on a Unix socket.
+    s.json(&["ls"]);
+    assert_reports_refusal(&s, blocked_ls(), "Operation not permitted");
 }

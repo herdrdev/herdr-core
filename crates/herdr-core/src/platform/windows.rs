@@ -369,7 +369,11 @@ pub fn status_may_start_core() -> bool {
     false
 }
 
-pub fn connect_error(_path: &Path, error: &io::Error, existing_only: bool) -> Option<crate::rpc::RpcError> {
+pub fn connect_error(
+    _paths: &crate::paths::Paths,
+    error: &io::Error,
+    existing_only: bool,
+) -> Option<crate::rpc::RpcError> {
     if error.kind() == io::ErrorKind::PermissionDenied {
         Some(crate::rpc::RpcError::new(
             "unavailable",

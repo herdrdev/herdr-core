@@ -86,7 +86,7 @@ fn connect_starting(paths: &Paths, explicit: bool) -> Result<Stream, RpcError> {
     match platform::connect(&paths.socket) {
         Ok(stream) => return Ok(stream),
         Err(e) => {
-            if let Some(error) = platform::connect_error(&paths.socket, &e, false) {
+            if let Some(error) = platform::connect_error(paths, &e, false) {
                 return Err(error);
             }
         }
@@ -156,7 +156,7 @@ pub(crate) fn connect_if_listening(paths: &Paths) -> Result<Option<Stream>, RpcE
 }
 
 fn existing_connect_error(paths: &Paths, err: io::Error) -> RpcError {
-    platform::connect_error(&paths.socket, &err, true).unwrap_or_else(|| unavailable(err.to_string()))
+    platform::connect_error(paths, &err, true).unwrap_or_else(|| unavailable(err.to_string()))
 }
 
 /// This session's core runs, but on a socket this env doesn't point at.
