@@ -120,6 +120,31 @@ pub fn connect(path: &Path) -> io::Result<Stream> {
     std::os::unix::net::UnixStream::connect(path).map(Stream::Unix)
 }
 
+/// The system refused the connection, e.g. in a sandbox. Where AF_UNIX is blocked that happens
+/// with no core too, and one can still start over TCP: a free or missing core.lock shows there is none.
+pub fn connect_error(
+    paths: &crate::paths::Paths,
+    error: &io::Error,
+    _existing_only: bool,
+) -> Option<crate::rpc::RpcError> {
+    // Our own complaints about an endpoint file carry no OS error.
+    let refused = error.raw_os_error().is_some()
+        && tcp::should_fallback(error)
+        && !matches!(paths.socket.try_exists(), Ok(false));
+    let no_core = || match std::fs::File::open(paths.state.join("core.lock")) {
+        // Shared: NFS refuses an exclusive lock on a file opened for reading.
+        Ok(lock) => unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0 },
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    };
+    (refused && !no_core()).then(|| {
+        crate::rpc::RpcError::new(
+            "unavailable",
+            format!("this process may not connect to the core at {}: {error}", paths.socket.display()),
+            "a sandbox may be blocking it; run hc outside the sandbox, or let it use that socket",
+        )
+    })
+}
+
 fn fallback_error(unix_err: io::Error, tcp_err: io::Error) -> io::Error {
     io::Error::new(unix_err.kind(), format!("{unix_err}; loopback TCP fallback failed: {tcp_err}"))
 }
