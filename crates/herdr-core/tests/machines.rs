@@ -492,6 +492,21 @@ fn a_login_banner_does_not_get_in_the_way() {
 }
 
 #[test]
+fn a_startup_file_ending_in_failure_does_not_fail_the_login() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    let (_, ssh) = fake_ssh(&s, &[("rohan", &rohan)]);
+    // A bare `exit` returns the status of the startup file's last command.
+    let wrapper = executable(&s, &format!("#!/bin/sh\n[ \"$2\" = exit ] && exit 1\nexec {ssh} \"$@\"\n"));
+    s.env.push(("HC_SSH".into(), wrapper));
+    let t = run(&s, &["sh", "-c", &format!("{BIN} machine add rohan; echo added-$?; sleep 100")]);
+    wait_until("interactive add finished", || text(&s, &t).contains("added-"));
+    let screen = text(&s, &t);
+    assert!(screen.contains("added-0"), "{screen}");
+    assert_eq!(s.json(&["machine", "ls"])["machines"][0]["name"], "rohan");
+}
+
+#[test]
 fn adding_says_what_went_wrong_and_saves_nothing() {
     let rohan = Session::new();
     let mut s = Session::new();
