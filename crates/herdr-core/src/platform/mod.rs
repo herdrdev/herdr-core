@@ -126,10 +126,18 @@ pub(crate) fn dump_login_environment() -> Option<i32> {
     None
 }
 
+#[cfg(any(windows, test))]
+fn windows_remote_input(key: &str) -> bool {
+    !key.starts_with('=') && !SSH_LOGIN.iter().any(|name| key.eq_ignore_ascii_case(name))
+}
+
 /// Build the new core's environment. Return whether it replaces the launcher's environment.
 pub(crate) fn core_environment(cmd: &mut std::process::Command, state: &std::path::Path, implicit: bool) -> bool {
+    let remote = implicit
+        && std::env::var(crate::sweep::VAR).as_deref() == Ok(crate::machines::REMOTE_SCOPE)
+        && std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("connect"));
     #[cfg(unix)]
-    if let Some(env) = unix_login::environment(cmd.get_program(), state, implicit) {
+    if let Some(env) = unix_login::environment(cmd.get_program(), state, implicit, remote) {
         if !implicit {
             for (key, _) in std::env::vars_os() {
                 if !env.contains_key(&key) {
@@ -141,7 +149,11 @@ pub(crate) fn core_environment(cmd: &mut std::process::Command, state: &std::pat
     }
     #[cfg(windows)]
     if implicit {
-        let mut env = std::collections::BTreeMap::new();
+        let mut env = if remote {
+            utf8_vars().filter(|(key, _)| windows_remote_input(key)).collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
         if let Err(error) = windows_env::refresh(&mut env) {
             use std::io::Write;
             if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(state.join("core.log")) {

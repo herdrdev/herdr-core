@@ -108,6 +108,81 @@ fn ssh_start_loads_login_exports_once_and_keeps_them_across_restart() {
 }
 
 #[test]
+fn a_machine_connection_keeps_remote_settings_and_loads_login_exports() {
+    let remote = ssh_session("export LOGIN_TEST=profile COLLISION=profile\n");
+    let mut client = Session::new();
+    client.env.push(("TOOL_SESSION".into(), "local".into()));
+    let via = format!(
+        "env -i HOME={root} XDG_RUNTIME_DIR={root}/run XDG_STATE_HOME={root}/state XDG_CONFIG_HOME={root}/config \
+         SHELL=/bin/bash PATH={bin}:/usr/bin:/bin HTTP_PROXY=http://proxy MCP_GATEWAY_URL=gateway GH_TOKEN=fake \
+         COLLISION=connection sh -c",
+        root = remote.root.display(),
+        bin = remote.bin.parent().unwrap().display(),
+    );
+    client.json(&["machine", "add", "--via", &via, "--name", "box", "--session", "test", "--temp"]);
+    for args in [
+        &["run", "--on", "box", "--", "/bin/bash", "-lc", "env"][..],
+        &["run", "--on", "box", "--", "/usr/bin/env"],
+        &["exec", "--on", "box", "--", "/usr/bin/env"],
+    ] {
+        let out = client.hc(args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let env = String::from_utf8(out.stdout).unwrap();
+        for expected in [
+            "HTTP_PROXY=http://proxy",
+            "MCP_GATEWAY_URL=gateway",
+            "GH_TOKEN=fake",
+            "LOGIN_TEST=profile",
+            "COLLISION=profile",
+        ] {
+            assert!(env.lines().any(|line| line == expected), "{args:?} missing {expected}");
+        }
+        assert!(!env.contains("TOOL_SESSION=local"));
+    }
+}
+
+#[test]
+fn remote_login_preserves_a_path_already_set_up_by_the_profile() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for guarded in [true, false] {
+        let mut s = Session::new();
+        let shell = s.root.join("login-shell");
+        std::fs::write(&shell, "#!/bin/sh\n[ -n \"$GUARD\" ] || export PATH=/tool:$PATH\nshift\nexec /bin/sh \"$@\"\n")
+            .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        s.env.extend([
+            ("SHELL".into(), shell.to_str().unwrap().into()),
+            ("HC_SCOPE".into(), "remote-connect".into()),
+            ("PATH".into(), "/tool:/usr/bin:/bin".into()),
+        ]);
+        if guarded {
+            s.env.push(("GUARD".into(), "1".into()));
+        }
+        let out = s.hc(&["connect"]);
+        assert!(out.status.success(), "{out:?}");
+        let out = s.hc(&["exec", "--", "/usr/bin/printenv", "PATH"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "/tool:/usr/bin:/bin");
+    }
+}
+
+#[test]
+fn local_commands_and_app_connections_in_an_ssh_shell_do_not_inherit_agent_settings() {
+    for command in ["ls", "connect"] {
+        let mut s = ssh_session("export LOGIN_TEST=profile\n");
+        s.env.extend([("TOOL_SESSION".into(), "agent".into()), ("CHILD_SESSION".into(), "1".into())]);
+        let out = s.hc(&[command]);
+        assert!(out.status.success(), "{out:?}");
+        let out = s.hc(&["run", "--", "/usr/bin/env"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let env = String::from_utf8(out.stdout).unwrap();
+        assert!(env.lines().any(|line| line == "LOGIN_TEST=profile"));
+        assert!(!env.contains("TOOL_SESSION=") && !env.contains("CHILD_SESSION="));
+    }
+}
+
+#[test]
 fn local_autostart_uses_login_exports_and_keeps_caller_tools_after_the_login_path() {
     use std::os::unix::fs::PermissionsExt;
 
