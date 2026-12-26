@@ -179,6 +179,9 @@ fn blocked_unix_sockets_start_a_core_over_loopback_unless_one_is_running() {
     s.json(&["server", "stop"]);
 
     // The files a core that is gone leaves behind must not stop the start.
+    let lock = std::fs::File::open(state.join("core.lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0); // The stopped core may still hold it.
+    drop(lock);
     drop(std::os::unix::net::UnixListener::bind(s.socket()).unwrap());
     starts_over_loopback();
 }
