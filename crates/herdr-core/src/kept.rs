@@ -137,7 +137,7 @@ impl Core {
             let spawn = proto::Spawn { argv, env, cwd, cols: t.cols, rows: t.rows };
             let identity = t.identity.clone();
             if !restore_screen {
-                let _ = std::fs::remove_file(self.snapshot_path(id));
+                self.screen_files.forget(id);
             }
             // A retry after a failed spawn keeps the screen the first try built.
             let mut screen = st.screens.remove(&id).filter(|_| restore_screen).unwrap_or_else(|| {

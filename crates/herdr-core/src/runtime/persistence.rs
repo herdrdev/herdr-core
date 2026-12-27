@@ -1,4 +1,5 @@
 //! Ordered registry persistence, without disk IO on the core state lock.
+use super::screen_files::ScreenFiles;
 use crate::paths::write_atomic;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -30,8 +31,11 @@ struct Completion {
 }
 
 impl RegistryWriter {
-    pub fn new(path: PathBuf) -> io::Result<Self> {
-        Self::start(move |bytes| write_atomic(&path, bytes))
+    pub fn new(path: PathBuf, screens: Arc<ScreenFiles>) -> io::Result<Self> {
+        Self::start(move |bytes| {
+            screens.write();
+            write_atomic(&path, bytes)
+        })
     }
 
     pub(super) fn start(mut write: impl FnMut(&[u8]) -> io::Result<()> + Send + 'static) -> io::Result<Self> {
@@ -151,7 +155,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("hc-writer-{}", crate::platform::random_hex()));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("terminals.json");
-        let writer = RegistryWriter::new(path.clone()).unwrap();
+        let writer = RegistryWriter::new(path.clone(), Arc::new(ScreenFiles::new(root.clone()))).unwrap();
         writer.save(b"first".to_vec());
         writer.save(b"last".to_vec());
         writer.flush().await.unwrap();
