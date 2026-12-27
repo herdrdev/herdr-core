@@ -166,16 +166,19 @@ pub fn procargs(pid: i32) -> Option<(Vec<String>, Vec<u8>)> {
 }
 
 fn shell_root(root: &Foreground) -> bool {
+    // During exec, /proc can still give us a shell name but no command line.
+    let Some((argv0, args)) = root.argv.split_first() else {
+        return false;
+    };
     // Command and script wrappers can share their foreground group with a live agent.
-    if root.argv.iter().skip(1).any(|arg| {
+    if args.iter().any(|arg| {
         (!arg.starts_with('-') && !arg.starts_with('+'))
             || matches!(arg.split('=').next(), Some("--command" | "--commands"))
             || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c'))
     }) {
         return false;
     }
-    let program =
-        if root.name.is_empty() { root.argv.first().map(String::as_str).unwrap_or_default() } else { &root.name };
+    let program = if root.name.is_empty() { argv0 } else { &root.name };
     let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let lower = name.to_ascii_lowercase();
     let base = lower.strip_suffix(".exe").unwrap_or(&lower);
@@ -298,6 +301,12 @@ mod tests {
         ] {
             assert_eq!(reported_directory(report, "host"), None, "{report}");
         }
+    }
+
+    #[test]
+    fn a_shell_name_without_a_command_line_is_not_a_prompt() {
+        let root = Foreground { pid: 1, name: "sh".into(), argv: vec![], cwd: "/".into() };
+        assert!(!shell_root(&root));
     }
 
     #[test]
