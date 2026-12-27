@@ -388,7 +388,10 @@ impl Core {
             now.extend(st.gates.entry(id).or_default().viewer(&waited, false));
             from = end;
         }
-        now.extend(st.gates.entry(id).or_default().viewer_from(&bytes[from..], !automatic, viewer));
+        let turn = st.reg.terminals.get(&id).map_or(0, |t| t.turn);
+        let gate = st.gates.entry(id).or_default();
+        now.extend(gate.viewer_from(&bytes[from..], !automatic, viewer));
+        gate.note_submit(turn);
         if let Some(link) = st.link(id) {
             link.input(id, &now);
         }

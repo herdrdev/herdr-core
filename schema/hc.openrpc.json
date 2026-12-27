@@ -411,13 +411,6 @@
         ],
         "type": "object"
       },
-      "IdleOrWorking": {
-        "enum": [
-          "idle",
-          "working"
-        ],
-        "type": "string"
-      },
       "InitialSize": {
         "properties": {
           "cols": {
@@ -1572,6 +1565,10 @@
           "rows"
         ],
         "type": "object"
+      },
+      "SendIf": {
+        "description": "`idle`, `working`, `rest:N` (idle or done after turn N, nothing submitted since) or\n`error:N` (failed at turn N, nothing submitted since). The last two are checked again before Enter.",
+        "type": "string"
       },
       "SendResult": {
         "properties": {
@@ -3803,19 +3800,19 @@
           }
         },
         {
-          "description": "Only type if the status is exactly this.",
+          "description": "Only type if the status is this: `idle`, `working`, or for one turn only, `rest:N` (idle or done\nafter turn N) or `error:N`. For a turn, nothing may have been submitted in it yet.",
           "name": "if",
           "required": false,
           "schema": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/IdleOrWorking"
+                "$ref": "#/components/schemas/SendIf"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "Only type if the status is exactly this."
+            "description": "Only type if the status is this: `idle`, `working`, or for one turn only, `rest:N` (idle or done\nafter turn N) or `error:N`. For a turn, nothing may have been submitted in it yet."
           }
         },
         {

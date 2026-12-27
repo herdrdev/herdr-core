@@ -267,7 +267,10 @@ impl StitchGuard {
     fn cleanup(&self) -> (Vec<u8>, u64) {
         let mut st = self.core.lock();
         st.stitching.remove(&self.id);
-        let held = st.gates.entry(self.id).or_default().set_busy(false);
+        let turn = st.reg.terminals.get(&self.id).map_or(0, |t| t.turn);
+        let gate = st.gates.entry(self.id).or_default();
+        let held = gate.set_busy(false);
+        gate.note_submit(turn);
         if let Some(link) = st.link(self.id) {
             link.input(self.id, &held);
         }

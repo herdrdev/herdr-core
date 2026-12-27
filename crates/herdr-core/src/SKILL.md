@@ -55,6 +55,10 @@ children start agents unless you say so. Codex needs `--no-daemon`.
 If a launch says the task was not sent, read the terminal first (a trust
 dialog may be open), fix that, then send the task. Don't blindly resend.
 
+Someone else may answer the same agent first. `hc send --if rest:N` (N is
+`turn` in `hc get`) goes in only while it still rests after turn N and
+nothing was submitted since; `--if error:N` is the same for a failed turn.
+
 ## Wait well
 
 - `hc wait --children all`: until none of your children is working.

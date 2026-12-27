@@ -136,11 +136,48 @@ pub fn word<T: clap::ValueEnum>(v: &T) -> String {
     v.to_possible_value().map(|p| p.get_name().to_string()).unwrap_or_default()
 }
 
-#[derive(Clone, Copy, PartialEq, Debug, clap::ValueEnum, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum IdleOrWorking {
+/// `idle`, `working`, `rest:N` (idle or done after turn N, nothing submitted since) or
+/// `error:N` (failed at turn N, nothing submitted since). The last two are checked again before Enter.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+#[schemars(with = "String")]
+pub enum SendIf {
     Idle,
     Working,
+    Rest(u64),
+    Error(u64),
+}
+
+impl std::str::FromStr for SendIf {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let turn = |n: &str| n.parse::<u64>().map_err(|_| format!("expected a turn number, got {n:?}"));
+        match (s, s.split_once(':')) {
+            ("idle", _) => Ok(Self::Idle),
+            ("working", _) => Ok(Self::Working),
+            (_, Some(("rest", n))) => turn(n).map(Self::Rest),
+            (_, Some(("error", n))) => turn(n).map(Self::Error),
+            _ => Err(format!("expected idle, working, rest:TURN or error:TURN, got {s:?}")),
+        }
+    }
+}
+
+impl TryFrom<String> for SendIf {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        s.parse()
+    }
+}
+
+impl From<SendIf> for String {
+    fn from(w: SendIf) -> Self {
+        match w {
+            SendIf::Idle => "idle".into(),
+            SendIf::Working => "working".into(),
+            SendIf::Rest(n) => format!("rest:{n}"),
+            SendIf::Error(n) => format!("error:{n}"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, clap::ValueEnum, Serialize, Deserialize, JsonSchema)]
@@ -581,10 +618,11 @@ pub struct SendParams {
     #[arg(long)]
     #[serde(default)]
     pub force: bool,
-    /// Only type if the status is exactly this.
+    /// Only type if the status is this: `idle`, `working`, or for one turn only, `rest:N` (idle or done
+    /// after turn N) or `error:N`. For a turn, nothing may have been submitted in it yet.
     #[arg(long = "if", value_name = "STATUS")]
     #[serde(rename = "if")]
-    pub only_if: Option<IdleOrWorking>,
+    pub only_if: Option<SendIf>,
     /// Then wait for the turn this send started.
     #[arg(long)]
     #[serde(default)]
