@@ -3,6 +3,7 @@
 
 pub mod chain;
 pub(crate) mod client;
+mod dispatch;
 mod invites;
 mod join;
 mod links;
@@ -384,8 +385,7 @@ pub(super) fn format_scope(scope: &chain::Scope, local: &store::LocalNetwork, st
     }
 }
 
-fn disambiguate_machine_name(base: String, key: EndpointId, own_name: &str, taken: &BTreeSet<String>) -> String {
-    let collides = |c: &str| c == own_name || taken.contains(c);
+fn disambiguate_machine_name(base: String, key: EndpointId, collides: impl Fn(&str) -> bool) -> String {
     if !collides(&base) {
         return base;
     }
@@ -396,8 +396,12 @@ fn disambiguate_machine_name(base: String, key: EndpointId, own_name: &str, take
             return tagged;
         }
     }
-    let short8 = hex[..8].to_string();
-    if !collides(&short8) { short8 } else { hex[..12].to_string() }
+    for len in (8..hex.len()).step_by(4) {
+        if !collides(&hex[..len]) {
+            return hex[..len].to_owned();
+        }
+    }
+    hex
 }
 
 pub(super) fn migrate_machine_id(st: &mut crate::runtime::State, old_id: &str, new_id: &str) {
@@ -531,13 +535,18 @@ impl Network {
             let target = format!("{TARGET}{key}");
             let expected_id = learned.map(|c| c.id.clone()).unwrap_or_else(|| target.clone());
             let expected_host = learned.map(|c| c.name.clone()).unwrap_or_default();
-            let name = disambiguate_machine_name(
-                view.local.display_name_for(&view.state, key),
-                key,
-                &core.info.name,
-                &taken_names,
-            );
+            let name = disambiguate_machine_name(view.local.display_name_for(&view.state, key), key, |n| {
+                n == core.info.name
+                    || n == core.info.id
+                    || taken_names.contains(n)
+                    || st.peers.iter().any(|(other, p)| {
+                        *other != expected_id
+                            && (other == n || p.name == n)
+                            && crate::remote::ssh_peer_claims(&st, other)
+                    })
+            });
             taken_names.insert(name.clone());
+            crate::remote::assign_peer_name(core, &mut st, &expected_id, &name);
 
             if let Some(pos) = st.machines.iter().position(|m| m.target == target) {
                 let (old_name, old_id) = (st.machines[pos].name.clone(), st.machines[pos].id.clone());
@@ -687,7 +696,7 @@ impl Network {
                 ));
             }
         };
-        let peer = self.keep(conn, true).map_err(|e| unavailable(e.to_string()))?;
+        let mut peer = self.keep(conn, true).map_err(|e| unavailable(e.to_string()))?;
         let peer_err = |e: &dyn std::fmt::Display| {
             links::close_reason_text(&peer.conn)
                 .map_or_else(|| unavailable(e.to_string()), |r| RpcError::new("unreachable", r, "hc machine ls"))
@@ -716,17 +725,21 @@ impl Network {
             let peer_info: crate::api::CoreInfo = serde_json::from_value(reply["result"]["core"].clone())
                 .map_err(|_| unavailable("network peer hello missing core identity".into()))?;
             self.bind_peer_core(core, key, &peer_info).map_err(unavailable)?;
+
             Ok((tx, output, reply["result"].clone()))
         };
         match tokio::time::timeout(Duration::from_secs(5), result).await {
-            Ok(Ok((tx, output, hello))) => Ok(Dialed {
-                child: None,
-                stdin: Box::new(tx),
-                stdout: output,
-                stderr: None,
-                hello,
-                network: Some(peer),
-            }),
+            Ok(Ok((tx, output, hello))) => {
+                peer.session = stream_session(&hello);
+                Ok(Dialed {
+                    child: None,
+                    stdin: Box::new(tx),
+                    stdout: output,
+                    stderr: None,
+                    hello,
+                    network: Some(peer),
+                })
+            }
             failure => {
                 peer.finish();
                 match failure {
@@ -777,6 +790,16 @@ pub(super) fn mirror_client_for(mode: &store::NetworkMode) -> io::Result<client:
     }
 }
 
+fn stream_session(hello: &Value) -> Option<String> {
+    if !crate::stream::supports(hello) {
+        return None;
+    }
+    hello["stream_session"]
+        .as_str()
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,11 +820,12 @@ mod tests {
         let hex = key.to_string();
         let taken = BTreeSet::from(["sshbox".to_string(), "both".to_string(), format!("both~{}", &hex[..4])]);
 
-        assert_eq!(disambiguate_machine_name("dev".into(), key, "laptop", &taken), "dev");
-        assert_eq!(disambiguate_machine_name("laptop".into(), key, "laptop", &taken), format!("laptop~{}", &hex[..4]));
-        assert_eq!(disambiguate_machine_name("sshbox".into(), key, "laptop", &taken), format!("sshbox~{}", &hex[..4]));
-        assert_eq!(disambiguate_machine_name("both".into(), key, "laptop", &taken), hex[..8]);
-        assert_eq!(disambiguate_machine_name(format!("both~{}", &hex[..4]), key, "laptop", &taken), hex[..8]);
+        let collides = |n: &str| n == "laptop" || taken.contains(n);
+        assert_eq!(disambiguate_machine_name("dev".into(), key, collides), "dev");
+        assert_eq!(disambiguate_machine_name("laptop".into(), key, collides), format!("laptop~{}", &hex[..4]));
+        assert_eq!(disambiguate_machine_name("sshbox".into(), key, collides), format!("sshbox~{}", &hex[..4]));
+        assert_eq!(disambiguate_machine_name("both".into(), key, collides), hex[..8]);
+        assert_eq!(disambiguate_machine_name(format!("both~{}", &hex[..4]), key, collides), hex[..8]);
     }
 
     #[test]
@@ -843,5 +867,33 @@ mod tests {
             ca_sha256: None,
         };
         assert_eq!(relay_endpoints_for(&self_hosted, &state), state.relays);
+    }
+
+    #[test]
+    fn stream_session_requires_feature_and_valid_session() {
+        let valid = "a".repeat(32);
+        assert_eq!(
+            stream_session(&serde_json::json!({
+                "features": ["network_stream_v1"],
+                "stream_session": valid,
+            })),
+            Some(valid.clone())
+        );
+        assert_eq!(stream_session(&serde_json::json!({"stream_session": valid})), None);
+        assert_eq!(stream_session(&serde_json::json!({"features": ["network_stream_v1"]})), None);
+        assert_eq!(
+            stream_session(&serde_json::json!({
+                "features": ["network_stream_v1"],
+                "stream_session": "too-short",
+            })),
+            None
+        );
+        assert_eq!(
+            stream_session(&serde_json::json!({
+                "features": ["network_stream_v1"],
+                "stream_session": "g".repeat(32),
+            })),
+            None
+        );
     }
 }

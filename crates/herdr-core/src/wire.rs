@@ -119,6 +119,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
 #[derive(Default)]
 pub struct Conn {
     pub(crate) network: bool,
+    pub(crate) peer_id: std::sync::OnceLock<String>,
     outbox: std::sync::Mutex<Outbox>,
     pub wake: tokio::sync::Notify,
     /// It fell too far behind (`MAX_CONTROL`): the connection must end.

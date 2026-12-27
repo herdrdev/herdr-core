@@ -187,6 +187,9 @@ pub struct HelloParams {
 
 #[derive(Serialize, JsonSchema)]
 pub struct HelloResult {
+    /// Only on a verified network control line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_session: Option<String>,
     pub generation: u32,
     pub version: String,
     pub core: CoreInfo,
@@ -725,6 +728,33 @@ pub struct PutPieceParams {
 pub struct PutPieceResult {
     /// Bytes received so far.
     pub bytes: usize,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StreamCheck {
+    pub on: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StreamOpen {
+    pub on: String,
+    /// tcp (port) or exec (argv or shell line, optional cwd).
+    pub kind: String,
+    pub port: Option<std::num::NonZeroU16>,
+    pub argv: Option<Vec<String>>,
+    pub line: Option<String>,
+    pub cwd: Option<String>,
+    /// Pin a previously checked control session.
+    pub session: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct StreamReady {
+    pub ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

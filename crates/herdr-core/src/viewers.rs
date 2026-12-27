@@ -191,16 +191,18 @@ impl Core {
         self.resume_output(st, id, bytes, crate::runtime::now_ms());
         st.last_output.insert(id, Instant::now());
         *st.output_seq.entry(id).or_default() += 1;
-        if let Some(t) = st.reg.terminals.get_mut(&id) {
+        let mut terminal = st.reg.terminals.get_mut(&id);
+        if let Some(t) = &mut terminal {
             t.printed += bytes.iter().filter(|b| **b == b'\n').count() as u64;
         }
         // While a read scrolls the app, its frames are ours alone: viewers get one repaint after.
         let scrolling = st.stitching.contains(&id);
-        let instance = st.reg.terminals.get(&id).and_then(|t| t.holder.clone());
+        let instance = terminal.as_ref().and_then(|t| t.holder.as_ref());
         let State { screens, relays, viewers, holders, output_watch, gates, .. } = st;
-        let holder = holders.iter().find(|l| Some(&l.instance) == instance.as_ref());
+        let holder = holders.iter().find(|l| Some(&l.instance) == instance);
         let Some(screen) = screens.get_mut(&id) else { return };
         let relay = relays.entry(id).or_default();
+        relay.win32_input = terminal.as_ref().is_some_and(|t| t.win32_input);
         let mut recovery_formats = [false; 2];
         for viewer in viewers.get(&id).into_iter().flatten().filter(|v| v.recovering) {
             recovery_formats[viewer.paint_slot()] = true;
@@ -210,7 +212,6 @@ impl Core {
         } else {
             (relay.feed(screen, bytes), None)
         };
-        let win32_input = relay.win32_input.take();
         if let Some(watchers) = output_watch.get_mut(&id).filter(|_| !scrolling) {
             watchers.retain(|w| w.send(out.clone()).is_ok());
         }
@@ -229,10 +230,8 @@ impl Core {
         let title = screen.take_title_changed().then(|| screen.title());
         let full_screen = screen.alt_screen();
         // Before any repaint below, so it carries the mode this output just set.
-        if let Some(on) = win32_input
-            && let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.win32_input != on)
-        {
-            t.win32_input = on;
+        if let Some(t) = terminal.filter(|t| t.win32_input != relay.win32_input) {
+            t.win32_input = relay.win32_input;
             self.save(st);
         }
         let recovered = recovered.map_or([None, None], |(at, paints)| {
@@ -290,7 +289,7 @@ impl Core {
 
     /// Applies 7501 reports and tells subscribers what changed.
     pub fn report_status(&self, st: &mut State, id: u32, reports: &[ghostty_vt::StatusReport]) {
-        let word = |st: &State| st.reg.terminals[&id].status.as_ref().map(|s| s.state.clone());
+        let word = |st: &State| crate::status::state(&st.reg.terminals[&id]).map(String::from);
         let mut word_changed = false;
         for r in reports {
             let was = word(st);
@@ -308,6 +307,7 @@ impl Core {
         let t = st.reg.terminals.get_mut(&id).expect("reported terminal");
         let first_task_finished = t.first_task_turn.is_some_and(|turn| {
             t.turn > turn
+                || change.stuck
                 || (change.root_report
                     && t.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "done" | "blocked" | "error")))
         });

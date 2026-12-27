@@ -773,6 +773,27 @@ fn the_picker_takes_text_and_enter_in_one_read() {
 }
 
 #[test]
+fn hc_attach_reports_mode_2048_once_even_if_the_outer_terminal_replies() {
+    let s = Session::new();
+    let got = s.root.join("got");
+    let probe = format!("stty raw -echo; printf '\\033[?2048hready'; cat > {}", got.display());
+    let inner = run(&s, &["sh", "-c", &probe]);
+    wait_until("subscribed", || text(&s, &inner).contains("ready"));
+    let attach = after_go(&s, &format!("exec {} attach {inner}", s.bin.display()));
+    let outer = run(&s, &["sh", "-c", &attach]);
+    let mut v = Viewer::attach(&s, &outer, 90, 25, json!({}));
+    go(&s);
+    v.shows("ready");
+    let received = || std::fs::read(&got).unwrap_or_default();
+    wait_until("core reported the new grid", || received().ends_with(b"t"));
+    let report = received();
+    assert!(report.starts_with(b"\x1b[48;25;90;"));
+    v.typed(b"\x1b[48;25;90;450;810tx");
+    wait_until("typed", || received().ends_with(b"x"));
+    assert_eq!(received(), [report.as_slice(), b"x"].concat());
+}
+
+#[test]
 fn hc_attach_relays_both_ways_and_detaches_on_ctrl_backslash() {
     let s = Session::new();
     let inner = run(&s, &["sh", "-c", "echo inner-ready; while read l; do echo inner-got-$l; done"]);

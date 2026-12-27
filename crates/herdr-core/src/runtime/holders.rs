@@ -260,6 +260,7 @@ impl Core {
                 if exact { h.saved_offset.saturating_sub(h.raw_offset).min(tail.len() as u64) as usize } else { 0 };
             // Through a relay, like live output, so requests the screen doesn't keep are seen.
             let mut relay = Relay::default();
+            relay.win32_input = st.reg.terminals[&id].win32_input;
             relay.feed(&mut screen, &tail[replay_from..]);
             relay.flush(&mut screen);
             // After a handover the tail is new output nobody answered yet; after a
@@ -271,9 +272,7 @@ impl Core {
             let reports = screen.take_status_reports();
             let rec = st.reg.terminals.get_mut(&id).expect("live id");
             rec.title = screen.title();
-            if let Some(on) = relay.win32_input {
-                rec.win32_input = on;
-            }
+            rec.win32_input = relay.win32_input;
             st.screens.insert(id, screen);
             st.relays.remove(&id); // half a sequence from the old link must not prefix the new
             rec.pid = Some(h.pid);

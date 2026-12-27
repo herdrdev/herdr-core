@@ -109,6 +109,16 @@ hc exec --on vps git status             # short command, exact output
 hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
 ```
 
+### Herdr Network streams
+
+On a Herdr Network machine, `hc stream --on box -- cat` pipes binary stdin
+and stdout, with stderr separate and the remote exit code. Use `--cwd`
+before the command to change its working directory. Ctrl-C ends the process tree.
+`hc forward box 8080:80` listens on 127.0.0.1:8080 and connects each client
+to port 80 on box's loopback (IPv4 first, then IPv6). A single port uses
+the same number on both ends. It runs until Ctrl-C or the network line ends.
+Both commands require updated Cores on both ends and do not use SSH.
+
 ## Clean up and stay safe
 
 - Kill and remove only terminals you started, once you have their results.

@@ -23,7 +23,7 @@ fn parent_id(t: &Terminal) -> Option<u32> {
 }
 
 fn says(t: &Terminal, word: &str) -> bool {
-    t.is_live() && t.status.as_ref().is_some_and(|s| s.state == word)
+    t.is_live() && crate::status::state(t) == Some(word)
 }
 
 fn blocked(t: &Terminal) -> bool {
@@ -113,7 +113,7 @@ fn fit_tail_lines(lines: &[String], budget: usize) -> Vec<&str> {
 /// its parent calls it (`rohan/t7` from another machine). `last`: the last
 /// lines of a plain program that ended, shown before where to read more.
 fn note(t: &Terminal, address: &str, last: &[String], max_bytes: Option<usize>) -> String {
-    let status = t.status.as_ref();
+    let status = crate::status::active(t);
     let (what, look) = if blocked(t) {
         let kind = status.and_then(|s| s.kind.as_deref()).unwrap_or("waiting");
         (format!("is blocked ({kind})"), "See")
@@ -169,7 +169,10 @@ impl Core {
         }
         match (parent_id(t), &t.parent) {
             (Some(p), _) if t.notify => drop(self.jobs.send(Job::Notes(p))),
-            (None, Some(afar)) if t.notify => drop(self.jobs.send(Job::NotesAfar(afar.clone()))),
+            (None, Some(afar)) if t.notify => {
+                let parent = afar.clone();
+                drop(self.jobs.send(Job::NotesAfar(crate::remote::stable_address(st, &parent))));
+            }
             _ => {}
         }
     }
@@ -177,9 +180,10 @@ impl Core {
     /// The caller looked at `id`; if it is the parent, that news is seen.
     pub fn saw(&self, caller: Option<&str>, id: u32) {
         let mut st = self.lock();
+        let caller = caller.map(|c| crate::remote::display_address(&st, c));
         if let Some(t) = st.reg.terminals.get_mut(&id)
             && caller.is_some()
-            && t.parent.as_deref() == caller
+            && t.parent == caller
             && t.seen < t.news
         {
             t.seen = t.news;
@@ -203,6 +207,7 @@ impl Core {
         if let Some(afar) = from.filter(|f| f.rsplit_once('/').is_some_and(|(_, local)| parse_id(local).is_some()))
             && target.is_some_and(|t| t.status.is_some())
         {
+            let afar = crate::remote::display_address(&st, afar);
             return format!("<hc from=\"{afar}\">{text}</hc>");
         }
         match sender.filter(|s| s.reported && target.is_some_and(|t| t.reported)) {
@@ -217,13 +222,13 @@ impl Core {
     /// Children of `parent` that are stuck or gone with news it hasn't seen,
     /// been told, or isn't already waiting for.
     fn unseen(&self, st: &State, address: &str) -> Vec<u32> {
-        let address = address.to_string();
+        let key = crate::remote::stable_address(st, address);
         st.reg
             .terminals
             .values()
-            .filter(|t| t.parent.as_deref() == Some(address.as_str()) && t.notify)
+            .filter(|t| t.parent.as_deref() == Some(address) && t.notify)
             .filter(|t| t.news > t.seen.max(t.noted) && (stuck(t) || !t.is_live()))
-            .filter(|t| !st.waited_removals.contains(&t.id()) && !st.waiting.contains_key(&(address.clone(), t.id())))
+            .filter(|t| !st.waited_removals.contains(&t.id()) && !st.waiting.contains_key(&(key.clone(), t.id())))
             .map(Terminal::id)
             .collect()
     }
@@ -240,6 +245,7 @@ impl Core {
                 }
                 Job::NotesAfar(parent) => {
                     let mut st = self.lock();
+                    let parent = crate::remote::display_address(&st, &parent);
                     let Some((called, network)) = crate::remote::called_there(&st, &parent) else { continue };
                     let kids = self.unseen(&st, &parent);
                     if kids.is_empty() {

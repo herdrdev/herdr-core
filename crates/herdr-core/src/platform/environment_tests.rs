@@ -78,6 +78,15 @@ fn a_fresh_ssh_environment_uses_normal_service_filtering_but_direct_keeps_its_se
     }
 }
 
+#[test]
+fn windows_remote_inputs_exclude_ssh_login_marks_regardless_of_case() {
+    for key in ["SSH_CONNECTION", "ssh_client", "Ssh_Tty", "=C:"] {
+        assert!(!super::windows_remote_input(key), "{key}");
+    }
+    assert!(super::windows_remote_input("SSH_AUTH_SOCK"));
+    assert!(super::windows_remote_input("GH_TOKEN"));
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_path_keys_are_matched_without_case() {

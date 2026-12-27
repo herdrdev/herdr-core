@@ -39,6 +39,8 @@ Machines
                               (--via 'fly ssh console -a x --pty=false -C')
 
 No terminal
+  stream --on m <cmd>         pipe bytes through a Herdr Network command
+  forward m <port|here:there> forward a loopback port over Herdr Network
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code
                               (-i: feed it what is piped in)
   file read|write|edit [--on m] <path>
@@ -211,6 +213,22 @@ Options:
       --on <MACHINE>  On another machine (see `hc machine ls`)
       --cwd <CWD>     Where a relative path starts (default: where hc runs; through the API, the core's; with --on, that machine's home)
   -h, --help          Print help
+```
+
+## hc forward
+
+```text
+Forward a local loopback port to a Herdr Network machine
+
+Usage: hc forward [OPTIONS] <MACHINE> <PORT|LOCAL:REMOTE>
+
+Arguments:
+  <MACHINE>            Herdr Network machine serving the remote port
+  <PORT|LOCAL:REMOTE>  One port for both ends, or separate local and remote ports
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
 ```
 
 ## hc get
@@ -613,6 +631,23 @@ Usage: hc server stop [OPTIONS]
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
+```
+
+## hc stream
+
+```text
+Stream binary stdin, stdout and stderr through Herdr Network
+
+Usage: hc stream [OPTIONS] --on <MACHINE> <ARGV>...
+
+Arguments:
+  <ARGV>...  Program and arguments, or one quoted shell line
+
+Options:
+      --json          JSON output even in a terminal
+      --on <MACHINE>  Herdr Network machine to run on
+      --cwd <CWD>     Directory on that machine (defaults to its home)
+  -h, --help          Print help
 ```
 
 ## hc templates

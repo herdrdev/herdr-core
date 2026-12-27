@@ -27,7 +27,10 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
             p.env.insert(pager.into(), "cat".into());
         }
     }
-    let (started, removal) = start(core, p, template).await?;
+    let (mut started, removal) = start(core, p, template).await?;
+    if started.parent.as_ref().is_some_and(|p| p.contains('/')) && from_afar(core) {
+        started.parent = caller.clone();
+    }
     let id = started.id();
     let first_message = match first.filter(|text| !text.is_empty()) {
         Some(text) => Some(core.first_message(id, quiet_ready, &text, caller.as_deref()).await),
@@ -164,7 +167,7 @@ async fn start<'a>(
         let new = NewTerminal {
             template,
             die_with_parent: parent.is_some() && !p.outlive_parent,
-            parent,
+            parent: parent.map(|p| crate::remote::display_address(&st, &p)),
             notify: !p.no_notify,
             rm: p.rm,
             keep: p.keep,
