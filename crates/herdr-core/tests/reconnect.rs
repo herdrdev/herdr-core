@@ -113,6 +113,26 @@ fn alive(pid: u32) -> bool {
 }
 
 #[test]
+fn eof_from_a_live_holder_keeps_the_same_program_and_terminal() {
+    let s = Session::new();
+    let t = common::run(&s, &["--keep", "sh", "-c", "while read line; do echo reply-$line; done"]);
+    let pid = common::get(&s, &t)["pid"].as_u64().unwrap() as u32;
+    let fault = Fault::new(&s, false);
+    s.json(&["server", "restart"]);
+
+    // Half-close only the proxy's connection to the core. The holder still owns the PTY.
+    fault.streams.lock().unwrap()[0].shutdown(std::net::Shutdown::Write).unwrap();
+    common::wait_until("a second connection through the proxy", || fault.streams.lock().unwrap().len() >= 4);
+    common::wait_until("holder reattached", || !s.json(&["server", "status"])["holder"].is_null());
+    assert_eq!(common::get(&s, &t)["pid"], pid);
+    s.json(&["send", &t, "hello"]);
+    common::wait_until("a reply from the original program", || common::text(&s, &t).contains("reply-hello"));
+    assert!(alive(pid));
+    s.json(&["server", "stop"]);
+    assert!(!alive(pid));
+}
+
+#[test]
 fn reconnect_completes_a_launch_whose_acknowledgement_was_lost() {
     let mut s = Session::new();
     s.env.push(("HC_SPAWN_MS".into(), "2000".into()));
