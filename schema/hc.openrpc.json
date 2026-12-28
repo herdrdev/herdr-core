@@ -3828,11 +3828,11 @@
           }
         },
         {
-          "description": "Pasted, then submitted with Enter.",
+          "description": "Pasted, then submitted with Enter (argument only, never stdin; `-` is rejected when stdin is not a terminal).",
           "name": "text",
           "required": true,
           "schema": {
-            "description": "Pasted, then submitted with Enter.",
+            "description": "Pasted, then submitted with Enter (argument only, never stdin; `-` is rejected when stdin is not a terminal).",
             "type": "string"
           }
         },

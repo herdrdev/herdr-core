@@ -166,6 +166,20 @@ fn every_api_method_has_a_command_or_is_api_only() {
 }
 
 #[test]
+fn send_refuses_dash_when_stdin_is_not_a_terminal() {
+    let err = check_send_text("-", false).unwrap_err();
+    assert_eq!(err.kind, "usage");
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.message.contains("stdin"), "{}", err.message);
+    assert!(err.hint.contains("$(cat file)") && err.hint.contains("xargs -0"), "{}", err.hint);
+
+    assert!(check_send_text("-", true).is_ok());
+    assert!(check_send_text("hello", false).is_ok());
+    assert!(check_send_text("-flag", false).is_ok());
+    assert!(check_send_text("--", false).is_ok());
+}
+
+#[test]
 fn a_command_line_becomes_the_api_request() {
     let Cmd::Send(p) = parsed(&["send", "t3", "hi there", "--if", "idle", "--wait", "--timeout", "2.5"]) else {
         panic!()
