@@ -522,17 +522,8 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
         ));
     };
     let id = resolve(core, &p.terminal)?;
-    if p.caller.as_deref().and_then(crate::terminals::parse_id) == Some(id) {
-        return Err(RpcError::new(
-            "refused",
-            format!(
-                "{} is the terminal you are in: attached to itself, it would show its own output forever",
-                crate::terminals::address(id)
-            ),
-            "attach from another terminal",
-        ));
-    }
     let req = crate::viewers::AttachRequest {
+        caller: p.caller.as_deref().and_then(crate::terminals::parse_id),
         observe: p.observe,
         resize_notifications: p.resize_notifications,
         size_control: p.size_control,
