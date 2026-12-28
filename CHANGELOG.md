@@ -1,5 +1,23 @@
 # herdr-core changelog
 
+## [0.1.23] - 2026-12-01
+
+### New
+- **Kept terminals bring their program back.** A program that tells the terminal how to resume it (OSC 7577; pi does) starts again in its folder after a reboot, a crash or a core stop, instead of leaving a bare shell. (#429, #433)
+- `hc ls` can print a table: `hc ls --format table`. (#363, thanks @archit15singh)
+
+### Fixed
+- **Terminals no longer inherit the environment of whatever started the core.** Before, a core started from a Claude Code session or another tool passed that program's variables (like `CLAUDE_CODE_*`) to every terminal. Now a stopped core always starts from your login environment. On Windows, terminals get the user and system environment. (#86, herdr-app#1329)
+- **When terminals end unexpectedly, the core now says so in core.log**, with which holder went away and how many terminals it took. Before, nothing was logged.
+- Closing a terminal no longer leaves a full-screen program frozen in the background. (#387, thanks @L1meSn0w)
+- If the core crashes right after a restart, the terminal's screen from before the restart is no longer lost. (#329, thanks @lmlinux)
+- Watching a terminal that prints a lot of colored text no longer drops output. (#403, thanks @devsunb)
+- `hc send` no longer waits 60 seconds after a program's reply to the terminal was mistaken for typing. (#374, thanks @jchen0824)
+- A terminal shown in several windows answers an image query once, not once per window.
+- When a machine's line drops, the reconnect notice no longer pushes the screen into scrollback. (#356, thanks @archit15singh)
+- Subscriptions report the same status time as `hc get` for terminals on other machines. (#350, thanks @archit15singh)
+- Terminals report the bundled Ghostty version in `TERM_PROGRAM_VERSION`.
+
 ## [0.1.22] - 2026-11-22
 
 ### New

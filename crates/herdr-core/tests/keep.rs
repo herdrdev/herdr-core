@@ -435,9 +435,9 @@ fn shows_what_was_left(setting: Option<bool>, lose: impl Fn(&Session, &serde_jso
     let s = Session::new();
     let config = s.root.join("config/herdr-core/config.toml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    if let Some(setting) = setting {
-        std::fs::write(&config, format!("restore_screen = {setting}\n")).unwrap();
-    }
+    let shell = "shell = ['/bin/sh']\n";
+    let restore = setting.map_or_else(String::new, |setting| format!("restore_screen = {setting}\n"));
+    std::fs::write(&config, format!("{shell}{restore}")).unwrap();
     let t = run(&s, &["--keep", "sh", "-c", "printf 'left-on-screen\\n'; exec sleep 100"]);
     wait_until("output", || text(&s, &t).contains("left-on-screen"));
     let old = get(&s, &t)["pid"].as_i64().unwrap();
@@ -456,7 +456,7 @@ fn shows_what_was_left(setting: Option<bool>, lose: impl Fn(&Session, &serde_jso
         assert_eq!(text.matches("this is a new shell").count(), 1, "{text:?}");
     } else {
         assert!(!text.contains("left-on-screen") && !text.contains("this is a new shell"), "{text:?}");
-        std::fs::write(&config, "restore_screen = true\n").unwrap();
+        std::fs::write(&config, format!("{shell}restore_screen = true\n")).unwrap();
         let status = s.json(&["server", "status"]);
         let old = get(&s, &t)["pid"].as_i64().unwrap();
         unsafe {
@@ -477,7 +477,7 @@ fn a_saved_screen_comes_back_once_not_after_a_later_loss_that_saved_nothing() {
     let s = Session::new();
     let config = s.root.join("config/herdr-core/config.toml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(&config, "restore_screen = true\n").unwrap();
+    std::fs::write(&config, "shell = ['/bin/sh']\nrestore_screen = true\n").unwrap();
     let t = run(&s, &["--keep", "sh", "-c", "printf 'before-the-update\\n'; exec sleep 100"]);
     wait_until("output", || text(&s, &t).contains("before-the-update"));
     // An update hands the screen to the next core, which reads it.

@@ -210,11 +210,14 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
 
     let (cols, rows) = window_size();
     let caller = crate::client::terminal_id();
-    let params = json!({"terminal": terminal, "observe": observe, "history": history, "cols": cols, "rows": rows, "display": facts, "caller": caller});
+    let params = json!({
+        "terminal": terminal, "observe": observe, "history": history, "caller": caller,
+        "cols": cols, "rows": rows, "display": facts, "size_control": !observe
+    });
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "terminal.attach", "params": params});
     send(0, wire::DATA, req.to_string().as_bytes());
     let mut early_frames = Vec::new();
-    let channel = loop {
+    let (channel, size_control) = loop {
         let (ch, kind, payload) =
             read_frame(&mut reader).ok_or_else(|| lost(std::io::ErrorKind::UnexpectedEof.into()))?;
         if ch == 0 && kind == wire::DATA {
@@ -222,7 +225,8 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
             if let Some(err) = reply.get("error") {
                 return Err(RpcError::from_json(err));
             }
-            break reply["result"]["channel"].as_u64().unwrap_or(0) as u32;
+            let result = &reply["result"];
+            break (result["channel"].as_u64().unwrap_or(0) as u32, result["size_control"] == true);
         }
         early_frames.push((ch, kind, payload));
     };
@@ -285,7 +289,9 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
         // Replies are ours even when late: a Windows console answers DA1 at
         // once but passes the rest on to the real terminal.
         let (rest, finished) = take_replies(&input, &mut facts);
-        input = rest;
+        // DATA counts as typing. Only forward the outer terminal's mode 2048
+        // replies when the core didn't agree to report geometry itself.
+        input = if size_control && rest.contains(&0x1b) { crate::relay::without_resize_reports(&rest) } else { rest };
         if asking.is_some_and(|since| finished || since.elapsed() > Duration::from_millis(500)) {
             asking = None;
         }

@@ -13,7 +13,7 @@ pub(super) fn status(t: &Value) -> (String, &'static str) {
         };
         return (word, HOLLOW);
     }
-    let Some(word) = t["status"]["state"].as_str() else { return ("running".into(), HOLLOW) };
+    let Some(word) = crate::status::event_state(t) else { return ("running".into(), HOLLOW) };
     let dot = match word {
         "working" => "\x1b[33m\u{25cf}\x1b[39m",
         "blocked" | "error" => "\x1b[31m\u{25cf}\x1b[39m",
@@ -148,7 +148,7 @@ pub(super) fn short(t: &Value) -> Value {
     let keep = ["address", "name", "template", "parent", "state", "turn", "exit_code", "signal", "reason", "cwd"];
     let mut out: serde_json::Map<String, Value> =
         keep.iter().filter_map(|k| t.get(*k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone()))).collect();
-    if let Some(word) = t["status"]["state"].as_str() {
+    if let Some(word) = crate::status::event_state(t) {
         out.insert("status".into(), word.into());
     }
     // What and where, as a person's ls shows them: agents find each other this way.
@@ -189,7 +189,7 @@ pub(super) fn describe_wait(r: &Value) -> String {
 
 pub(super) fn summary(t: &Value) -> String {
     match t["state"].as_str() {
-        Some("live") => match t["status"]["state"].as_str() {
+        Some("live") => match crate::status::event_state(t) {
             Some(word) => format!("live, {word} (turn {})", t["turn"]),
             None => "live".into(),
         },
@@ -251,7 +251,10 @@ pub(super) fn line_state(m: &Value) -> String {
                 m["name"].as_str().unwrap_or("?")
             )
         }
-        Some("needs_update") => format!("needs an hc update: hc machine update {}", m["name"].as_str().unwrap_or("?")),
+        Some("needs_update") => {
+            let hint = crate::machines::update_hint(m["name"].as_str().unwrap_or("?"), m["network"] == true);
+            format!("needs an hc update: {hint}")
+        }
         Some(state) => format!("{state}{}{why}", since.unwrap_or_default()),
         None => "?".into(),
     }
@@ -302,4 +305,47 @@ pub(super) fn exec_out(r: &Value) -> ! {
     };
     let _ = err.flush();
     std::process::exit(code)
+}
+
+pub(super) struct RenderedQr {
+    pub text: String,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+/// Renders a QR code using Unicode half-block characters so two rows fit per
+/// terminal line, with a 2-module quiet zone and black-on-bright-white ANSI
+/// cells so phone cameras scan reliably on both dark and light terminal themes.
+pub(super) fn render_qr(data: &str) -> Option<RenderedQr> {
+    let code = qrcode::QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::L).ok()?;
+    let width = code.width();
+    let margin = 2;
+    let total = width + 2 * margin;
+    let dark = |x: usize, y: usize| -> bool {
+        x >= margin
+            && y >= margin
+            && x < margin + width
+            && y < margin + width
+            && code[(x - margin, y - margin)] == qrcode::Color::Dark
+    };
+    let mut lines = Vec::with_capacity(total.div_ceil(2));
+    for y in (0..total).step_by(2) {
+        let mut line = String::with_capacity(total * 3 + 16);
+        line.push_str("\x1b[30;107m");
+        for x in 0..total {
+            let top = dark(x, y);
+            let bot = y + 1 < total && dark(x, y + 1);
+            let ch = match (top, bot) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            };
+            line.push(ch);
+        }
+        line.push_str("\x1b[0m");
+        lines.push(line);
+    }
+    let rows = lines.len();
+    Some(RenderedQr { text: lines.join("\n"), cols: total, rows })
 }

@@ -20,6 +20,7 @@ pub struct Relayed {
 
 /// Why an opted-in stream was refused: a hop on the way lost resize support.
 pub(super) const RESIZE_LOST: &str = "resize notifications lost";
+pub(super) const SIZE_CONTROL_LOST: &str = "size control lost";
 
 /// Viewers left waiting by a dropped line to `m` get their terminal back.
 pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
@@ -28,21 +29,24 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
         .relayed
         .iter()
         .filter(|(_, r)| r.machine == m.id && !Arc::ptr_eq(&r.line, &line))
-        .map(|(k, r)| (*k, r.active_at))
+        .map(|(k, r)| (*k, r.active_at, r.params["size_control"] == true))
         .collect();
-    // Resumed viewers tie there; the last attached wins unless another viewer stayed active.
-    waiting.sort_by_key(|(_, active_at)| *active_at);
-    for (key @ (_, here), was_active_at) in waiting {
+    // Resume the most recent negotiated viewer first so it can reclaim a matching vacant grid.
+    // Keep the opposite ordering for legacy peers that used the last resumed viewer.
+    waiting.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| if a.2 { b.1.cmp(&a.1) } else { a.1.cmp(&b.1) }));
+    for (key @ (_, here), was_active_at, _) in waiting {
         let Some(r) = core.lock().relayed.get(&key).cloned() else { continue };
         // The screen is painted again; the viewer already has its history.
         let mut params = r.params.clone();
         params["history"] = 0.into();
         params["resumed"] = true.into();
-        negotiate_resize(&line, &mut params);
+        negotiate_size(&line, &mut params);
         let deadline = deadline_for(&core, "terminal.attach", &params);
-        let sink = ((r.conn.clone(), here), r.params["resize_notifications"] == true);
+        let required = ["size_control", "resize_notifications"].into_iter().find(|key| r.params[*key] == true);
+        let sink = ((r.conn.clone(), here), required);
         let reply = line.call_into(&m.name, "terminal.attach", params, Some(sink), deadline).await;
         let lost_resize = matches!(&reply, Err(e) if e.message == RESIZE_LOST);
+        let lost_size_control = matches!(&reply, Err(e) if e.message == SIZE_CONTROL_LOST);
         let mut st = core.lock();
         // Gone meanwhile (the viewer detached): nothing to resume.
         let Some(current) = st.relayed.get(&key).filter(|v| Arc::ptr_eq(&v.line, &r.line)) else {
@@ -76,27 +80,30 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
                 current.line = line.clone();
                 current.there = there;
                 current.terminal = terminal;
-                current.size_pending =
+                let changed_size =
                     current.params["cols"] != r.params["cols"] || current.params["rows"] != r.params["rows"];
-                // A resize also claims size control. Replay only missed activity,
-                // and leave a newer viewer on the same terminal in control.
+                let size_control = current.params["size_control"] == true;
+                current.size_pending = !size_control && changed_size;
+                if current.params["display"] != r.params["display"] || size_control && changed_size {
+                    let mut facts = current.params["display"].clone();
+                    if size_control && changed_size {
+                        facts["size"] = json!({"cols": current.params["cols"], "rows": current.params["rows"]});
+                    }
+                    let _ = line.frames.send(wire::encode(there, wire::FACTS, facts.to_string().as_bytes()));
+                }
+                // Only missed human activity can claim a negotiated stream.
                 if !newer && (missed || current.size_pending) {
                     resend_size(current);
                     current.size_pending = false;
-                }
-                if current.params["display"] != r.params["display"] {
-                    let _ = line.frames.send(wire::encode(
-                        there,
-                        wire::FACTS,
-                        current.params["display"].to_string().as_bytes(),
-                    ));
                 }
             }
             None => {
                 st.relayed.remove(&key);
                 // A downgraded path must not deliver paints sized for the old
                 // contract; any other failure still hands over what arrived.
-                if lost_resize {
+                if lost_size_control {
+                    r.conn.with(|out| out.close(here, br#"{"reason":"size_control_lost"}"#));
+                } else if lost_resize {
                     r.conn.with(|out| out.close(here, b""));
                 } else {
                     r.conn.with(|out| out.finish(here, b""));
@@ -124,9 +131,11 @@ pub(super) fn automatic_input(line: &Line, reply: &Value) -> bool {
     line.features.iter().any(|f| f == "automatic_input") && reply["automatic_input"] == true
 }
 
-pub(super) fn negotiate_resize(line: &Line, params: &mut Value) {
-    if params["resize_notifications"] == true && !line.features.iter().any(|f| f == "resize_notifications") {
-        params["resize_notifications"] = false.into();
+pub(super) fn negotiate_size(line: &Line, params: &mut Value) {
+    for feature in ["size_control", "resize_notifications"] {
+        if params[feature] == true && !line.features.iter().any(|f| f == feature) {
+            params[feature] = false.into();
+        }
     }
 }
 
@@ -134,13 +143,11 @@ pub(super) fn negotiate_resize(line: &Line, params: &mut Value) {
 /// relayed to a new channel on this connection, both ways.
 pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Value) -> Result<Value, RpcError> {
     let line = line(core, m).await?;
-    negotiate_resize(&line, &mut params);
+    negotiate_size(&line, &mut params);
     let here = conn.new_channel();
     conn.with(|out| out.open_paused(here));
     let deadline = deadline_for(core, "terminal.attach", &params);
-    match line
-        .call_into(&m.name, "terminal.attach", params.clone(), Some(((conn.clone(), here), false)), deadline)
-        .await
+    match line.call_into(&m.name, "terminal.attach", params.clone(), Some(((conn.clone(), here), None)), deadline).await
     {
         Ok(mut r) => {
             let there = r["channel"].as_u64().unwrap_or_default() as u32;
@@ -149,6 +156,9 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
                 && r["resize_notifications"] == true;
             r["resize_notifications"] = enabled.into();
             params["resize_notifications"] = enabled.into();
+            let size_control = params["size_control"] == true && r["size_control"] == true;
+            r["size_control"] = size_control.into();
+            params["size_control"] = size_control.into();
             let automatic_input = automatic_input(&line, &r);
             r["automatic_input"] = automatic_input.into();
             let viewer = Relayed {
@@ -185,26 +195,51 @@ pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u
         return false;
     }
     let mut st = core.lock();
-    let Some(r) = st.relayed.get_mut(&(conn_key(conn), here)) else { return false };
-    let resize = kind == wire::RESIZE && payload.len() == 4;
+    let key = (conn_key(conn), here);
+    if kind == wire::CLOSE {
+        let Some(r) = st.relayed.remove(&key) else { return false };
+        lock(&r.line.streams).remove(&r.there);
+        let _ = r.line.frames.send(wire::encode(r.there, wire::CLOSE, b""));
+        conn.with(|out| out.close(here, b""));
+        return true;
+    }
+    let Some(r) = st.relayed.get_mut(&key) else { return false };
+    let resize = match (kind, payload) {
+        (wire::RESIZE, &[c0, c1, r0, r1]) => Some((u16::from_le_bytes([c0, c1]), u16::from_le_bytes([r0, r1]))),
+        _ => None,
+    }
+    .filter(|&(cols, rows)| cols > 0 && rows > 0);
     if r.params["observe"] != true
-        && (kind == wire::DATA || resize || (kind == wire::FOCUS && payload.first() == Some(&1)))
+        && (kind == wire::DATA && !payload.is_empty()
+            || resize.is_some()
+            || (kind == wire::FOCUS && payload.first() == Some(&1)))
     {
         r.active_at = Instant::now();
-        if r.size_pending && !resize {
+        if r.size_pending && resize.is_none() {
             resend_size(r);
             r.size_pending = false;
         }
     }
     // What a reattach after a dropped line brings back.
-    if resize {
-        r.params["cols"] = u16::from_le_bytes([payload[0], payload[1]]).into();
-        r.params["rows"] = u16::from_le_bytes([payload[2], payload[3]]).into();
+    if let Some((cols, rows)) = resize {
+        r.params["cols"] = cols.into();
+        r.params["rows"] = rows.into();
         r.size_pending = false;
     } else if kind == wire::FACTS
-        && let Ok(display) = serde_json::from_slice::<Value>(payload)
+        && let Ok(mut facts) = serde_json::from_slice::<serde_json::Map<String, Value>>(payload)
     {
-        r.params["display"] = display;
+        if r.params["size_control"] == true
+            && let Some(size) =
+                facts.remove("size").and_then(|size| serde_json::from_value::<crate::holder_proto::Size>(size).ok())
+            && size.cols > 0
+            && size.rows > 0
+        {
+            r.params["cols"] = size.cols.into();
+            r.params["rows"] = size.rows.into();
+        }
+        for (name, value) in facts.into_iter().filter(|(name, value)| name != "size" && !value.is_null()) {
+            r.params["display"][name] = value;
+        }
     }
     // Read here: our stream to the viewer may send more, and so may the one there to us.
     if kind == wire::CREDIT && payload.len() == 4 {

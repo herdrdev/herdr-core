@@ -40,7 +40,7 @@ const SYSTEM_PATH: &str = if cfg!(target_os = "macos") {
 
 type Environment = BTreeMap<OsString, OsString>;
 
-pub(super) fn environment(exe: &OsStr, state: &Path, implicit: bool) -> Option<Environment> {
+pub(super) fn environment(exe: &OsStr, state: &Path, implicit: bool, remote: bool) -> Option<Environment> {
     let caller: Environment = std::env::vars_os().collect();
     let ssh = super::SSH_LOGIN.iter().any(|key| caller.contains_key(OsStr::new(key)));
     if !implicit && (!cfg!(target_os = "linux") || !ssh || caller.contains_key(OsStr::new(crate::sweep::RUNTIME))) {
@@ -89,8 +89,14 @@ pub(super) fn environment(exe: &OsStr, state: &Path, implicit: bool) -> Option<E
             clean.entry("LOGNAME".into()).or_insert(name);
             clean.entry("SHELL".into()).or_insert(shell);
         }
-        clean.insert("PATH".into(), SYSTEM_PATH.into());
         clean.insert("TMPDIR".into(), platform_temp());
+        if remote {
+            clean.extend(caller.clone());
+            clean.remove(OsStr::new(crate::sweep::VAR));
+        }
+        if clean.get(OsStr::new("PATH")).is_none_or(|path| path.is_empty()) {
+            clean.insert("PATH".into(), SYSTEM_PATH.into());
+        }
         clean
     } else {
         caller.clone()
@@ -137,10 +143,15 @@ pub(super) fn environment(exe: &OsStr, state: &Path, implicit: bool) -> Option<E
         vars.remove(OsStr::new("LANG"));
     }
     if implicit {
-        let mut path: Vec<_> =
-            std::env::split_paths(vars.get(OsStr::new("PATH")).map_or(OsStr::new(SYSTEM_PATH), OsString::as_os_str))
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .collect();
+        let mut path = Vec::new();
+        if let Some(login_path) = vars.get(OsStr::new("PATH")) {
+            for directory in std::env::split_paths(login_path).filter(|dir| !dir.as_os_str().is_empty()) {
+                // A remote profile may prepend a directory already in the connection's PATH.
+                if !remote || !path.contains(&directory) {
+                    path.push(directory);
+                }
+            }
+        }
         if path.is_empty() {
             path.extend(std::env::split_paths(SYSTEM_PATH));
         }

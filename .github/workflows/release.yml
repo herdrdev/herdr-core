@@ -68,6 +68,9 @@ jobs:
           [ "$want" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $want"; exit 1; }
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p herdr-core
+        env:
+          CC_x86_64_unknown_linux_musl: ${{ github.workspace }}/scripts/zig-cc-cross.sh
+          CC_aarch64_unknown_linux_musl: ${{ github.workspace }}/scripts/zig-cc-cross.sh
       - name: Assemble macOS bundle
         if: runner.os == 'macOS'
         run: sh scripts/mac-bundle target/${{ matrix.target }}/release/herdr-core 'target/${{ matrix.target }}/release/Herdr Core.app'

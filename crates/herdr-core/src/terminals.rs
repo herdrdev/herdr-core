@@ -50,6 +50,9 @@ pub struct Terminal {
     pub screen: String,
     pub cols: u16,
     pub rows: u16,
+    /// A launch size or viewer has set the grid at least once.
+    #[serde(default = "default_true")]
+    pub(crate) sized: bool,
     /// Which terminal the program believes it runs in (TERM_PROGRAM and
     /// version), fixed at start; XTVERSION answers with it.
     #[serde(default)]
@@ -238,6 +241,7 @@ pub struct NewTerminal {
     pub cwd: String,
     pub cols: u16,
     pub rows: u16,
+    pub sized: bool,
     pub identity: String,
 }
 
@@ -288,6 +292,7 @@ impl Registry {
                 screen: "exact".into(),
                 cols: new.cols,
                 rows: new.rows,
+                sized: new.sized,
                 identity: new.identity,
                 status: None,
                 status_ms: None,
@@ -423,6 +428,7 @@ impl Registry {
 
 /// The core's own bookkeeping in the record: saved with it, never shown.
 const PRIVATE: &[&str] = &[
+    "sized",
     "first_task_turn",
     "news",
     "seen",
@@ -480,6 +486,10 @@ fn retain_ms() -> u64 {
     std::env::var("HC_RETAIN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(RETAIN_MS)
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
@@ -494,6 +504,20 @@ fn check_label_key(key: &str) -> Result<(), RpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizing_survives_registry_reload_and_defaults_to_sticky_for_old_records() {
+        let mut reg = Registry::default();
+        let id = reg.create(new(None), 0).unwrap();
+        let mut saved = serde_json::to_value(&reg.terminals[&id]).unwrap();
+        assert_eq!(saved["sized"], false);
+        let restored: Terminal = serde_json::from_value(saved.clone()).unwrap();
+        assert!(!restored.sized);
+        saved.as_object_mut().unwrap().remove("sized");
+        let upgraded: Terminal = serde_json::from_value(saved).unwrap();
+        assert!(upgraded.sized);
+        assert!(serde_json::to_value(Public(upgraded)).unwrap().get("sized").is_none());
+    }
 
     fn new(name: Option<&str>) -> NewTerminal {
         NewTerminal { name: name.map(Into::into), argv: vec!["true".into()], cwd: "/".into(), ..Default::default() }

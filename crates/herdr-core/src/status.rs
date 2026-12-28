@@ -69,6 +69,25 @@ pub struct Change {
     pub stuck: bool,
 }
 
+/// The terminal's active status record: the root record if present, otherwise a
+/// blocked child record (e.g. a startup trust dialog before the main session reports).
+pub fn active(t: &Terminal) -> Option<&Status> {
+    t.status.as_ref().or_else(|| t.records.values().find(|s| s.state == "blocked"))
+}
+
+/// Effective status word from a terminal: root if present, else `"blocked"` if any
+/// child record is blocked, else `None`.
+pub fn state(t: &Terminal) -> Option<&str> {
+    active(t).map(|s| s.state.as_str())
+}
+
+/// Effective status word from a `status` event's `data` payload.
+pub fn event_state(data: &serde_json::Value) -> Option<&str> {
+    data["status"]["state"]
+        .as_str()
+        .or_else(|| data["records"].as_object()?.values().find_map(|s| s["state"].as_str().filter(|w| *w == "blocked")))
+}
+
 fn working(t: &Terminal) -> bool {
     t.status.as_ref().is_some_and(|s| s.state == "working")
 }
@@ -82,11 +101,11 @@ fn end_turn(t: &mut Terminal, was_working: bool) -> bool {
 }
 
 fn stuck(t: &Terminal) -> Option<&str> {
-    t.status.as_ref().map(|s| s.state.as_str()).filter(|w| *w == "blocked" || *w == "error")
+    state(t).filter(|w| *w == "blocked" || *w == "error")
 }
 
 fn word(t: &Terminal) -> Option<String> {
-    t.status.as_ref().map(|s| s.state.clone())
+    state(t).map(String::from)
 }
 
 fn stamp(t: &mut Terminal, was: Option<String>) {
@@ -244,5 +263,40 @@ mod tests {
         assert_eq!(screen.take_status_reports(), vec![sent]);
         assert_eq!(base64(b"Apply?"), "QXBwbHk/");
         assert_eq!(base64(b"ab"), "YWI=");
+    }
+
+    #[test]
+    fn a_blocked_child_counts_only_when_root_is_absent() {
+        let mut t = terminal();
+        let mut trust = report("blocked", "startup/trust");
+        trust.kind = Some("permission");
+
+        let c = apply(&mut t, &trust);
+        assert!(c.stuck && !c.root_report && !c.turn_ended);
+        assert_eq!(state(&t), Some("blocked"));
+        assert_eq!(active(&t).and_then(|s| s.kind.as_deref()), Some("permission"));
+        assert!(!apply(&mut t, &trust).stuck, "stuck fires once");
+
+        // A child error never makes a rootless terminal stuck.
+        let mut t2 = terminal();
+        assert!(!apply(&mut t2, &report("error", "sub")).stuck);
+        assert_eq!(state(&t2), None);
+
+        // Once root reports, root wins over child records and child changes never end turns.
+        apply(&mut t, &report("working", ""));
+        assert_eq!(state(&t), Some("working"));
+        let c = apply(&mut t, &report("blocked", "sub"));
+        assert!(!c.stuck && !c.turn_ended);
+        assert_eq!(state(&t), Some("working"));
+        assert_eq!(t.turn, 0);
+
+        assert_eq!(
+            event_state(&serde_json::json!({"status": null, "records": {"startup/trust": {"state": "blocked"}}})),
+            Some("blocked")
+        );
+        assert_eq!(
+            event_state(&serde_json::json!({"status": {"state": "working"}, "records": {"sub": {"state": "blocked"}}})),
+            Some("working")
+        );
     }
 }

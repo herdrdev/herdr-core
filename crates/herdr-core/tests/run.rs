@@ -123,6 +123,35 @@ fn a_quick_command_returns_its_output_and_exit_code_and_leaves_no_note() {
 }
 
 #[test]
+fn a_waited_run_with_rm_returns_output_and_exit_before_removing_the_terminal() {
+    let s = Session::new();
+    let (code, out) = hc(&s, &["run", "--rm", "sh", "-c", "echo finished; exit 7"]);
+    assert_eq!(code, 7, "{out:?}");
+    assert_eq!(out.trim(), "finished\n[hc] t1 exited (exit 7)");
+    assert!(!s.hc(&["get", "t1"]).status.success());
+}
+
+#[test]
+fn restart_removes_a_saved_finished_rm_terminal() {
+    let s = Session::new();
+    s.json(&["run", "echo finished"]);
+    s.json(&["server", "stop"]);
+
+    // A core that exited before returning a waited run's result can leave this record behind.
+    let state = s.root.join("state/herdr-core/test");
+    let path = state.join("terminals.json");
+    let snapshot = state.join("screens/t1.snap");
+    let mut registry: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(snapshot.is_file());
+    registry["terminals"]["1"]["rm"] = true.into();
+    std::fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
+
+    s.json(&["server", "restart"]);
+    assert_eq!(s.err(&["get", "t1"]).1["error"]["kind"], "not_found");
+    assert!(!snapshot.exists());
+}
+
+#[test]
 fn pagers_never_hold_a_run_and_huge_output_keeps_its_tail() {
     let s = Session::new();
     let repo = s.root.join("repo");

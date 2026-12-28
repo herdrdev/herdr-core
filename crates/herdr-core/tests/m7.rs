@@ -25,6 +25,85 @@ fn wait_children(s: &Session, parent: &str, mode: &str, timeout: &str) -> Value 
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+#[test]
+fn disconnected_children_wait_leaves_messages_for_the_next_wait() {
+    use std::io::{BufRead, Write};
+    use std::net::Shutdown;
+
+    let s = session();
+    let parent = s.json(&["run", "--bg", "sh", "-c", r"printf '\033]7501;state=working\033\\'; sleep 100"]);
+    let parent = parent["address"].as_str().unwrap();
+    let child = s.json(&["run", "--bg", "--parent", parent, "sleep", "100"]);
+    let child = child["address"].as_str().unwrap();
+    wait_until("parent working", || s.json(&["get", parent])["status"]["state"] == "working");
+
+    let request = |timeout: f64| {
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "terminal.wait",
+            "params": {"caller": parent, "children": "any", "timeout": timeout},
+        })
+    };
+    let mut abandoned = s.connect();
+    writeln!(abandoned.writer, "{}", request(30.0)).unwrap();
+    abandoned.writer.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let mut reply = String::new();
+    let err = abandoned.reader.read_line(&mut reply).unwrap_err();
+    assert!(matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+    drop(abandoned);
+
+    let sent =
+        s.cmd().env("HC_TERMINAL_ID", child).args(["--json", "send", parent, "still listening?"]).output().unwrap();
+    assert!(sent.status.success(), "{sent:?}");
+    assert_eq!(serde_json::from_slice::<Value>(&sent.stdout).unwrap()["status"], "working");
+
+    let mut waiting = s.connect();
+    writeln!(waiting.writer, "{}", request(1.0)).unwrap();
+    waiting.writer.shutdown(Shutdown::Write).unwrap();
+    waiting.reader.read_line(&mut reply).unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["result"]["reason"], "message", "{reply}");
+    assert_eq!(reply["result"]["from"], child, "{reply}");
+}
+
+#[test]
+fn disconnected_send_wait_delivers_input_and_leaves_the_next_message() {
+    let s = session();
+    let parent = run(&s, &["sh", "-c", r"printf '\033]7501;state=working\033\\'; sleep 100"]);
+    let child = s.json(&[
+        "run",
+        "--bg",
+        "--parent",
+        &parent,
+        "sh",
+        "-c",
+        r#"stty -echo; printf '\033]7501;state=idle\033\\'; IFS= read -r line
+        printf '\033]7501;state=working\033\\got:%s\n' "$line"; sleep 100"#,
+    ]);
+    let child = child["address"].as_str().unwrap();
+    wait_until("child ready", || get(&s, child)["status"]["state"] == "idle");
+
+    let mut sender = s
+        .cmd()
+        .env("HC_TERMINAL_ID", &parent)
+        .args(["send", "--wait", "--timeout", "30", child, "delivered-proof"])
+        .spawn()
+        .unwrap();
+    wait_until("child read the input and started working", || {
+        let output = text(&s, child);
+        output.contains("got:") && output.contains("delivered-proof") && get(&s, child)["status"]["state"] == "working"
+    });
+    assert!(sender.try_wait().unwrap().is_none());
+    sender.kill().unwrap();
+    sender.wait().unwrap();
+
+    let sent = s.cmd().env("HC_TERMINAL_ID", child).args(["send", &parent, "still listening?"]).output().unwrap();
+    assert!(sent.status.success(), "{sent:?}");
+    assert_eq!(serde_json::from_slice::<Value>(&sent.stdout).unwrap()["status"], "working");
+    let result = wait_children(&s, &parent, "any", "1");
+    assert_eq!(result["reason"], "message", "{result}");
+    assert_eq!(result["from"], child, "{result}");
+}
+
 fn template(s: &Session, name: &str, body: &str) {
     let dir = s.root.join("config/herdr-core/templates");
     std::fs::create_dir_all(&dir).unwrap();
@@ -205,7 +284,8 @@ command: sh -c 'stty -echo; printf "\033]7501;state=idle\033\\"; read -r task; w
         if mode == "any" {
             s.json(&["server", "restart"]);
             let r = wait_children(&s, &parent, "any", "0.1");
-            assert_eq!(r["reason"], "timeout", "completion news must only be emitted once: {r}");
+            assert_eq!(r["reason"], "children", "nothing is working: {r}");
+            assert_eq!(r["children"], serde_json::json!([]), "completion news must only be emitted once: {r}");
         }
     }
 }
@@ -435,4 +515,33 @@ fn a_template_can_override_how_messages_are_submitted() {
     let (code, err) = s.err(&["run", "--bg", "nosuch-template-or-program"]);
     assert_eq!((code, err["error"]["kind"].as_str()), (1, Some("spawn_failed")));
     let _: Value = s.json(&["templates"]);
+}
+
+#[test]
+fn a_template_does_not_paste_into_a_blocked_startup_dialog() {
+    let s = session();
+    let parent = run(
+        &s,
+        &[
+            "sh",
+            "-c",
+            r#"stty -echo; printf '\033]7501;state=idle\033\\'; while read -r l; do echo "parent-got:$l"; done"#,
+        ],
+    );
+    wait_until("parent idle", || s.json(&["get", &parent])["status"]["state"] == "idle");
+
+    template(
+        &s,
+        "codex-trust",
+        "---\ncommand: sh -c 'stty -echo; printf \"\\033]7501;state=blocked:app=codex:kind=permission:id=startup/trust\\033\\\\\"; read -r l; echo \"typed:$l\"; sleep 100'\n---\n",
+    );
+    let r = s.json(&["run", "--bg", "--parent", &parent, "codex-trust", "do work"]);
+    let t = r["address"].as_str().unwrap().to_string();
+    assert_eq!(r["first_message"]["sent"], false, "{r}");
+    assert!(r["first_message"]["reason"].as_str().unwrap_or("").contains("blocked (permission)"), "{r}");
+    assert!(!text(&s, &t).contains("typed:"), "pasted into dialog");
+
+    let kids = s.json(&["wait", &parent, "--children", "all", "--timeout", "5"]);
+    assert_eq!(kids["ended"], true, "{kids}");
+    assert_eq!(kids["children"][0]["status"], "blocked", "{kids}");
 }

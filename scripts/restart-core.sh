@@ -30,4 +30,11 @@ exec env -i \
   ${XDG_RUNTIME_DIR:+"XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"} \
   ${HC_SESSION:+"HC_SESSION=$HC_SESSION"} \
   ${HC_SOCKET:+"HC_SOCKET=$HC_SOCKET"} \
+  ${HTTP_PROXY:+"HTTP_PROXY=$HTTP_PROXY"} \
+  ${http_proxy:+"http_proxy=$http_proxy"} \
+  ${HTTPS_PROXY:+"HTTPS_PROXY=$HTTPS_PROXY"} \
+  ${https_proxy:+"https_proxy=$https_proxy"} \
+  ${NO_PROXY:+"NO_PROXY=$NO_PROXY"} \
+  ${no_proxy:+"no_proxy=$no_proxy"} \
+  ${SSL_CERT_FILE:+"SSL_CERT_FILE=$SSL_CERT_FILE"} \
   "$exe" server restart "$@"

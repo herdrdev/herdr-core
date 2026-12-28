@@ -87,7 +87,10 @@ pub(super) async fn watch(core: &Arc<Core>, caller: Option<String>, id: u32, spe
 pub(super) fn has_seen(core: &Core, caller: Option<&str>, id: u32) {
     core.saw(caller, id);
     let mut st = core.lock();
-    if st.reg.terminals.get(&id).is_some_and(|t| !t.is_live() && t.rm && t.parent.as_deref() == caller) {
+    let caller = caller.map(|c| crate::remote::display_address(&st, c));
+    if !st.waited_removals.contains(&id)
+        && st.reg.terminals.get(&id).is_some_and(|t| !t.is_live() && t.rm && t.parent == caller)
+    {
         core.remove(&mut st, id);
     }
 }
@@ -103,7 +106,7 @@ pub(super) fn as_is(t: &Terminal, ended: bool) -> WaitResult {
         terminal: t.address.clone(),
         ended,
         reason: reason.into(),
-        status: t.status.as_ref().map(|s| s.state.clone()),
+        status: crate::status::state(t).map(String::from),
         turn: t.turn,
         exit_code: t.exit_code,
         signal: t.signal,
@@ -137,15 +140,21 @@ pub(super) async fn wait_children_everywhere(
     mode: &str,
     timeout: Duration,
 ) -> Result<WaitResult, RpcError> {
-    let (parent, _) = children_of(core, p)?;
+    let (parent, address) = children_of(core, p)?;
     let afar: Vec<crate::machines::Machine> = {
+        let network_id = core.network().map(|n| n.id());
         let st = core.lock();
         let ids = parent.and_then(|id| st.reg.terminals.get(&id)).map(|t| t.afar.clone()).unwrap_or_default();
-        st.machines.iter().filter(|m| ids.contains(&m.id)).cloned().collect()
+        st.machines
+            .iter()
+            .filter(|m| crate::remote::grant_key(network_id, m).is_some_and(|k| ids.contains(&k)))
+            .cloned()
+            .collect()
     };
     let Some(parent) = parent.filter(|_| !afar.is_empty()) else {
-        return wait_children(core, p, mode, timeout, false).await;
+        return wait_children(core, p, mode, timeout, (parent, address), false).await;
     };
+    let listen = p.caller.as_deref() == Some(address.as_str());
     let mut sides = tokio::task::JoinSet::new();
     let local = WaitParams {
         terminal: p.terminal.clone(),
@@ -155,7 +164,8 @@ pub(super) async fn wait_children_everywhere(
         caller: p.caller.clone(),
     };
     let (c, m) = (core.clone(), mode.to_string());
-    sides.spawn(async move { wait_children(&c, &local, &m, timeout, true).await });
+    let here = (Some(parent), address.clone());
+    sides.spawn(async move { wait_children(&c, &local, &m, timeout, here, true).await });
     for machine in afar {
         let params = json!({
             "terminal": format!("{}/{}", core.info.id, crate::terminals::address(parent)),
@@ -169,23 +179,60 @@ pub(super) async fn wait_children_everywhere(
             serde_json::from_value::<WaitResult>(r).map_err(|e| RpcError::internal(e.to_string()))
         });
     }
-    let mut merged: Option<WaitResult> = None;
-    while let Some(side) = sides.join_next().await {
-        let Ok(Ok(r)) = side else { continue };
-        // News or a message anywhere ends `any` (dropping the others cancels them there).
-        if r.reason == "message" || (mode == "any" && r.ended && !r.children.is_empty()) {
-            return Ok(WaitResult { terminal: crate::terminals::address(parent), ..r });
+    // Keep a parent message listener alive for the full aggregate wait even after the
+    // local side finishes with no busy children.
+    let msg_fut = async {
+        if !listen {
+            return std::future::pending::<Option<String>>().await;
         }
-        merged = Some(match merged {
-            None => WaitResult { terminal: crate::terminals::address(parent), ..r },
-            Some(mut m) => {
-                m.children.extend(r.children);
-                if !r.ended {
-                    (m.ended, m.reason) = (false, r.reason);
-                }
-                m
+        loop {
+            let changed = core.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(from) = core.lock().take_message(parent) {
+                return from;
             }
-        });
+            changed.await;
+        }
+    };
+    tokio::pin!(msg_fut);
+    let mut merged: Option<WaitResult> = None;
+    loop {
+        tokio::select! {
+            biased;
+            from = &mut msg_fut => {
+                let children = merged.map(|m| m.children).unwrap_or_default();
+                return Ok(WaitResult {
+                    terminal: address,
+                    ended: false,
+                    reason: "message".into(),
+                    status: None,
+                    turn: 0,
+                    exit_code: None,
+                    signal: None,
+                    children,
+                    from,
+                });
+            }
+            side = sides.join_next() => {
+                let Some(side) = side else { break };
+                let Ok(Ok(r)) = side else { continue };
+                // News or a message anywhere ends `any`. An empty result means only this side is idle.
+                if r.reason == "message" || (mode == "any" && r.ended && !r.children.is_empty()) {
+                    return Ok(WaitResult { terminal: address, ..r });
+                }
+                merged = Some(match merged {
+                    None => WaitResult { terminal: address.clone(), ..r },
+                    Some(mut m) => {
+                        m.children.extend(r.children);
+                        if !r.ended {
+                            (m.ended, m.reason) = (false, r.reason);
+                        }
+                        m
+                    }
+                });
+            }
+        }
     }
     merged.ok_or_else(|| RpcError::new("unavailable", "no answer from any machine", ""))
 }
@@ -195,21 +242,21 @@ pub(super) async fn wait_children_everywhere(
 /// the reply lists every child, finished ones too. `any`: a child with news
 /// (for the parent itself: news it hasn't seen, even from before the wait), or
 /// a message typed into the waiting parent (it sits in its queue until this
-/// call ends); idle children are waited on too.
-/// `others`: children on other machines count too, so none here is no answer.
+/// call ends). With no news or message, `any` ends with an empty list when none is working.
+/// `others`: the aggregate wait listens for parent messages and combines each machine's result.
 pub(super) async fn wait_children(
     core: &Arc<Core>,
     p: &WaitParams,
     mode: &str,
     timeout: Duration,
+    (parent, key): (Option<u32>, String),
     others: bool,
 ) -> Result<WaitResult, RpcError> {
     if p.output.is_some() {
         return Err(RpcError::invalid_params("children waits take no output; wait on one terminal for that"));
     }
-    let (parent, address) = children_of(core, p)?;
     let done = |children: Vec<WaitResult>| WaitResult {
-        terminal: address.clone(),
+        terminal: crate::remote::display_address(&core.lock(), &key),
         ended: true,
         reason: "children".into(),
         status: None,
@@ -221,8 +268,9 @@ pub(super) async fn wait_children(
     };
     let any = mode == "any";
     let caller = p.caller.clone();
-    let listen = caller.as_deref() == Some(address.as_str());
+    let listen = caller.as_deref() == Some(key.as_str());
     let kids_of = |st: &crate::runtime::State| -> Vec<Terminal> {
+        let address = crate::remote::display_address(st, &key);
         st.reg.terminals.values().filter(|t| t.parent.as_deref() == Some(address.as_str())).cloned().collect()
     };
     let busy = |t: &Terminal| {
@@ -257,14 +305,13 @@ pub(super) async fn wait_children(
         changed.as_mut().enable();
         let (kids, message) = {
             let mut st = core.lock();
-            (kids_of(&st), parent.filter(|_| listen).and_then(|id| st.messages.remove(&id)))
+            (kids_of(&st), parent.filter(|_| listen && !others).and_then(|id| st.take_message(id)))
         };
         let ready: Option<Vec<&Terminal>> = match any {
             true => {
                 let fresh: Vec<&Terminal> =
                     kids.iter().filter(|t| news(t) && (!busy(t) || t.first_task_turn.is_none())).collect();
-                let nothing_can_happen = !others && !kids.iter().any(Terminal::is_live) && message.is_none();
-                (!fresh.is_empty() || message.is_some() || nothing_can_happen).then_some(fresh)
+                (!fresh.is_empty() || message.is_some() || !kids.iter().any(busy)).then_some(fresh)
             }
             false => (!kids.iter().any(busy)).then(|| kids.iter().collect()),
         };
