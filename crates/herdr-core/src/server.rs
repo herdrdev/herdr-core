@@ -698,7 +698,13 @@ async fn handle(
                 "send hello with framed: true first, or use `hc attach`",
             )),
         },
-        Ok(Some((to, params))) => crate::remote::forward_to(core, &to, method, params).await,
+        Ok(Some((to, forwarded))) => {
+            let result = crate::remote::forward_to(core, &to, method, forwarded).await;
+            result.map_err(|err| match (method, err.kind.as_str(), params["terminal"].as_str()) {
+                ("terminal.rm", "live", Some(address)) => err.with_hint(format!("kill it first: hc kill {address}")),
+                _ => err,
+            })
+        }
         Ok(None) => api::dispatch(&call, method, params).await,
         Err(e) => Err(e),
     };
