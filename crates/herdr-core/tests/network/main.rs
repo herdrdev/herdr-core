@@ -568,7 +568,18 @@ fn invited_admin_hosted_relogin_succeeds() {
     let a = Session::new();
     let b = Session::new();
 
-    let login_a = a.json(&["login", "--cloud", &cloud.url, "--name", "founder"]);
+    let login = |s: &Session, name: &str, repeat: bool| -> Value {
+        let out = s.hc(&["--json", "login", "--cloud", &cloud.url, "--name", name]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        let warning = stderr.find("already logged in");
+        assert_eq!(warning.is_some(), repeat, "{stderr}");
+        if let Some(pos) = warning {
+            assert!(pos < stderr.find("Open this URL").unwrap(), "{stderr}");
+        }
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let login_a = login(&a, "founder", false);
     assert_eq!(login_a["admin"], true);
     let _ = a.json(&["server", "status"]);
     wait_until("founder connected", || a.json(&["network", "status"])["sync_state"] == "connected");
@@ -585,17 +596,28 @@ fn invited_admin_hosted_relogin_succeeds() {
     wait_connected(&a, "admin-b");
     wait_connected(&b, "founder");
 
+    // Give the new tickets a distinct expiry so we can tell when both cores have reloaded.
+    cloud.set_first_login_ttl(7200);
+
     // Invited (non-founder) admin runs `hc login` to re-attach (must send genesis: None).
-    let relogin_b = b.json(&["login", "--cloud", &cloud.url, "--name", "admin-b"]);
+    let relogin_b = login(&b, "admin-b", true);
     assert_eq!(relogin_b["admin"], true);
     assert_eq!(relogin_b["network_id"], login_a["network_id"]);
     assert_eq!(relogin_b["own_key"], joined_b["key"]);
 
     // Founding admin can also re-login cleanly without hitting genesis conflicts.
-    let relogin_a = a.json(&["login", "--cloud", &cloud.url, "--name", "founder"]);
+    let relogin_a = login(&a, "founder", true);
     assert_eq!(relogin_a["admin"], true);
     assert_eq!(relogin_a["network_id"], login_a["network_id"]);
 
+    for (session, result) in [(&a, &relogin_a), (&b, &relogin_b)] {
+        wait_until("connected with the new login ticket", || {
+            let status = session.json(&["network", "status"]);
+            status["sync_state"] == "connected" && status["ticket_exp"] == result["ticket_exp"]
+        });
+    }
+    wait_connected(&a, "admin-b");
+    assert_eq!(exec_stdout(&a, "admin-b", &["echo", "relogin-ok"]).trim(), "relogin-ok");
     wait_connected(&b, "founder");
     assert_eq!(exec_stdout(&b, "founder", &["echo", "relogin-ok"]).trim(), "relogin-ok");
 }

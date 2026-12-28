@@ -183,7 +183,14 @@ pub(super) fn login(paths: &Paths, args: LoginArgs) -> Result<Out, RpcError> {
         Some(url) => url,
         None => crate::config::load(&paths.config)?.cloud_url(),
     };
-    let res = block_on(crate::network::login_hosted(paths, &cloud_url, args.name, |start| {
+    let res = block_on(crate::network::login_hosted(paths, &cloud_url, args.name, |start, is_reattach| {
+        if is_reattach {
+            let _ = writeln!(
+                std::io::stderr(),
+                "This device is already logged in. Logging in again reconnects it.\n\
+                 Commands running to or from other machines stop, and views of their terminals close."
+            );
+        }
         let _ = writeln!(std::io::stderr(), "Open this URL in your browser to approve this device:");
         let _ = writeln!(std::io::stderr(), "  {}", start.url);
         let _ = writeln!(std::io::stderr(), "Code:        {}", start.user_code);
