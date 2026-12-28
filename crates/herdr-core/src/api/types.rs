@@ -22,7 +22,8 @@ pub struct Empty {}
 
 pub use crate::network::{
     NetworkAccessResult, NetworkBlockResult, NetworkInviteCancelResult, NetworkInviteCreateParams, NetworkInviteResult,
-    NetworkLeaveResult, NetworkRelaysResult, NetworkStatusResult, PendingInviteSummary, RelayEndpointView,
+    NetworkLeaveResult, NetworkLoginCancelResult, NetworkLoginStartParams, NetworkLoginStartResult,
+    NetworkLoginWaitResult, NetworkRelaysResult, NetworkStatusResult, PendingInviteSummary, RelayEndpointView,
 };
 
 #[derive(Serialize, JsonSchema)]
@@ -186,6 +187,9 @@ pub struct HelloParams {
 
 #[derive(Serialize, JsonSchema)]
 pub struct HelloResult {
+    /// Only on a verified network control line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_session: Option<String>,
     pub generation: u32,
     pub version: String,
     pub core: CoreInfo,
@@ -302,7 +306,7 @@ pub struct RunParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
     /// Initial size before the program starts. Omitted: the configured
-    /// headless size (default 200 columns by 120 rows). Later viewers resize normally.
+    /// headless size (default 200 columns by 120 rows). Viewer claims set later sizes.
     #[arg(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<InitialSize>,
@@ -502,7 +506,7 @@ pub struct AttachParams {
     #[arg(skip)]
     #[serde(default)]
     pub display: crate::viewers::Display,
-    /// Back after a dropped line: sets the size only once active again.
+    /// Join passively. With no leader, take control only if the grid matches or has never been set.
     #[arg(skip)]
     #[serde(default)]
     pub resumed: bool,
@@ -727,6 +731,33 @@ pub struct PutPieceResult {
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StreamCheck {
+    pub on: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StreamOpen {
+    pub on: String,
+    /// tcp (port) or exec (argv or shell line, optional cwd).
+    pub kind: String,
+    pub port: Option<std::num::NonZeroU16>,
+    pub argv: Option<Vec<String>>,
+    pub line: Option<String>,
+    pub cwd: Option<String>,
+    /// Pin a previously checked control session.
+    pub session: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct StreamReady {
+    pub ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
 pub struct PutTransferParams {
     pub transfer: String,
 }
@@ -916,6 +947,16 @@ pub struct MachineAddParams {
 pub struct MachineParams {
     /// The machine's name.
     pub machine: String,
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct MachineRmParams {
+    /// The machine's name.
+    pub machine: String,
+    /// Remove only the SSH entry, even when a network device has the same name.
+    #[arg(long = "ssh")]
+    #[serde(default)]
+    pub ssh_only: bool,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]

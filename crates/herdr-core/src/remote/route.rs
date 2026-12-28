@@ -30,6 +30,65 @@ pub(crate) fn ssh_peer_claims(st: &State, id: &str) -> bool {
     })
 }
 
+fn unambiguous_id(st: &State, id: &str) -> bool {
+    !st.peers.iter().any(|(other, p)| other != id && p.name == id)
+        && !st.machines.iter().any(|m| m.id != id && m.name == id)
+}
+
+/// A stale peer or a legacy saved alias can still hold a newly assigned name.
+pub(crate) fn assign_peer_name(core: &Core, st: &mut State, id: &str, name: &str) {
+    let displaced: Vec<_> =
+        st.peers.iter().filter(|(other, p)| *other != id && p.name == name).map(|(other, _)| other.clone()).collect();
+    for other in displaced {
+        rename_peer(core, st, &other, &other);
+    }
+    rename_peer(core, st, id, name);
+}
+
+/// Use the machine's local spelling, including any network suffix.
+pub(crate) fn rename_peer(core: &Core, st: &mut State, id: &str, name: &str) {
+    let Some(peer) = st.peers.get_mut(id) else { return };
+    if peer.name == name {
+        return;
+    }
+    let old = std::mem::replace(&mut peer.name, name.to_owned());
+    update_parents(core, st, id, &old, name);
+    save_peers(core, st);
+}
+
+fn update_parents(core: &Core, st: &mut State, id: &str, old: &str, name: &str) {
+    let legacy = unambiguous_id(st, id);
+    let mut changed = Vec::new();
+    for t in st.reg.terminals.values_mut() {
+        if let Some((prefix, rest)) = t.parent.as_deref().and_then(|p| p.split_once('/'))
+            && prefix != name
+            && if prefix == id { legacy } else { prefix == old }
+        {
+            changed.push(t.clone());
+            t.parent = Some(format!("{name}/{rest}"));
+        }
+    }
+    if !changed.is_empty() {
+        core.save(st);
+        for was in changed {
+            let id = was.id();
+            let record = json!(crate::terminals::Public(st.reg.terminals[&id].clone()));
+            core.emit_from(st, "created", id, record, Some(&was));
+        }
+        core.changed.notify_waiters();
+    }
+}
+
+pub(crate) fn name_taken(core: &Core, st: &State, name: &str) -> bool {
+    name == core.info.name || name == core.info.id || st.machines.iter().any(|m| m.name == name || m.id == name)
+}
+
+pub(crate) fn peer_conflict(st: &State, id: &str, name: &str) -> bool {
+    st.peers
+        .iter()
+        .any(|(other, p)| other != id && (other == name || p.name == name) && (p.network || ssh_peer_claims(st, other)))
+}
+
 /// A core dialed in on `conn`: calls to it go out on the same connection,
 /// and whatever waited in its outbox goes now.
 pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) -> bool {
@@ -42,68 +101,109 @@ pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) -> bool {
     {
         return false;
     }
+    if !unambiguous_id(&st, id) || conn.peer_id.get_or_init(|| id.to_owned()) != id {
+        return false;
+    }
     let (frames, mut out) = mpsc::unbounded_channel::<Vec<u8>>();
-    let line = Line::new(frames, hello);
+    let line = Line::new(frames, hello, None);
     let c = conn.clone();
     tokio::spawn(async move {
         while let Some(frame) = out.recv().await {
             c.with(|o| o.control(frame));
         }
     });
-    // Its name must mean it alone here; else it goes by its id.
-    let name = crate::addr::clean_name(name);
-    let taken = name == core.info.name
-        || st.machines.iter().any(|m| m.name == name)
-        || st.peers.iter().any(|(other, p)| other != id && p.name == name);
+    let name = if let Some(machine) = st.machines.iter().find(|m| m.id == id) {
+        machine.name.clone()
+    } else {
+        let name = crate::addr::clean_name(name);
+        if name_taken(core, &st, &name) || peer_conflict(&st, id, &name) { id.to_owned() } else { name }
+    };
     let peer = st.peers.entry(id.into()).or_default();
     peer.network = conn.network;
-    peer.name = if taken { id.into() } else { name };
     peer.calls_me = hello["calls_you"].as_str().unwrap_or(&core.info.name).into();
     for message in std::mem::take(&mut peer.outbox) {
         line.message(&message);
     }
-    if let Some((_, old)) = st.peer_lines.insert(id.into(), (conn_key(conn), line)) {
+    if let Some((previous, old)) = st.peer_lines.insert(id.into(), (conn.clone(), line)) {
+        if !Arc::ptr_eq(&previous, conn) {
+            previous.end.notify_one();
+        }
         old.close();
     }
-    save_peers(core, &st);
+    let unchanged = st.peers[id].name == name;
+    assign_peer_name(core, &mut st, id, &name);
+    if unchanged {
+        // Older cores could save the friendly name while leaving children under the ID.
+        update_parents(core, &mut st, id, id, &name);
+        save_peers(core, &st);
+    }
     true
 }
 
-/// A call from a peer: its callers (`<its id>/t3`) as this core calls them.
+/// Keep callers and waits keyed by core ID across a rename. Translate only
+/// when displaying a caller or recording a child's parent.
+pub(crate) fn display_address(st: &State, address: &str) -> String {
+    if let Some((id, rest)) = address.split_once('/')
+        && let Some(name) =
+            st.peers.get(id).map(|p| &p.name).or_else(|| st.machines.iter().find(|m| m.id == id).map(|m| &m.name))
+    {
+        return format!("{name}/{rest}");
+    }
+    address.to_owned()
+}
+
+/// Parent addresses travel by ID, which even older cores recognize as their own.
+pub(crate) fn stable_address(st: &State, address: &str) -> String {
+    if let Some((name, rest)) = address.split_once('/')
+        && let Some((id, _)) = st.peers.iter().find(|(_, p)| p.name == name)
+    {
+        return format!("{id}/{rest}");
+    }
+    address.to_owned()
+}
+
+pub(crate) fn wire_parent(st: &State, record: &mut Value) {
+    if let Some(parent) = record["parent"].as_str().filter(|p| p.contains('/')) {
+        record["parent"] = stable_address(st, parent).into();
+    }
+}
+
 pub fn from_peer(core: &Core, conn: Option<&Arc<Conn>>, mut params: Value) -> Value {
     let Some(conn) = conn else { return params };
+    let Some(id) = conn.peer_id.get() else {
+        if conn.network {
+            params["caller"] = Value::Null;
+        }
+        return params;
+    };
     let st = core.lock();
-    let key = conn_key(conn);
-    let Some((id, (_, line))) = st.peer_lines.iter().find(|(_, (k, _))| *k == key) else { return params };
-    negotiate_size(line, &mut params);
-    if let (Some(rest), Some(peer)) =
-        (params["caller"].as_str().and_then(|c| c.strip_prefix(&format!("{id}/"))), st.peers.get(id))
+    let active = st.peer_lines.get(id).filter(|(current, _)| Arc::ptr_eq(current, conn));
+    if let Some((_, line)) = active {
+        negotiate_size(line, &mut params);
+    }
+    // Only the current connection can claim callers belonging to this core.
+    if let Some(caller) = params["caller"].as_str()
+        && (active.is_none() || caller.split_once('/').is_none_or(|(prefix, _)| prefix != id))
     {
-        params["caller"] = format!("{}/{rest}", peer.name).into();
+        params["caller"] = Value::Null;
     }
     params
 }
 
-/// Whether `conn` is a core that dialed in.
-pub fn is_peer(core: &Core, conn: &Arc<Conn>) -> bool {
-    let key = conn_key(conn);
-    core.lock().peer_lines.values().any(|(k, _)| *k == key)
-}
-
 pub fn peer_left(core: &Core, conn: &Arc<Conn>) {
-    let key = conn_key(conn);
-    core.lock().peer_lines.retain(|_, (k, line)| {
-        if *k == key {
-            line.close();
-        }
-        *k != key
-    });
+    let Some(id) = conn.peer_id.get() else { return };
+    let mut st = core.lock();
+    if st.peer_lines.get(id).is_some_and(|(current, _)| Arc::ptr_eq(current, conn))
+        && let Some((_, line)) = st.peer_lines.remove(id)
+    {
+        line.close();
+    }
 }
 
 /// A reply from a peer to one of our calls. False: not a peer's connection.
 pub fn reply_in(core: &Core, conn: &Arc<Conn>, reply: Value) -> bool {
-    let key = conn_key(conn);
-    let line = core.lock().peer_lines.values().find(|(k, _)| *k == key).map(|(_, l)| l.clone());
+    let Some(id) = conn.peer_id.get() else { return false };
+    let line = core.lock().peer_lines.get(id).filter(|(current, _)| Arc::ptr_eq(current, conn)).map(|(_, l)| l.clone());
     line.map(|l| l.take_reply(reply)).is_some()
 }
 
@@ -162,19 +262,25 @@ pub fn orphaned_afar(core: &Core, st: &mut State, parent: u32) {
 pub async fn orphaned(core: &Arc<Core>, conn: Option<&Arc<Conn>>, params: &Value) -> Result<Value, RpcError> {
     let denied = || RpcError::new("denied", "only a core that dialed in says its terminals finished", "");
     let (id, terminal) = params["parent"].as_str().and_then(|parent| parent.split_once('/')).ok_or_else(denied)?;
-    let caller = conn.map(conn_key).ok_or_else(denied)?;
+    let caller = conn.ok_or_else(denied)?;
     let kids: Vec<u32> = {
         let mut st = core.lock();
-        if st.peer_lines.get(id).is_none_or(|(key, _)| *key != caller) {
+        if st.peer_lines.get(id).is_none_or(|(current, _)| !Arc::ptr_eq(current, caller)) {
             return Err(denied());
         }
         let peer = st.peers.get(id).ok_or_else(denied)?;
         let address = format!("{}/{terminal}", peer.name);
+        let legacy = format!("{id}/{terminal}");
+        let unambiguous = unambiguous_id(&st, id);
         let kids: Vec<u32> = st
             .reg
             .terminals
             .values()
-            .filter(|t| t.is_live() && t.die_with_parent && t.parent.as_deref() == Some(address.as_str()))
+            .filter(|t| {
+                t.is_live()
+                    && t.die_with_parent
+                    && t.parent.as_ref().is_some_and(|p| if p == &legacy { unambiguous } else { p == &address })
+            })
             .map(|t| t.id())
             .collect();
         st.killing.extend(&kids);
@@ -184,18 +290,15 @@ pub async fn orphaned(core: &Arc<Core>, conn: Option<&Arc<Conn>>, params: &Value
     Ok(json!({}))
 }
 
-/// An address on a core that dialed in, as parents from there are kept here
-/// (`<its name>/t3`); `None` for anything else.
+/// Resolve a parent on a dialing core directly to its stable wait key.
 pub fn peer_address(core: &Core, address: &str) -> Option<String> {
     let (prefix, rest) = address.split_once('/')?;
     let st = core.lock();
-    if prefix == core.info.id
-        || prefix == core.info.name
-        || st.machines.iter().any(|m| m.name == prefix || m.id == prefix)
-    {
-        return None;
-    }
-    st.peers.iter().find(|(id, p)| *id == prefix || p.name == prefix).map(|(_, p)| format!("{}/{rest}", p.name))
+    let id = match named(core, &st, prefix).ok()?? {
+        To::Machine(m) => m.id,
+        To::Peer { id, .. } => id,
+    };
+    st.peers.contains_key(&id).then(|| format!("{id}/{rest}"))
 }
 
 /// How terminals here are called on the peer `parent` lives on (`vps`).
@@ -286,7 +389,7 @@ pub fn route(core: &Core, method: &str, params: &Value) -> Result<Option<(To, Va
         None
     };
     let Some(to) = to else { return Ok(None) };
-    // Our callers travel by our id (the machine names them; see `from_peer`);
+    // Our callers travel by our id (the machine names them);
     // a peer names callers from here itself.
     if let (To::Machine(_), Some(caller)) = (&to, params["caller"].as_str()) {
         params["caller"] = format!("{}/{caller}", core.info.id).into();
@@ -407,10 +510,11 @@ async fn forward_waiting(core: &Core, m: &Machine, method: &str, mut params: Val
                 return Err(first); // it never started there
             }
         }
-        let Some(terminal) = target.clone() else { return Err(first) };
-        let local = terminal.split_once('/').map_or(terminal.as_str(), |(_, t)| t).to_string();
+        let Some(terminal) = target.as_deref() else { return Err(first) };
+        let local =
+            if params["children"].is_null() { terminal.split_once('/').map_or(terminal, |(_, t)| t) } else { terminal };
         let left = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs_f64();
-        let wait = json!({"terminal": local, "timeout": left, "caller": caller});
+        let wait = json!({"terminal": local, "timeout": left, "caller": caller, "children": params["children"]});
         let r = match forward_once(core, m, "terminal.wait", wait).await {
             Err(e) if line_lost(&e) => continue,
             other => other?,
@@ -421,7 +525,7 @@ async fn forward_waiting(core: &Core, m: &Machine, method: &str, mut params: Val
                 let read = json!({"terminal": local, "lines": crate::api::FINISHED_LINES});
                 let text =
                     forward_once(core, m, "terminal.read", read).await.map(|r| r["text"].clone()).unwrap_or_default();
-                let id = crate::terminals::parse_id(&local).unwrap_or_default();
+                let id = crate::terminals::parse_id(local).unwrap_or_default();
                 record["wait"] = r;
                 record["output"] = crate::api::tail(text.as_str().unwrap_or_default().to_string(), id).into();
                 record

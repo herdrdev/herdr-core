@@ -161,6 +161,30 @@ fn two_viewers_reply_once_per_image_query_even_when_one_is_late_or_detaches() {
 }
 
 #[test]
+fn detaching_the_last_answering_viewer_releases_waiting_image_replies() {
+    let mut s = Session::new();
+    s.env.push(("HC_IMAGE_ANSWER_MS".into(), "60000".into()));
+    let log = s.root.join("input");
+    let t = image_probe(&s, &log, 2);
+    let mut observer = Viewer::attach(&s, &t, 40, 15, json!({"observe": true}));
+    for (round, close) in [true, false].into_iter().enumerate() {
+        let mut viewer = Viewer::attach(&s, &t, 80, 24, json!({}));
+        viewer.shows("ready");
+        touch(&s, &format!("probe{round}"));
+        viewer.until("query", |v| v.raw.windows(6).any(|w| w == b"AAAA\x1b\\"));
+        assert_eq!(input(&log), DA1.repeat(round));
+        if close {
+            viewer.conn.send(viewer.channel, wire::CLOSE, b"");
+            viewer.until("closed", |v| v.closed.is_some());
+        }
+        drop(viewer);
+        wait_until("DA1 released on detach", || input(&log) == DA1.repeat(round + 1));
+        assert_eq!(get(&s, &t)["cols"], 80);
+    }
+    observer.shows("ready");
+}
+
+#[test]
 fn a_viewer_that_shows_no_images_delays_replies_only_briefly() {
     let s = Session::new();
     let log = s.root.join("input");

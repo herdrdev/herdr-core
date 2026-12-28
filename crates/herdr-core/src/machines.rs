@@ -251,6 +251,10 @@ fn is_windows(target: &str) -> bool {
 /// install. `.\` reads the same in cmd and PowerShell.
 const WINDOWS_HC: &str = r".\AppData\Local\Programs\herdr-core\herdr-core.exe";
 
+// Use a reserved scope instead of a new flag or variable. Older cores already
+// strip HC_SCOPE before starting services, and real cleanup tokens are random.
+pub(crate) const REMOTE_SCOPE: &str = "remote-connect";
+
 /// The pipe to the core there: `herdr-core connect`, found on PATH, else in
 /// ~/.local/bin. On Windows, whose shell may be cmd or PowerShell, one line
 /// both read alike; the installer put hc on PATH. Never prompts: a login a
@@ -261,15 +265,16 @@ fn pipe(
     session: Option<&str>,
     windows: bool,
 ) -> Result<tokio::process::Command, RpcError> {
+    let scope = crate::sweep::VAR;
     let remote = if windows {
         let session = session.map(|s| format!(" --session {s}")).unwrap_or_default();
         format!(
-            "cmd /d /c \"if exist {WINDOWS_HC} ({WINDOWS_HC} connect{session}) else (echo {NOT_HERE} 1>&2 & exit /b 127)\""
+            "cmd /d /c \"if exist {WINDOWS_HC} (set {scope}={REMOTE_SCOPE}& {WINDOWS_HC} connect{session}) else (echo {NOT_HERE} 1>&2 & exit /b 127)\""
         )
     } else {
         let session = session.map(|s| format!("HC_SESSION={s} ")).unwrap_or_default();
         format!(
-            "sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; [ -x \"$p\" ] || {{ echo \"{NOT_HERE}\" >&2; exit 127; }}; {session}exec \"$p\" connect'"
+            "sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; [ -x \"$p\" ] || {{ echo \"{NOT_HERE}\" >&2; exit 127; }}; {session}{scope}={REMOTE_SCOPE} exec \"$p\" connect'"
         )
     };
     let options = ["BatchMode=yes", "ConnectTimeout=10", "ServerAliveInterval=15", "ServerAliveCountMax=4"];
@@ -694,7 +699,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "cmd /d /c \"if exist {WINDOWS_HC} ({WINDOWS_HC} connect --session s1) else (echo {NOT_HERE} 1>&2 & exit /b 127)\""
+                "cmd /d /c \"if exist {WINDOWS_HC} (set HC_SCOPE=remote-connect& {WINDOWS_HC} connect --session s1) else (echo {NOT_HERE} 1>&2 & exit /b 127)\""
             )
         );
     }

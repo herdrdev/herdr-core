@@ -194,7 +194,7 @@ fn load_identity(state: &Path, machine_id: Option<String>) -> io::Result<CoreInf
     Ok(identity.info)
 }
 
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     let name = platform::hostname();
     crate::addr::clean_name(name.split('.').next().unwrap_or_default())
 }
@@ -205,6 +205,8 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     let mut read = BufReader::new(read);
     let mut line = String::new();
     let plain = std::sync::Mutex::new(None);
+    let mut fresh = true;
+    let mut stream_ready = false;
     let mut ahead = Vec::new(); // what came while an exec ran
     loop {
         line.clear();
@@ -220,15 +222,18 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         if line.trim().is_empty() {
             continue;
         }
-        let handling = handle(&core, None, Some(&plain), line.as_bytes());
+        let handling = handle(&core, None, None, Some(&plain), line.as_bytes());
         // An exec ends when its caller goes away.
         let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
+        if stream_ready && matches!(request["method"].as_str(), Some("stream.open" | "stream.check")) {
+            return crate::stream::local(&core, request, read, write).await;
+        }
         let handled = match request["method"].as_str() {
             Some("machine.exec") => tokio::select! {
                 handled = handling => handled,
                 () = closed(&mut read, &mut ahead) => return Ok(()),
             },
-            Some("terminal.put" | "terminal.wait") => tokio::select! {
+            Some("terminal.put" | "terminal.wait" | "network.login.start" | "network.login.wait") => tokio::select! {
                 biased;
                 () = disconnected(&mut read, &mut ahead) => return Ok(()),
                 handled = handling => handled,
@@ -250,6 +255,10 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
                 None => handling.await,
             },
         };
+        stream_ready = fresh
+            && request["method"] == "hello"
+            && handled.reply.as_ref().is_some_and(|v| v["result"]["framed"] == false);
+        fresh = false;
         let wrote = match &handled.reply {
             Some(reply) => write.write_all(format!("{reply}\n").as_bytes()).await,
             None => Ok(()),
@@ -271,72 +280,60 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     framed_connection(core, None, hello["params"].clone(), read, write).await
 }
 
-pub(crate) async fn serve_network_peer(
-    core: Arc<Core>,
+pub(crate) async fn network_hello(
+    core: &Arc<Core>,
     peer: &crate::network::Peer,
     identity: Option<&CoreInfo>,
-    rx: iroh::endpoint::RecvStream,
-    mut tx: iroh::endpoint::SendStream,
-) -> io::Result<()> {
-    use tokio::io::AsyncReadExt;
-    let mut read = BufReader::new(rx);
-    let mut line = String::new();
-    let mut bounded = (&mut read).take(65_536);
-    tokio::select! {
-        read = tokio::time::timeout(std::time::Duration::from_secs(5), bounded.read_line(&mut line)) => { read??; }
-        () = peer.closed() => return Ok(()),
-    }
-    let message: Value = serde_json::from_str(&line)?;
-    let mut params = message["params"].clone();
+    message: Value,
+    tx: &mut iroh::endpoint::SendStream,
+) -> io::Result<(Value, Value, Option<CoreInfo>)> {
+    let params = message["params"].clone();
     if !peer.trusted() || message["method"] != "hello" || params["framed"] != true {
         return Err(io::Error::other("invalid network hello"));
     }
-    let verified_identity = if params["core"].is_null() {
-        if identity.is_some() {
-            return Err(io::Error::other("network hello missing core identity"));
-        }
-        None
-    } else {
-        let incoming: CoreInfo = serde_json::from_value(params["core"].clone())
-            .map_err(|_| io::Error::other("invalid network peer core identity"))?;
-        if let Some(ssh_name) = crate::network::colliding_ssh_machine(&core, &incoming.id) {
-            let err = crate::rpc::RpcError::new(
-                "denied",
-                format!(
-                    "network member shares a core with SSH machine {ssh_name} on {}; run `hc machine rm {ssh_name}` on {} to switch",
-                    core.info.name, core.info.name
-                ),
-                format!("hc machine rm {ssh_name}"),
-            );
-            let reply = serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "error": err.to_json()});
-            let _ = tx.write_all(format!("{reply}\n").as_bytes()).await;
-            return Ok(());
-        }
-        if let Some(known) = identity
-            && known.id != incoming.id
-        {
-            return Err(io::Error::other("network peer core identity changed"));
-        }
-        peer.verify_incoming_core(&core, &incoming).map_err(io::Error::other)?;
-        Some(incoming)
-    };
-    let handled = handle(&core, None, None, line.as_bytes()).await;
-    if let Some(reply) = &handled.reply {
-        tx.write_all(format!("{reply}\n").as_bytes()).await?;
+    if message.get("id").is_none() || message.get("stream").is_some() || params.get("on").is_some() {
+        return Err(io::Error::other("invalid network hello"));
     }
-    if !handled.framed
-        || !peer.trusted()
-        || verified_identity.as_ref().is_some_and(|id| !crate::network::identity_available(&core, id))
+    let handled = handle(core, None, None, None, &serde_json::to_vec(&message)?).await;
+    let reply = handled.reply.ok_or_else(|| io::Error::other("missing hello reply"))?;
+    if !handled.framed {
+        crate::stream::line(tx, &reply).await?;
+        return Err(io::Error::other("network hello rejected"));
+    }
+    if params["core"].is_null() {
+        return match identity {
+            Some(_) => Err(io::Error::other("network hello missing core identity")),
+            None => Ok((params, reply, None)),
+        };
+    }
+    let incoming: CoreInfo = serde_json::from_value(params["core"].clone())
+        .map_err(|_| io::Error::other("invalid network peer core identity"))?;
+    if let Some(ssh_name) = crate::network::colliding_ssh_machine(core, &incoming.id) {
+        let err = crate::rpc::RpcError::new(
+            "denied",
+            format!(
+                "network member shares a core with SSH machine {ssh_name} on {}; run `hc machine rm --ssh {ssh_name}` on {} to switch",
+                core.info.name, core.info.name
+            ),
+            format!("hc machine rm --ssh {ssh_name}"),
+        );
+        let reply = serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "error": err.to_json()});
+        let _ = tx.write_all(format!("{reply}\n").as_bytes()).await;
+        return Err(io::Error::other("identity collision"));
+    }
+    if let Some(known) = identity
+        && known.id != incoming.id
     {
-        return Ok(());
+        return Err(io::Error::other("network peer core identity changed"));
     }
-    if let Some(identity) = verified_identity {
-        params["core"] = serde_json::to_value(identity)?;
+    peer.verify_incoming_core(core, &incoming).map_err(io::Error::other)?;
+    if !crate::network::identity_available(core, &incoming) {
+        return Err(io::Error::other("identity unavailable"));
     }
-    framed_connection(core, Some(peer), params, read, tx).await
+    Ok((params, reply, Some(incoming)))
 }
 
-async fn framed_connection(
+pub(crate) async fn framed_connection(
     core: Arc<Core>,
     network: Option<&crate::network::Peer>,
     hello: Value,
@@ -512,7 +509,7 @@ async fn read_frames(
                     if lifecycle && call_peer.as_ref().is_some_and(|peer| !peer.trusted()) {
                         return;
                     }
-                    let handled = handle(&core, Some(&conn), None, &payload).await;
+                    let handled = handle(&core, Some(&conn), call_peer.as_ref(), None, &payload).await;
                     drop(pending);
                     finish_handled(
                         &core,
@@ -584,7 +581,10 @@ impl Inflight {
             let pending = Pending::Cooperative(Arc::downgrade(&cancelled));
             tokio::spawn(CANCEL_ON_DISCONNECT.scope(cancelled, call(request)));
             (id, pending)
-        } else if matches!(request["method"].as_str(), Some("machine.exec" | "terminal.put" | "terminal.wait")) {
+        } else if matches!(
+            request["method"].as_str(),
+            Some("machine.exec" | "terminal.put" | "terminal.wait" | "network.login.start" | "network.login.wait")
+        ) {
             let id = request["id"].to_string();
             (id, Pending::Abort(tokio::spawn(call(request)).abort_handle()))
         } else {
@@ -652,6 +652,7 @@ async fn finish_handled(core: &Core, conn: &Conn, handled: Handled, peer_ended: 
 async fn handle(
     core: &Arc<Core>,
     conn: Option<&Arc<Conn>>,
+    peer: Option<&crate::network::Peer>,
     plain: Option<&std::sync::Mutex<Option<api::PlainSub>>>,
     message: &[u8],
 ) -> Handled {
@@ -664,11 +665,15 @@ async fn handle(
         let err = RpcError::invalid_request("missing method");
         return reply(rpc::response(request["id"].clone(), Err(err)));
     };
-    let call = api::Call { core, conn, plain, can_wait: true };
+    let call = api::Call { core, conn, peer, plain, can_wait: true };
     let params = crate::remote::from_peer(core, conn, request["params"].clone());
     let network = conn.is_some_and(|conn| conn.network);
+    let admin_invite = matches!(method, "network.invite.create" | "network.invite.list" | "network.invite.cancel");
     let route = crate::remote::route(core, method, &params);
     let result = match route {
+        _ if matches!(method, "stream.open" | "stream.check") => {
+            Err(RpcError::new("denied", "streams require a fresh local hello", ""))
+        }
         _ if method == "network.reload" => match plain {
             Some(_) => {
                 crate::network::reload(core).map(|()| Value::Null).map_err(|e| RpcError::internal(e.to_string()))
@@ -677,6 +682,7 @@ async fn handle(
         },
         Ok(Some(_)) if network => Err(RpcError::new("denied", "a network line can only reach this core", "")),
         _ if network
+            && !admin_invite
             && (method == "hello"
                 || method.starts_with("network.")
                 || (method.starts_with("machine.") && method != "machine.exec")) =>
@@ -707,6 +713,42 @@ async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn startup_skips_core_sockets_with_holder_names() -> io::Result<()> {
+        let id = platform::random_hex();
+        let root = std::env::temp_dir().join(format!("hc-holder-alias-{id}"));
+        let stem = format!(r"\\.\pipe\hc-holder-alias-{id}");
+        let paths = |suffix: &str| Paths {
+            socket: format!("{stem}{suffix}.sock").into(),
+            holder_socket: format!("{stem}{suffix}.holder.sock").into(),
+            state: root.join(format!("core{suffix}")),
+            config: root.join("config.toml"),
+        };
+        let mut servers = Vec::new();
+        for suffix in [".holder", ".holder.01234567"] {
+            let alias = paths(suffix);
+            alias.create_dirs()?;
+            let mut listener = AsyncListener::serve(alias.socket.clone())?;
+            let core = Core::start(alias, api::CoreInfo { id: id.clone(), name: suffix.into() })?;
+            servers.push(tokio::spawn(async move {
+                let (read, write) = listener.accept().await?;
+                connection(core, read, write).await
+            }));
+        }
+        let own = paths("");
+        own.create_dirs()?;
+        let starter = tokio::task::spawn_blocking(move || Core::start(own, api::CoreInfo { id, name: "test".into() }));
+        let started = tokio::time::timeout(std::time::Duration::from_secs(5), starter).await;
+        for server in servers {
+            server.abort(); // Release the client read before reporting a timeout.
+            let _ = server.await;
+        }
+        drop(started.expect("a core endpoint must not hold up holder discovery").unwrap()?);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
 
     #[test]
     fn a_disk_under_another_machine_id_is_a_new_machine_without_the_old_ones_life() {

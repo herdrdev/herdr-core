@@ -350,6 +350,7 @@ pub(crate) async fn endpoint(
     reports.captive_portal_check = false;
     let mut builder = Endpoint::builder(presets::Minimal)
         .crypto_provider(pq_provider())
+        .min_relay_protocol_version(iroh::RelayProtocolVersion::V3)
         .secret_key(key)
         .alpns(alpns.iter().map(|alpn| alpn.to_vec()).collect())
         .transport_config(transport)

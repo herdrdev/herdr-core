@@ -1,7 +1,10 @@
 //! `hc login`, `hc invite`, `hc join`, and `hc network …`.
 
 use super::*;
-use crate::api::{NetworkInviteCancelParams, NetworkInviteCreateParams, NetworkRelaysParams, RelayEndpointView};
+use crate::api::{
+    NetworkInviteCancelParams, NetworkInviteCreateParams, NetworkLoginStartParams, NetworkRelaysParams,
+    RelayEndpointView,
+};
 use std::io::Write;
 
 #[derive(clap::Args)]
@@ -16,7 +19,7 @@ pub(super) struct LoginArgs {
 
 #[derive(clap::Args)]
 pub(super) struct InviteArgs {
-    /// Grant admin privileges (default unless --ttl or restricted --outbound is set).
+    /// Grant admin privileges (default unless --ttl is set or --inbound or --outbound is restricted).
     #[arg(long, conflicts_with = "no_admin")]
     pub admin: bool,
     /// Invite as a non-admin device.
@@ -59,6 +62,9 @@ pub(super) struct JoinArgs {
 
 #[derive(Subcommand)]
 pub(super) enum NetworkCmd {
+    /// Start, wait for, or cancel browser approval on this core.
+    #[command(subcommand)]
+    Login(NetworkLoginCmd),
     /// Show network membership, relays, sync state, members, and local blocks.
     Status,
     /// Forget local network credentials and disconnect network peers (local terminals stay running).
@@ -67,6 +73,16 @@ pub(super) enum NetworkCmd {
     New(NetworkNewArgs),
     /// Update the relay endpoint for a self-hosted network.
     Relays(NetworkRelaysArgs),
+}
+
+#[derive(Subcommand)]
+pub(super) enum NetworkLoginCmd {
+    /// Start browser approval and show its URL and code.
+    Start(LoginArgs),
+    /// Wait for approval and enroll this device.
+    Wait,
+    /// Cancel the pending login.
+    Cancel,
 }
 
 #[derive(clap::Args)]
@@ -263,7 +279,9 @@ pub(super) fn format_invite_list(r: &Value) -> String {
                 .as_u64()
                 .map(|e| format!("  ttl: {}", format_remaining(e)))
                 .unwrap_or_default();
-            format!("{id}  {role:<7} in: {inbound}, out: {outbound}{member_exp}  expires in {exp}")
+            let joined =
+                inv["joined"].as_str().map(|k| format!("  joined: {}", &k[..k.len().min(8)])).unwrap_or_default();
+            format!("{id}  {role:<7} in: {inbound}, out: {outbound}{member_exp}{joined}  expires in {exp}")
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -329,6 +347,30 @@ pub(super) fn network(
     call: impl Fn(&str, Value) -> Result<Value, RpcError>,
 ) -> Result<Out, RpcError> {
     match action {
+        NetworkCmd::Login(action) => match action {
+            NetworkLoginCmd::Start(args) => {
+                let result = call(
+                    "network.login.start",
+                    to(&NetworkLoginStartParams { name: args.name, cloud_url: args.cloud }),
+                )?;
+                let human = format!(
+                    "Open {} in your browser.\nCode: {}",
+                    result["url"].as_str().unwrap_or_default(),
+                    result["user_code"].as_str().unwrap_or_default()
+                );
+                Ok(Out { json: result, human })
+            }
+            NetworkLoginCmd::Wait => {
+                let result = call("network.login.wait", json!({}))?;
+                let human = format!("Joined the herd as {}.", result["name"].as_str().unwrap_or_default());
+                Ok(Out { json: result, human })
+            }
+            NetworkLoginCmd::Cancel => {
+                let result = call("network.login.cancel", json!({}))?;
+                let human = if result["cancelled"] == true { "Login cancelled." } else { "No pending login." };
+                Ok(Out { json: result, human: human.into() })
+            }
+        },
         NetworkCmd::Status => {
             let r = if let Some(stream) = client::connect_if_listening(paths)? {
                 client::call(&stream, "network.status", json!({}))?
@@ -443,7 +485,7 @@ pub(super) fn format_network_status(r: &Value) -> String {
             let member = entry["member"].as_str().unwrap_or("?");
             let machine = entry["machine"].as_str().unwrap_or("?");
             lines.push(format!(
-                "Network member {member} is hidden by SSH machine {machine}; run `hc machine rm {machine}` to switch"
+                "Network member {member} is hidden by SSH machine {machine}; run `hc machine rm --ssh {machine}` to switch"
             ));
         }
     }

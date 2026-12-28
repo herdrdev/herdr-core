@@ -361,7 +361,7 @@ fn working(t: &Terminal) -> bool {
 }
 
 fn state_word(t: &Terminal) -> Option<String> {
-    t.status.as_ref().map(|s| s.state.clone())
+    crate::status::state(t).map(String::from)
 }
 
 /// A paste the way a terminal sends one: bracketed when the program asked.
@@ -529,7 +529,7 @@ impl Core {
                         format!(
                             "{} is blocked ({})",
                             crate::terminals::address(id),
-                            t.status.as_ref().and_then(|s| s.kind.as_deref()).unwrap_or("waiting")
+                            crate::status::active(t).and_then(|s| s.kind.as_deref()).unwrap_or("waiting")
                         ),
                         format!(
                             "typing would answer its dialog; read its screen first (hc read {}), or --force",

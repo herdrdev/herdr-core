@@ -60,7 +60,7 @@ impl std::error::Error for ClientError {}
 
 impl From<ClientError> for io::Error {
     fn from(err: ClientError) -> Self {
-        io::Error::other(err.to_string())
+        io::Error::other(err)
     }
 }
 
@@ -537,15 +537,31 @@ impl HttpClient {
         &self,
         key: &SecretKey,
         network_id_hex: &str,
+        name: &str,
     ) -> Result<MemberTicketResponse, ClientError> {
         validate_hex64(network_id_hex, "network_id")?;
-        let body = serialize_json(&json!({ "network_id": network_id_hex }))?;
+        let body = serialize_json(&json!({ "network_id": network_id_hex, "name": name }))?;
         let res = self.send_signed_cloud(key, Method::POST, "/api/v1/ticket", body, MAX_RESPONSE_BYTES).await?;
         let mut resp: MemberTicketResponse = decode_ok(res)?;
         if resp.network_id.is_empty() {
             resp.network_id = network_id_hex.to_string();
         }
         Ok(resp)
+    }
+
+    pub(crate) async fn renew_ticket(&self, token: &str) -> Result<usize, ClientError> {
+        #[derive(Deserialize)]
+        struct Coverage {
+            covered: usize,
+        }
+        let bearer = format!("Bearer {token}");
+        let res = self.send(Method::POST, "/v1/ticket", &[("authorization", &bearer)], Vec::new(), 4096).await?;
+        match res.status {
+            StatusCode::OK => Ok(decode_json::<Coverage>(&res.body)?.covered),
+            StatusCode::FORBIDDEN => Err(ClientError::Cut("relay denied renewal".into())),
+            StatusCode::NOT_FOUND => Err(ClientError::NotFound("relay does not support renewal".into())),
+            status => Err(ClientError::Status(status.as_u16(), "relay renewal failed".into())),
+        }
     }
 
     // --- Self-hosted relay mirror endpoints ------------------------------------

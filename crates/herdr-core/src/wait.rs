@@ -2,13 +2,19 @@
 //! quick flicker counts. Already not working: it returns at once.
 
 use crate::events::{Filter, Sink};
-use crate::runtime::Core;
+use crate::runtime::{Core, State};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Output kept for `output` matching.
 const SEEN_MAX: usize = 64 * 1024;
+
+impl State {
+    pub(crate) fn take_message(&mut self, waiter: u32) -> Option<Option<String>> {
+        self.messages.remove(&waiter).map(|from| from.map(|address| crate::remote::display_address(self, &address)))
+    }
+}
 
 pub struct WaitSpec {
     /// Ends when output produced after the wait started contains this; then
@@ -129,7 +135,7 @@ impl Core {
             terminal: crate::terminals::address(id),
             ended,
             reason: reason.into(),
-            status: word.unwrap_or_else(|| t.and_then(|t| t.status.as_ref().map(|s| s.state.clone()))),
+            status: word.unwrap_or_else(|| t.and_then(|t| crate::status::state(t).map(String::from))),
             turn: t.map_or(0, |t| t.turn),
             exit_code: t.and_then(|t| t.exit_code),
             signal: t.and_then(|t| t.signal),
@@ -167,7 +173,7 @@ impl Core {
         // Already not working: that is the answer. A program that never reported
         // is working until it exits. Not after a send whose turn hasn't started:
         // idle then is the old turn's word.
-        let now = start.status.as_ref().map(|s| s.state.as_str());
+        let now = crate::status::state(&start);
         let pending = spec.after_turn.is_some() && !stuck(now);
         let already =
             if spec.output.is_some() { stuck(now) } else { start.reported && !pending && ends(Some("working"), now) };
@@ -175,14 +181,14 @@ impl Core {
             return result(true, "status", None);
         }
         let deadline = tokio::time::Instant::now() + spec.timeout;
-        let mut prev = start.status.map(|s| s.state);
+        let mut prev = crate::status::state(&start).map(String::from);
         let mut seen = String::new();
         let mut held = Vec::new();
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let Some(from) = waiter.and_then(|w| self.lock().messages.remove(&w)) {
+            if let Some(from) = waiter.and_then(|w| self.lock().take_message(w)) {
                 return WaitResult { from, ..result(false, "message", None) };
             }
             tokio::select! {
@@ -191,7 +197,7 @@ impl Core {
                     let Some(event) = event else { return result(true, "exit", None) };
                     match event["type"].as_str() {
                         Some("status") => {
-                            let new = event["data"]["status"]["state"].as_str().map(String::from);
+                            let new = crate::status::event_state(&event["data"]).map(String::from);
                             let stop = if spec.output.is_some() { stuck(new.as_deref()) } else { ends(prev.as_deref(), new.as_deref()) };
                             // A finish clears the status just before it says how the program
                             // ended: that is an exit, and its finished or lost event follows.
