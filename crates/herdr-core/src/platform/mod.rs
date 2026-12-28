@@ -265,10 +265,9 @@ pub fn prepare_holder() {
     cgroup::setup();
 }
 
-/// A terminal's program ended: release what was set up for it when it started.
-pub fn terminal_ended() {
+pub fn cleanup_terminal_groups() {
     #[cfg(target_os = "linux")]
-    cgroup::sweep();
+    cgroup::remove_empty_terminal_groups();
 }
 
 pub fn login_session() -> Option<LoginSession> {

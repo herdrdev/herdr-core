@@ -845,15 +845,8 @@ pub fn spawn_pty(
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));
     #[cfg(target_os = "linux")]
-    let fallback = |e| {
-        let _ = writeln!(io::stderr(), "holder: {name} stays in the holder's cgroup: {e}");
-    };
-    #[cfg(target_os = "linux")]
-    let group = super::cgroup::group(name).unwrap_or_else(|e| {
-        fallback(e);
-        None
-    });
-    // Report join errors in the direction opposite the PTY wakeup.
+    let group = super::cgroup::prepare_terminal_group(name);
+    // The child reports join errors over the unused direction of the PTY wakeup socket.
     #[cfg(target_os = "linux")]
     let (joining, report_to) = (group.is_some(), stop.as_raw_fd());
     unsafe {
@@ -861,7 +854,7 @@ pub fn spawn_pty(
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            // Before exec, so everything the program uses is charged to its terminal.
+            // Join before exec so even the program's first child inherits the group.
             #[cfg(target_os = "linux")]
             if let Some(group) = &group {
                 group.join(report_to);
@@ -871,8 +864,8 @@ pub fn spawn_pty(
     }
     let child = cmd.spawn()?;
     #[cfg(target_os = "linux")]
-    if joining && let Some(e) = super::cgroup::join_error(stop_sender.as_raw_fd()) {
-        fallback(e);
+    if joining {
+        super::cgroup::report_join_error(name, stop_sender.as_raw_fd());
     }
     Ok((Pty { master, stop, _stop_sender: stop_sender, signaled_foreground: AtomicI32::new(0) }, child))
 }
