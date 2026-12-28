@@ -24,8 +24,9 @@ use persistence::RegistryWriter;
 
 pub struct Core {
     pub info: CoreInfo,
-    pub(crate) home: Mutex<Option<Arc<crate::home::Home>>>,
-    pub(crate) home_enrollment: crate::home::Enrollment,
+    pub(crate) network: Mutex<Option<Arc<crate::network::Network>>>,
+    pub(crate) network_enrollment: crate::network::Enrollment,
+    pub(crate) network_login: crate::network::LoginFlow,
     pub login_session: Option<platform::LoginSession>,
     pub started: Instant,
     pub stop: Notify,
@@ -97,13 +98,13 @@ pub struct State {
     pub relayed: HashMap<(usize, u32), crate::remote::Relayed>,
     /// Cores that dialed in, by id (kept), and the line to each while connected.
     pub peers: std::collections::BTreeMap<String, crate::remote::Peer>,
-    pub peer_lines: HashMap<String, (usize, Arc<crate::remote::Line>)>,
+    pub peer_lines: HashMap<String, (Arc<crate::wire::Conn>, Arc<crate::remote::Line>)>,
     /// Notes from other machines for parents here, until typed.
     pub afar_notes: HashMap<u32, Vec<crate::notes::AfarNote>>,
     /// Monotonic sequence number for queued `afar_notes`.
     pub next_note_seq: u64,
-    /// Active Home key id, mirrored here so state-locked paths never acquire `core.home`.
-    pub home_id: Option<iroh::EndpointId>,
+    /// Active network id, mirrored here so state-locked paths never acquire `core.network`.
+    pub network_id: Option<[u8; 32]>,
     /// Provisional callback grants: (parent, machine) -> (runs pending, keep after failure).
     pub afar_runs: HashMap<(u32, String), (usize, bool)>,
     /// What a machine must hear once its line is back (a parent here finished).
@@ -165,7 +166,7 @@ thread_local! {
 }
 
 /// Returns `true` if the current thread currently holds `Core`'s state lock.
-/// Used by debug assertions to enforce the global `home.view` -> `core.state` lock order.
+/// Used by debug assertions to enforce the global `network.view` -> `core.state` lock order.
 pub(crate) fn holding_state_lock() -> bool {
     #[cfg(debug_assertions)]
     {
@@ -236,13 +237,14 @@ impl Core {
         });
         std::fs::create_dir_all(paths.state.join("screens"))?;
         let mut machines: Vec<crate::machines::Machine> = read_state(&paths.state.join("machines.json"))?;
-        machines.retain(|machine| !machine.is_home());
+        machines.retain(|machine| !machine.is_network());
         let peers = read_state(&paths.state.join("peers.json"))?;
         let (jobs, jobs_rx) = tokio::sync::mpsc::unbounded_channel();
         let core = Arc::new(Core {
             info,
-            home: Default::default(),
-            home_enrollment: Default::default(),
+            network: Default::default(),
+            network_enrollment: Default::default(),
+            network_login: Default::default(),
             login_session: platform::login_session(),
             started: Instant::now(),
             stop: Notify::new(),
@@ -269,15 +271,11 @@ impl Core {
         crate::config::load(&self.paths.config).unwrap_or_default()
     }
 
-    pub fn headless(&self) -> (u16, u16) {
-        self.settings().headless().unwrap_or((200, 120))
-    }
-
     pub fn history_bytes(&self) -> usize {
         self.settings().history_bytes()
     }
 
-    /// Global lock order: `home.view` MUST always be acquired before `core.state`.
+    /// Global lock order: `network.view` MUST always be acquired before `core.state`.
     pub fn lock(&self) -> StateGuard<'_> {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         #[cfg(debug_assertions)]
@@ -350,9 +348,9 @@ impl Core {
         }
     }
 
-    /// Snapshot the active Home handle without retaining the mutex across calls.
-    pub(crate) fn home(&self) -> Option<Arc<crate::home::Home>> {
-        self.home.lock().unwrap().clone()
+    /// Snapshot the active Network handle without retaining the mutex across calls.
+    pub(crate) fn network(&self) -> Option<Arc<crate::network::Network>> {
+        self.network.lock().unwrap().clone()
     }
 
     /// A program ended: record it, keep its final screen on disk, let the holder forget it.
@@ -417,7 +415,10 @@ impl Core {
             !t.is_live()
                 && t.rm
                 && !st.waited_removals.contains(&id)
-                && !t.parent.as_ref().is_some_and(|p| st.waiting.contains_key(&(p.clone(), id)))
+                && !t
+                    .parent
+                    .as_ref()
+                    .is_some_and(|p| st.waiting.contains_key(&(crate::remote::stable_address(st, p), id)))
         });
         if rm {
             self.remove(st, id);

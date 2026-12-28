@@ -2,11 +2,14 @@
 //! surface: connections, terminals, process trees, the console, files.
 //! Everything above it is shared.
 
-mod home_service;
-pub(crate) use home_service::{disable_home_service, home_logout_linger, install_home_service};
-
 mod session;
 pub use session::{LoginSession, holder_current};
+
+/// ConPTY requests Win32 key events with DEC mode 9001.
+pub(crate) const CONPTY: bool = cfg!(windows);
+
+/// Windows core and holder endpoints can alias in the shared pipe namespace.
+pub(crate) const HOLDER_CAN_ALIAS_CORE: bool = cfg!(windows);
 
 #[cfg(unix)]
 mod unix;
@@ -63,18 +66,6 @@ pub mod systemd;
 #[cfg(unix)]
 mod unix_login;
 
-// noq opens IPv6 QAD sockets in dual mode. Winsock rejects IPv4 socket
-// options on that socket when it is bound to an IPv6 loopback address.
-pub(crate) const QAD_IPV6_LOOPBACK: bool = !cfg!(windows);
-
-pub(crate) fn address_family_unavailable(err: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    const ADDRESS_FAMILY_UNAVAILABLE: i32 = libc::EAFNOSUPPORT;
-    #[cfg(windows)]
-    const ADDRESS_FAMILY_UNAVAILABLE: i32 = 10047; // WSAEAFNOSUPPORT
-    err.raw_os_error() == Some(ADDRESS_FAMILY_UNAVAILABLE)
-}
-
 const SESSION_PATHS: &[&str] = &[
     "HOME",
     "USERPROFILE",
@@ -113,6 +104,14 @@ const CORE_INPUTS: &[&str] = &[
     "HC_SSH",
     "HC_STARTED_MS",
     "HC_STITCH_MS",
+    "HC_TRANSPORT",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
 ];
 
 pub(crate) fn capturing_login() -> bool {
@@ -129,10 +128,18 @@ pub(crate) fn dump_login_environment() -> Option<i32> {
     None
 }
 
+#[cfg(any(windows, test))]
+fn windows_remote_input(key: &str) -> bool {
+    !key.starts_with('=') && !SSH_LOGIN.iter().any(|name| key.eq_ignore_ascii_case(name))
+}
+
 /// Build the new core's environment. Return whether it replaces the launcher's environment.
 pub(crate) fn core_environment(cmd: &mut std::process::Command, state: &std::path::Path, implicit: bool) -> bool {
+    let remote = implicit
+        && std::env::var(crate::sweep::VAR).as_deref() == Ok(crate::machines::REMOTE_SCOPE)
+        && std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("connect"));
     #[cfg(unix)]
-    if let Some(env) = unix_login::environment(cmd.get_program(), state, implicit) {
+    if let Some(env) = unix_login::environment(cmd.get_program(), state, implicit, remote) {
         if !implicit {
             for (key, _) in std::env::vars_os() {
                 if !env.contains_key(&key) {
@@ -144,7 +151,11 @@ pub(crate) fn core_environment(cmd: &mut std::process::Command, state: &std::pat
     }
     #[cfg(windows)]
     if implicit {
-        let mut env = std::collections::BTreeMap::new();
+        let mut env = if remote {
+            utf8_vars().filter(|(key, _)| windows_remote_input(key)).collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
         if let Err(error) = windows_env::refresh(&mut env) {
             use std::io::Write;
             if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(state.join("core.log")) {
@@ -347,7 +358,7 @@ pub fn verify_release_bundle(path: &std::path::Path) -> std::io::Result<()> {
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 pub fn spawn_core_job(cmd: &mut std::process::Command, log: &std::path::Path, clean: bool) -> bool {
     #[cfg(target_os = "macos")]
-    if cmd.get_args().eq(["serve"]) || cmd.get_args().eq(["home", "serve"]) {
+    if cmd.get_args().eq(["serve"]) {
         return macos_launchd::spawn(cmd, log, clean);
     }
     false

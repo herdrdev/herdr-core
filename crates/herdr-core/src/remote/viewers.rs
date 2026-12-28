@@ -31,8 +31,8 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
         .filter(|(_, r)| r.machine == m.id && !Arc::ptr_eq(&r.line, &line))
         .map(|(k, r)| (*k, r.active_at, r.params["size_control"] == true))
         .collect();
-    // Negotiated passive attaches preserve the existing leader on a tie.
-    // Legacy peers pick the last resumed viewer instead.
+    // Resume the most recent negotiated viewer first so it can reclaim a matching vacant grid.
+    // Keep the opposite ordering for legacy peers that used the last resumed viewer.
     waiting.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| if a.2 { b.1.cmp(&a.1) } else { a.1.cmp(&b.1) }));
     for (key @ (_, here), was_active_at, _) in waiting {
         let Some(r) = core.lock().relayed.get(&key).cloned() else { continue };
@@ -204,20 +204,26 @@ pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u
         return true;
     }
     let Some(r) = st.relayed.get_mut(&key) else { return false };
-    let resize = kind == wire::RESIZE && payload.len() == 4;
+    let resize = match (kind, payload) {
+        (wire::RESIZE, &[c0, c1, r0, r1]) => Some((u16::from_le_bytes([c0, c1]), u16::from_le_bytes([r0, r1]))),
+        _ => None,
+    }
+    .filter(|&(cols, rows)| cols > 0 && rows > 0);
     if r.params["observe"] != true
-        && (kind == wire::DATA || resize || (kind == wire::FOCUS && payload.first() == Some(&1)))
+        && (kind == wire::DATA && !payload.is_empty()
+            || resize.is_some()
+            || (kind == wire::FOCUS && payload.first() == Some(&1)))
     {
         r.active_at = Instant::now();
-        if r.size_pending && !resize {
+        if r.size_pending && resize.is_none() {
             resend_size(r);
             r.size_pending = false;
         }
     }
     // What a reattach after a dropped line brings back.
-    if resize {
-        r.params["cols"] = u16::from_le_bytes([payload[0], payload[1]]).into();
-        r.params["rows"] = u16::from_le_bytes([payload[2], payload[3]]).into();
+    if let Some((cols, rows)) = resize {
+        r.params["cols"] = cols.into();
+        r.params["rows"] = rows.into();
         r.size_pending = false;
     } else if kind == wire::FACTS
         && let Ok(mut facts) = serde_json::from_slice::<serde_json::Map<String, Value>>(payload)

@@ -3,6 +3,8 @@ use crate::events::{Filter, Sink};
 use crate::paths::Paths;
 use std::sync::atomic::AtomicBool;
 
+mod peers;
+
 #[tokio::test]
 async fn orphan_notifications_require_the_parent_cores_current_connection() {
     let root = crate::test_tmp().join(format!("hc-orphan-{}", crate::platform::random_hex()));
@@ -24,6 +26,8 @@ async fn orphan_notifications_require_the_parent_cores_current_connection() {
     assert!(orphaned(&core, Some(&parent), &notice).await.is_ok());
     let replacement = Arc::new(Conn::default());
     assert!(peer_joined(&core, &replacement, &json!({"core": {"id": "parent-id", "name": "parent"}})));
+    assert!(from_peer(&core, Some(&parent), json!({"caller":"parent-id/t1"}))["caller"].is_null());
+    tokio::time::timeout(Duration::from_secs(1), parent.end.notified()).await.unwrap();
     assert_eq!(orphaned(&core, Some(&parent), &notice).await.unwrap_err().kind, "denied");
     assert!(orphaned(&core, Some(&replacement), &notice).await.is_ok());
     for conn in [&neighbor, &replacement] {
@@ -63,7 +67,7 @@ async fn removing_or_replacing_a_machine_drops_its_status_poll() {
             stdout: tokio::io::BufReader::new(Box::new(child.stdout.take().unwrap())),
             stderr: Some(child.stderr.take().unwrap()),
             child: Some(child),
-            home: None,
+            network: None,
             hello: json!({}),
         };
         let owner = core.clone();
@@ -109,7 +113,7 @@ async fn removing_or_replacing_a_machine_drops_its_status_poll() {
 async fn a_send_on_an_already_closed_line_fails_without_waiting() {
     for writer_gone in [false, true] {
         let (frames, mut rx) = mpsc::unbounded_channel();
-        let line = Line::new(frames, &json!({}));
+        let line = Line::new(frames, &json!({}), None);
         if writer_gone {
             rx.close();
         } else {
@@ -130,7 +134,7 @@ async fn a_send_on_an_already_closed_line_fails_without_waiting() {
 fn automatic_input_requires_support_at_every_hop() {
     for features in [json!([]), json!(["automatic_input"])] {
         let (frames, _rx) = mpsc::unbounded_channel();
-        let line = Line::new(frames, &json!({"features": features}));
+        let line = Line::new(frames, &json!({"features": features}), None);
         for reply in [json!({}), json!({"automatic_input": false}), json!({"automatic_input": true})] {
             assert_eq!(
                 automatic_input(&line, &reply),
@@ -177,7 +181,7 @@ async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
             Relayed {
                 active_at: std::time::Instant::now(),
                 automatic_input: true,
-                line: Line::new(old_frames, &json!({"features": ["automatic_input"]})),
+                line: Line::new(old_frames, &json!({"features": ["automatic_input"]}), None),
                 there: 9,
                 conn: conn.clone(),
                 machine: machine.id.clone(),
@@ -190,7 +194,8 @@ async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
         let frame = old_rx.recv().await.unwrap();
         assert_eq!(frame, wire::encode(9, wire::AUTOMATIC_INPUT, b"\x1b"));
         let (frames, mut rx) = mpsc::unbounded_channel();
-        let line = Line::new(frames, &json!({"features": if feature { vec!["automatic_input"] } else { vec![] }}));
+        let line =
+            Line::new(frames, &json!({"features": if feature { vec!["automatic_input"] } else { vec![] }}), None);
         let task = tokio::spawn(reattach(core.clone(), machine, line.clone()));
         let request = rx.recv().await.unwrap();
         let request: Value = serde_json::from_slice(&request[wire::HEADER..]).unwrap();
@@ -232,7 +237,7 @@ async fn detaching_a_relay_drops_output_waiting_for_credit() {
         assert_eq!(out.queued(7), 1);
     });
     let (frames, mut rx) = mpsc::unbounded_channel();
-    let line = Line::new(frames, &json!({}));
+    let line = Line::new(frames, &json!({}), None);
     lock(&line.streams).insert(17, Stream { sink: (conn.clone(), 7), remote_cols: None, size_control: false });
     core.lock().relayed.insert(
         (conn_key(&conn), 7),
@@ -276,9 +281,9 @@ async fn reattach_applies_missed_sizes_without_replaying_delivered_activity() {
     .unwrap();
     let conn = Arc::new(Conn::default());
     let (old_frames, _old_rx) = mpsc::unbounded_channel();
-    let old = Line::new(old_frames, &json!({}));
+    let old = Line::new(old_frames, &json!({}), None);
     let (frames, mut rx) = mpsc::unbounded_channel();
-    let line = Line::new(frames, &json!({}));
+    let line = Line::new(frames, &json!({}), None);
     let now = std::time::Instant::now();
     for (ch, active_at, target, via) in
         [(7, now - Duration::from_secs(1), "t1", &old), (8, now, "t1", &old), (9, now, "t2", &line)]
@@ -338,7 +343,7 @@ async fn reconnect_rejects_downgrade_before_mapping_fallback_data() {
     {
         // The immediate relay is capable, but its deeper path has downgraded.
         let (frames, mut rx) = mpsc::unbounded_channel();
-        let line = Line::new(frames, &json!({"features": [feature]}));
+        let line = Line::new(frames, &json!({"features": [feature]}), None);
         let conn = Arc::new(Conn::default());
         conn.with(|out| {
             out.open(7);
@@ -414,7 +419,7 @@ async fn failed_reattach_drains_pending_data_before_close() {
         assert!(out.next_frame().is_none(), "pending output must wait for credit");
     });
     let (old_frames, old_rx) = mpsc::unbounded_channel();
-    let old_line = Line::new(old_frames, &json!({}));
+    let old_line = Line::new(old_frames, &json!({}), None);
     core.lock().relayed.insert(
         (conn_key(&conn), 7),
         Relayed {
@@ -431,7 +436,7 @@ async fn failed_reattach_drains_pending_data_before_close() {
     );
     drop(old_rx); // The viewer survives its old line.
     let (frames, mut rx) = mpsc::unbounded_channel();
-    let line = Line::new(frames, &json!({}));
+    let line = Line::new(frames, &json!({}), None);
     let task = tokio::spawn(reattach(core.clone(), machine, line.clone()));
     let request = rx.recv().await.unwrap();
     let request: Value = serde_json::from_slice(&request[wire::HEADER..]).unwrap();
@@ -493,7 +498,7 @@ fn remote_misses_and_renames_keep_subscribers_on_the_current_machine() {
         );
     }
     let (frames, _rx) = mpsc::unbounded_channel();
-    let line = Line::new(frames, &json!({}));
+    let line = Line::new(frames, &json!({}), None);
     mirror_events(&core, &machine, &line, b"{\"method\":\"missed\",\"params\":{\"seq\":9999,\"terminals\":[]}}\n");
     let msg: Value = serde_json::from_str(&rx.try_recv().expect("local missed notification")).unwrap();
     assert_eq!(msg["method"], "missed");
@@ -644,15 +649,15 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
     };
     paths.create_dirs().unwrap();
     let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
-    let home_id = iroh::SecretKey::generate().public();
+    let network_id = [0x42u8; 32];
     let key1 = iroh::SecretKey::generate().public();
     let key2 = iroh::SecretKey::generate().public();
     let sandbox: Machine = serde_json::from_value(json!({
-        "name": "sandbox", "target": format!("home:{key1}"), "id": "sb-core", "host": "home", "version": "test"
+        "name": "sandbox", "target": format!("net:{key1}"), "id": "sb-core", "host": "net", "version": "test"
     }))
     .unwrap();
     let impostor: Machine = serde_json::from_value(json!({
-        "name": "sandbox2", "target": format!("home:{key2}"), "id": "sb-core", "host": "home", "version": "test"
+        "name": "sandbox2", "target": format!("net:{key2}"), "id": "sb-core", "host": "net", "version": "test"
     }))
     .unwrap();
     core.lock().machines.push(sandbox.clone());
@@ -662,11 +667,12 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
         .reg
         .create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0)
         .unwrap();
-    let grant1 = grant_key(Some(home_id), &sandbox).unwrap();
-    let grant2 = grant_key(Some(home_id), &impostor).unwrap();
-    assert_ne!(grant1, grant2, "Home grant keys must bind to member key, not bare core id");
+    let grant1 = grant_key(Some(network_id), &sandbox).unwrap();
+    let grant2 = grant_key(Some(network_id), &impostor).unwrap();
+    assert!(grant1.starts_with("net:"), "network grant keys must start with net:");
+    assert_ne!(grant1, grant2, "network grant keys must bind to member key, not bare core id");
     assert_ne!(grant1, sandbox.id);
-    // Insert grant1 (plus a legacy bare core-id grant that must not authorize a Home line).
+    // Insert grant1 (plus a legacy bare core-id grant that must not authorize a network line).
     {
         let mut st = core.lock();
         let t = st.reg.terminals.get_mut(&parent_id).unwrap();
@@ -677,7 +683,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
     }
 
     let (frames, mut rx) = mpsc::unbounded_channel();
-    let line = Line::new(frames, &json!({}));
+    let line = Line::new(frames, &json!({}), None);
     let call_reply = |rx: &mut mpsc::UnboundedReceiver<Vec<u8>>| -> Value {
         let frame = rx.try_recv().expect("reply frame");
         serde_json::from_slice(&frame[wire::HEADER..]).unwrap()
@@ -847,7 +853,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
     .await;
     let reply = call_reply(&mut rx);
     assert!(reply.get("result").is_some(), "unrestricted send to parent should succeed: {reply}");
-    assert!(core.lock().last_send.contains_key(&("sandbox/t9".to_string(), parent_id)));
+    assert!(core.lock().last_send.contains_key(&(format!("{}/t9", sandbox.id), parent_id)));
 
     mirror_replace(
         &core,
@@ -891,12 +897,10 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
     assert!(!mirror_events(&core, &sandbox, &line, &huge), "oversized newline-free mirror buffer must close line");
 
     let ssh_conn = Arc::new(Conn::default());
-    let mut home_conn_inner = Conn::default();
-    home_conn_inner.home = true;
-    let home_conn = Arc::new(home_conn_inner);
+    let net_conn = Arc::new(Conn::for_network());
     let peer_hello = json!({"core": {"id": "ssh-peer-1", "name": "box"}, "calls_you": "here"});
     assert!(peer_joined(&core, &ssh_conn, &peer_hello));
-    assert!(!peer_joined(&core, &home_conn, &peer_hello), "Home peer must not hijack an SSH peer route");
+    assert!(!peer_joined(&core, &net_conn, &peer_hello), "network peer must not hijack an SSH peer route");
     // Disconnect the SSH peer with an empty outbox, but keep a live child whose parent is `box/t1`.
     let child_id = {
         let mut st = core.lock();
@@ -912,14 +916,14 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
             .unwrap()
     };
     peer_left(&core, &ssh_conn);
-    assert!(!peer_joined(&core, &home_conn, &peer_hello), "offline SSH peer with live children stays reserved");
-    assert!(!core.lock().peers["ssh-peer-1"].home);
-    // Once the child finishes (and has no un-noted news), Home migration is allowed.
+    assert!(!peer_joined(&core, &net_conn, &peer_hello), "offline SSH peer with live children stays reserved");
+    assert!(!core.lock().peers["ssh-peer-1"].network);
+    // Once the child finishes (and has no un-noted news), network migration is allowed.
     {
         let mut st = core.lock();
         st.reg.finish(child_id, Some(0), None, "exited", 2);
     }
-    assert!(peer_joined(&core, &home_conn, &peer_hello), "SSH peer with no line, outbox, or live children can migrate");
+    assert!(peer_joined(&core, &net_conn, &peer_hello), "SSH peer with no line, outbox, or live children can migrate");
 
     drop(core);
     let _ = std::fs::remove_dir_all(root);
@@ -937,14 +941,14 @@ async fn tell_peer_frames_each_child_note_separately() {
     paths.create_dirs().unwrap();
     let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
     let (ptx, mut prx) = mpsc::unbounded_channel();
-    let pline = Line::new(ptx, &json!({}));
+    let pline = Line::new(ptx, &json!({}), None);
     {
         let mut st = core.lock();
         st.peers.insert(
             "peer-1".into(),
-            Peer { name: "desk".into(), calls_me: "box".into(), outbox: Vec::new(), home: true },
+            Peer { name: "desk".into(), calls_me: "box".into(), outbox: Vec::new(), network: true },
         );
-        st.peer_lines.insert("peer-1".into(), (1, pline));
+        st.peer_lines.insert("peer-1".into(), (Arc::new(Conn::default()), pline));
         route::tell_peer(&core, &mut st, "desk/t1", &["<hc>note-1</hc>".into(), "<hc>note-2</hc>".into()]);
     }
     let f1 = prx.try_recv().expect("first child note frame");

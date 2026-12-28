@@ -165,3 +165,95 @@ fn restart_and_a_core_crash_keep_terminals_and_stop_leaves_nothing() {
     s.json(&["server", "stop"]);
     wait_until("nothing left", || ![program, holder, core].into_iter().any(alive));
 }
+
+#[test]
+fn takeover_cancels_an_old_holder_pipe_stalled_under_conpty_output() {
+    use herdr_core::{holder_proto as proto, platform};
+    use std::io::Write;
+
+    struct Holder(std::process::Child);
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let s = Session::new();
+    let (dir, prefix) = platform::endpoints(&s.root);
+    let socket = dir.join(format!("{prefix}{}-raw.sock", s.name));
+    let holder = cmd(&s.name, &s.root)
+        .env("HC_HOLDER_GRACE_MS", "60000")
+        .arg("hold")
+        .arg("--socket")
+        .arg(&socket)
+        .spawn()
+        .unwrap();
+    let mut holder = Holder(holder);
+    let hello = || {
+        let mut conn = None;
+        wait_until("holder listening", || {
+            conn = platform::connect(&socket).ok();
+            conn.is_some()
+        });
+        let mut conn = conn.unwrap();
+        conn.write_all(&proto::json_frame(
+            proto::HELLO,
+            0,
+            &proto::Hello { version: proto::VERSION, tail_offsets: true },
+        ))
+        .unwrap();
+        let (kind, _, payload) = proto::read(&mut conn).unwrap().unwrap();
+        assert_eq!(kind, proto::WELCOME);
+        (conn, proto::parse::<proto::Welcome>(&payload).unwrap())
+    };
+    let (mut stuck, _) = hello();
+    let started = s.root.join("flood-started");
+    let flood = s.file(
+        "stalled.ps1",
+        r#"
+param($started)
+[IO.File]::WriteAllText($started, 'ready')
+while ($true) { [Console]::WriteLine('x' * 120) }
+"#,
+    );
+    let spawn = proto::Spawn {
+        argv: ["powershell.exe", "-NoProfile", "-File", &flood, &started.to_string_lossy()]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        env: std::env::vars().collect(),
+        cwd: s.root.to_string_lossy().into_owned(),
+        cols: 120,
+        rows: 24,
+    };
+    stuck.write_all(&proto::json_frame(proto::SPAWN, 1, &spawn)).unwrap();
+    assert_eq!(proto::read(&mut stuck).unwrap().unwrap().0, proto::SPAWNED);
+    wait_until("ConPTY flood started", || started.exists());
+    std::thread::sleep(Duration::from_millis(250));
+    stuck.write_all(&proto::json_frame(proto::GOODBYE, 0, &proto::Goodbye::Handover)).unwrap();
+
+    let (mut next, welcome) = hello();
+    assert_eq!(welcome.previous, "crash");
+    assert_eq!(welcome.terminals.len(), 1);
+    assert_eq!(proto::read(&mut next).unwrap().unwrap().0, proto::TAIL);
+    assert_eq!(proto::read(&mut next).unwrap().unwrap().0, proto::OUTPUT);
+    let program = welcome.terminals[0].pid as u64;
+    next.write_all(&proto::json_frame(proto::GOODBYE, 0, &proto::Goodbye::Shutdown)).unwrap();
+    wait_until("holder and program exit", || holder.0.try_wait().unwrap().is_some() && !alive(program));
+}
+
+#[test]
+fn stopping_the_server_ends_a_flooded_conpty_and_its_holder() {
+    let s = Session::new();
+    let flood = s.file("flood.ps1", "while ($true) { [Console]::WriteLine('flood' * 20) }");
+    let terminal = s.bg(&["powershell.exe", "-NoProfile", "-File", &flood]);
+    s.shows(&terminal, "floodflood");
+    let status = s.json(&["server", "status"]);
+    let holder = status["holder"]["pid"].as_u64().unwrap();
+    let core = status["pid"].as_u64().unwrap();
+    let program = s.json(&["get", &terminal])["pid"].as_u64().unwrap();
+
+    s.json(&["server", "stop"]);
+    wait_until("core, holder and ConPTY program exit", || ![core, holder, program].into_iter().any(alive));
+}

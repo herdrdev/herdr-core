@@ -121,7 +121,15 @@ impl Core {
         }
         let here = st.reg.terminals.values().map(record);
         let afar = st.mirrors.values().filter(|_| !filter.here_only).flat_map(|m| m.values().cloned());
-        here.chain(afar).filter(|r| filter.matches(r)).collect()
+        here.chain(afar)
+            .filter(|r| filter.matches(r))
+            .map(|mut r| {
+                if filter.here_only {
+                    crate::remote::wire_parent(st, &mut r);
+                }
+                r
+            })
+            .collect()
     }
 
     /// Every terminal the filter matches, with the sequence it is current at.
@@ -189,11 +197,6 @@ impl Core {
         params["seq"] = st.events.seq.into();
         let afar = params["machine"].is_string() || params["terminal"].as_str().is_some_and(|a| a.contains('/'));
         let plain = notification("event", params.clone());
-        let with_record = |record: &Value| {
-            let mut params = params.clone();
-            params["data"]["record"] = record.clone();
-            notification("event", params)
-        };
         let mut subs = std::mem::take(&mut st.events.subs);
         subs.retain(|sub| {
             // `record` is `Some` only for a terminal the subscriber newly matches, which
@@ -212,9 +215,22 @@ impl Core {
             if afar && sub.filter.here_only {
                 return true;
             }
-            let line = match added {
-                Some(record) if !before => with_record(record),
-                _ => plain.clone(),
+            let added = added.filter(|_| !before);
+            let peer = sub.filter.here_only && matches!(target, Target::Terminal { .. });
+            let line = if added.is_some() || (peer && params["data"]["parent"].is_string()) {
+                let mut event = params.clone();
+                if let Some(record) = added {
+                    event["data"]["record"] = record.clone();
+                }
+                if peer {
+                    crate::remote::wire_parent(st, &mut event["data"]);
+                    if let Some(record) = event["data"].get_mut("record") {
+                        crate::remote::wire_parent(st, record);
+                    }
+                }
+                notification("event", event)
+            } else {
+                plain.clone()
             };
             match &sub.sink {
                 Sink::Framed { conn, channel } => {

@@ -30,6 +30,13 @@ appended. Starts through systemd or launchd also keep settings from the user
 service manager, with login exports taking precedence. On Windows, programs
 use the user and system environment, including PATH.
 
+When an SSH or `--via` connection starts a stopped core, it also keeps variables
+set on the remote side of that connection. Login exports on Linux and macOS
+and user and system settings on Windows take precedence. Reconnecting leaves
+the running core's environment alone. After a crash, the recovered core may
+lack connection variables until you stop it and reconnect.
+Use separate sessions for connections with different credentials.
+
 Updates and `hc server restart` keep the running core's environment.
 Use `hc server start` for a stopped core or `hc server restart --fresh` to
 adopt the environment of a shell outside Herdr.

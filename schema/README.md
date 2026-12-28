@@ -71,8 +71,10 @@ as Windows' ConPTY does when it starts), then the program's raw output,
 minus terminal queries the core already answered. The core never encodes
 keys: a viewer that honors 9001 sends key events in that format itself.
 The viewer sends keys as DATA on the same channel, and RESIZE,
-FOCUS and FACTS as it changes. The last active viewer sets the size
-(active: it attached, typed, resized or gained focus); `observe` viewers never type or resize.
+FOCUS and FACTS as it changes. An active attach, typing, a resize or gaining
+focus claims control of the grid and display facts. Detaching leaves the
+applied grid and display facts in place. If the leader leaves, control stays
+vacant until another viewer claims it. Observers never type or resize.
 Automatic query answers (including mode 2048 reports, kitty graphics and XTGETTCAP
 replies) use AUTOMATIC_INPUT, not DATA. These replies do not take size/display ownership
 or reset the human quiet period. They follow the same input serialization as DATA.
@@ -105,9 +107,18 @@ use no DATA credit.
 A viewer can include `"size":{"cols":80,"rows":24}` alongside the display fields
 of FACTS. This updates its preferred grid without claiming control. The core
 applies the preference while that viewer leads. RESIZE, entering focus, and
-human DATA claim control. Attach with `resumed: true` to join passively.
-For mode 2048, the core sends geometry using the negotiated leader's display
-facts. Negotiated viewers suppress their locally generated mode 2048 replies.
+human DATA claim control. Attach with `resumed: true` to join passively. A
+passive viewer takes control only if there is no leader and the terminal
+either has no explicit or previously claimed size or already matches the
+viewer's grid.
+
+With a negotiated leader, the core sends mode 2048 geometry on subscription
+and when the grid or cell pixels change. With vacant control and at least
+one non-observer follower, the core answers a new subscription with the
+current geometry. If nobody can answer when the program subscribes, the
+core defers its report until a negotiated viewer takes control, even at
+the same geometry. Negotiated viewers suppress their locally generated
+mode 2048 replies. A legacy leader sends its own reports.
 
 ### Legacy observer resize notifications
 
@@ -163,12 +174,17 @@ Each event's `data`, and how to apply it to a snapshot:
 | `keep` | `{keep}` | set `keep` |
 | `finished` | `{reason, exit_code, signal, finished_ms}` | set `state: "finished"` and these, and drop `foreground`; status is cleared just before (a `status` event) |
 | `removed` | `{}` | drop it |
-| `status` | `{status, records, reported, status_ms}`: the root status (null when cleared), every record by key, whether it ever reported, and when the root state last changed (epoch ms, or null) | replace all fields present, keeping the last known timestamp for older peers that omit it |
+| `status` | `{status, records, reported, status_ms}`: the root status (null when cleared), every record by key, whether it ever reported, and when the effective state last changed (epoch ms, or null) | replace all fields present, keeping the last known timestamp for older peers that omit it |
 | `turn` | `{turn, state}`: the turn counter after a turn ended, and the word it ended on | set `turn` |
 | `title` | `{title}` | set `title` |
 | `labels` | `{labels}`: all labels now; plus `record` (the whole `Terminal`) when it newly matches your filter | replace `labels`; with `record`, add it; with a label filter, a terminal that no longer matches leaves your view (you still get this event) |
 | `size` | `{cols, rows}` | set both |
 | `foreground` | `{pid, name, argv, cwd}`, or null: what runs in it now (the foreground process group's leader) and its folder; read about twice a second | set `foreground` |
+
+On Linux, if the core can identify the process but is denied access to its
+working directory, it uses the terminal's latest OSC 7 directory report if it
+names an absolute path on this machine. This is a hint from the terminal;
+the OS directory takes precedence whenever it can be read.
 
 Terminals on machines this core added are in the same stream, addressed as
 seen from here (`rohan/t7`), in the same order and filters (`terminal`,

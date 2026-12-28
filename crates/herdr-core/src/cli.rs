@@ -14,12 +14,15 @@ use std::io::{IsTerminal, Read};
 
 mod file;
 mod machine;
+mod network;
 mod output;
 mod run;
 mod server;
+mod streams;
 mod update;
 use file::*;
 use machine::*;
+use network::*;
 use output::*;
 use run::*;
 use server::*;
@@ -73,6 +76,26 @@ enum Cmd {
     Put(PutParams),
     /// Run one program without a terminal, here or on a machine: exactly what it wrote, and its exit code.
     Exec(ExecParams),
+    /// Stream binary stdin, stdout and stderr through Herdr Network.
+    Stream {
+        /// Herdr Network machine to run on.
+        #[arg(long, value_name = "MACHINE")]
+        on: String,
+        /// Directory on that machine (defaults to its home).
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Program and arguments, or one quoted shell line.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
+    /// Forward a local loopback port to a Herdr Network machine.
+    Forward {
+        /// Herdr Network machine serving the remote port.
+        machine: String,
+        /// One port for both ends, or separate local and remote ports.
+        #[arg(value_name="PORT|LOCAL:REMOTE",value_parser=streams::ports)]
+        ports: (u16, u16),
+    },
     /// Read, write or edit a file here or on a machine: an agent's hands there.
     File {
         #[command(subcommand)]
@@ -88,15 +111,21 @@ enum Cmd {
         #[command(subcommand)]
         action: MachineCmd,
     },
-    /// Run a Home and manage its members.
+    /// Sign in to Herdr Cloud to start or attach your encrypted device network.
     #[command(hide = true)]
-    Home {
+    Login(LoginArgs),
+    /// Invite another device to join your network (or list/cancel pending invites).
+    #[command(hide = true)]
+    Invite(InviteArgs),
+    /// Join an existing network with an invite code.
+    #[command(hide = true)]
+    Join(JoinArgs),
+    /// Inspect, leave, create, or configure your device network.
+    #[command(hide = true)]
+    Network {
         #[command(subcommand)]
-        action: crate::home::HomeCmd,
+        action: NetworkCmd,
     },
-    /// Join a Home with an invite code or over SSH.
-    #[command(hide = true, after_help = "JSON result fields\n  joined (member name), key (member key).")]
-    Join(crate::home::Join),
     /// Follow fact changes as they happen (one JSON line each when piped).
     Events(SubscribeParams),
     /// Templates you can run by name (~/.config/herdr-core/templates).
@@ -151,15 +180,7 @@ pub fn main() -> i32 {
     }
     let daemon = crate::platform::daemon_startup();
     client::remember_exe();
-    let args: Vec<_> = if daemon {
-        if std::env::args_os().nth(3).is_some_and(|arg| arg == "home") {
-            vec!["home".into(), "serve".into()]
-        } else {
-            vec!["serve".into()]
-        }
-    } else {
-        std::env::args_os().skip(1).collect()
-    };
+    let args: Vec<_> = if daemon { vec!["serve".into()] } else { std::env::args_os().skip(1).collect() };
     match args.iter().map(|a| a.to_str()).collect::<Vec<_>>().as_slice() {
         [Some("--help" | "-h" | "help")] => {
             print!("{HELP}");
@@ -238,7 +259,7 @@ fn print(out: &Out, json: bool) {
 }
 
 fn fail(err: &RpcError, json: bool) -> i32 {
-    if err.kind == "cancelled" {
+    if err.kind == "cancelled" && err.message.is_empty() {
         // Esc in the picker: nothing to report.
     } else if json {
         let body = json!({"error": {"kind": err.kind, "message": err.message, "hint": err.hint}});
@@ -354,23 +375,6 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
 /// `json`: print JSON (asked, or piped). `asked`: `--json` itself, not a
 /// program's argument that happens to read `--json`.
 fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcError> {
-    if let Some(Cmd::Home { action }) = cmd {
-        let removal = match &action {
-            crate::home::HomeCmd::Rm { member } => Some(member.clone()),
-            _ => None,
-        };
-        let restricted_invite = matches!(&action, crate::home::HomeCmd::Invite(args) if args.is_restricted());
-        let value = crate::home::run(action)?;
-        return Ok((!value.is_null()).then(|| {
-            let human = if let Some(member) = removal {
-                format!("Removed {member} from Home.")
-            } else {
-                let tty_size = std::io::stdout().is_terminal().then(crate::attach::window_size);
-                home_output(&value, !restricted_invite, tty_size)
-            };
-            Out { json: value, human }
-        }));
-    }
     let paths = Paths::from_env()?;
     if !matches!(&cmd, Some(Cmd::Serve | Cmd::Hold { .. } | Cmd::Connect { .. })) {
         crate::platform::legacy_bundle_notice(&paths.state);
@@ -384,15 +388,13 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
     let pick = |given: String| target((!given.is_empty()).then_some(given));
     let pick_finished = |given: String| crate::cli::target(&paths, (!given.is_empty()).then_some(given), json, true);
     Ok(Some(match cmd {
-        Cmd::Home { .. } => unreachable!(),
-        Cmd::Join(args) => {
-            let value = crate::home::join(&paths, args).map_err(|e| {
-                let kind = if crate::home::was_removed(&e) { "home_removed" } else { "home" };
-                RpcError::new(kind, e.to_string(), "")
-            })?;
-            let human = format!("joined Home as {}", value["joined"].as_str().unwrap_or_default());
-            Out { json: value, human }
+        Cmd::Login(args) => login(&paths, args)?,
+        Cmd::Invite(args) => {
+            let tty_size = (!json && std::io::stdout().is_terminal()).then(crate::attach::window_size);
+            invite(args, call, tty_size)?
         }
+        Cmd::Join(args) => join(&paths, args)?,
+        Cmd::Network { action } => network(&paths, action, call)?,
         Cmd::Serve => {
             // Serving starts single-threaded. Never pass this core's parent pane token on.
             unsafe { std::env::remove_var(crate::resume::TOKEN) };
@@ -554,6 +556,8 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             let human = r["path"].as_str().unwrap_or_default().to_string();
             Out { json: r, human }
         }
+        Cmd::Stream { on, cwd, argv } => streams::run(streams::command(paths, on, cwd, argv)),
+        Cmd::Forward { machine, ports } => streams::run(streams::forward(paths, machine, ports)),
         Cmd::Exec(mut p) => {
             if p.on.is_none() {
                 p.cwd = from_here(p.cwd);
@@ -774,9 +778,9 @@ fn connect(paths: &Paths) -> Result<(), RpcError> {
         forward(&mut std::io::BufReader::new(&mut *crate::platform::console::stdin()), &mut to_core, &input);
         let mut owed = input.lock().unwrap();
         owed.input_done = true;
-        // A pipe can't half-close, so on Windows the core never sees this end:
-        // close once every plain request has its reply.
-        if cfg!(unix) || owed.replies == 0 {
+        // Transports without half-close (Windows pipes, loopback TCP) cannot
+        // distinguish SHUT_WR from disconnect: close once plain replies finish.
+        if to_core.supports_half_close() || owed.replies == 0 {
             let _ = to_core.shutdown(std::net::Shutdown::Write);
         }
     });
@@ -797,7 +801,7 @@ fn connect(paths: &Paths) -> Result<(), RpcError> {
             owed.replies = owed.replies.saturating_sub(1);
             counting = !(owed.plain_ended && owed.replies == 0);
         }
-        if cfg!(windows) && owed.input_done && owed.replies == 0 {
+        if !stream.supports_half_close() && owed.input_done && owed.replies == 0 {
             break;
         }
     }
@@ -880,6 +884,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("read", "terminal.read"),
     ("put", "terminal.put"),
     ("exec", "machine.exec"),
+    ("stream", "stream.open"),
+    ("forward", "stream.check"),
+    ("forward", "stream.open"),
     ("file read", "file.read"),
     ("file write", "file.write"),
     ("file edit", "file.edit"),
@@ -890,14 +897,22 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("server status", "server.status"),
     ("server stop", "server.stop"),
     ("server restart", "server.restart"),
-    ("home block", "home.block"),
-    ("home status", "home.status"),
-    ("home leave", "home.leave"),
+    ("invite", "network.invite.create"),
+    ("invite", "network.invite.list"),
+    ("invite", "network.invite.cancel"),
+    ("network login start", "network.login.start"),
+    ("network login wait", "network.login.wait"),
+    ("network login cancel", "network.login.cancel"),
+    ("network status", "network.status"),
+    ("network leave", "network.leave"),
+    ("network relays", "network.relays"),
     ("machine add", "machine.add"),
     ("machine ls", "machine.list"),
     ("machine login", "machine.connect"),
     ("machine rename", "machine.rename"),
     ("machine rm", "machine.rm"),
+    ("machine access", "machine.access"),
+    ("machine block", "machine.block"),
 ];
 /// Methods without a command: handshake, opaque document storage, and the
 /// pieces of a put between cores.

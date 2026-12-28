@@ -73,7 +73,7 @@ It must carry stdin and stdout unchanged and ask no questions:
 
 ```sh
 hc machine add --name box --via 'ssh -i /home/me/.ssh/key -o ProxyJump=bastion user@host'
-hc machine add --name sandbox --temp --via 'fly ssh console -a my-app --pty=false -C'
+hc machine add --name sandbox --hidden --via 'fly ssh console -a my-app --pty=false -C'
 ```
 
 The command runs on your local machine. The shell line runs on the destination and connects to hc there.
@@ -104,7 +104,7 @@ when it stops, its terminals stop with it.
 
 ```sh
 sandbox create --name my-box --timeout 1h
-hc machine add --name my-box --temp --install --via '/path/to/vercel-sandbox.py my-box'
+hc machine add --name my-box --hidden --install --via '/path/to/vercel-sandbox.py my-box'
 hc run --bg --on my-box --cwd /vercel/app npm run build
 ```
 

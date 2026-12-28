@@ -4,8 +4,8 @@
 //! Images (APC: kitty graphics) are the other way round: the screen takes
 //! them (they move the cursor) but its replies are dropped, since it can't
 //! show them; a viewer that can answers. Programs read replies in order (DA1
-//! after kitty's query is how they learn images don't work), so the screen's
-//! DA1 after an image waits for the viewer's answer, briefly.
+//! or DSR's `0n` after kitty's query is how they learn images don't work), so
+//! the screen's DA1 and `0n` after an image wait for the viewer's answer, briefly.
 
 use ghostty_vt::Terminal as Screen;
 use std::time::Duration;
@@ -13,7 +13,7 @@ use std::time::Duration;
 mod graphics;
 pub(crate) use graphics::Answers;
 
-/// How long DA1 waits behind an image for a viewer's answer.
+/// How long DA1 and `0n` wait behind an image for a viewer's answer.
 pub fn image_answer_wait() -> Duration {
     crate::input::env_ms("HC_IMAGE_ANSWER_MS", 100)
 }
@@ -30,9 +30,10 @@ pub struct Relay {
     held: Vec<u8>,
     /// Inside an APC: how many reply bytes were waiting when it began.
     apc: Option<usize>,
-    /// The program's latest win32-input-mode request (DEC 9001, ConPTY's ask
-    /// for key events), until taken. The screen doesn't keep it.
-    pub win32_input: Option<bool>,
+    /// Win32 input mode (DEC 9001) at this point in the output stream.
+    pub win32_input: bool,
+    /// Mode 2048 was enabled with no viewer to report the grid.
+    pub(crate) geometry_owed: bool,
     /// An image the screen answered went to viewers, and none has answered yet.
     waiting: bool,
     /// Where, in the screen's pending replies, those after that image begin.
@@ -59,7 +60,7 @@ impl Relay {
         without_resize_reports(&screen.take_responses())
     }
 
-    /// Only DA1 after an image waits until a viewer answers or the wait ends.
+    /// Only DA1 and `0n` after an image wait until a viewer answers or the wait ends.
     /// With no viewer to answer (`answering`
     /// false), everything goes. Returns the wait that began, which the caller
     /// ends with `expire` after `image_answer_wait()`.
@@ -70,12 +71,19 @@ impl Relay {
         report_geometry: bool,
     ) -> (Vec<u8>, Option<u64>) {
         let replies = screen.take_responses();
+        if self.geometry_owed
+            && (!screen.dec_mode(2048) || (report_geometry && without_resize_reports(&replies).len() != replies.len()))
+        {
+            self.geometry_owed = false;
+        }
         let filter = |bytes: &[u8]| if report_geometry { bytes.to_vec() } else { without_resize_reports(bytes) };
         if !answering {
             self.queries.clear();
             self.wait_started = false;
             let mut now = self.end_wait();
-            now.extend(filter(&replies));
+            let filtered = filter(&replies);
+            self.geometry_owed |= filtered.len() != replies.len() && screen.dec_mode(2048);
+            now.extend(filtered);
             return (now, None);
         }
         let split = match self.behind_from.take() {
@@ -87,7 +95,7 @@ impl Relay {
         let after = filter(&replies[split..]);
         let mut i = 0;
         while i < after.len() {
-            if let Some(n) = da1_len(&after[i..]) {
+            if let Some(n) = end_marker_len(&after[i..]) {
                 self.behind.extend_from_slice(&after[i..i + n]);
                 i += n;
                 continue;
@@ -129,6 +137,10 @@ impl Relay {
     /// Feeds program output; returns what viewers should get. Replies the
     /// screen produced are left in it for the caller to send to the program.
     pub fn feed(&mut self, screen: &mut Screen, input: &[u8]) -> Vec<u8> {
+        self.feed_pty(screen, input, crate::platform::CONPTY)
+    }
+
+    fn feed_pty(&mut self, screen: &mut Screen, input: &[u8], conpty: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len());
         let mut run = 0;
         for (i, &b) in input.iter().enumerate() {
@@ -146,12 +158,17 @@ impl Relay {
                 if maybe_query {
                     let before = screen.pending_responses();
                     screen.write(&seq);
+                    if conpty && seq == b"\x1b[?9001$p" {
+                        // Ghostty doesn't track this mode. Keep the reply in its original position.
+                        let reply = if self.win32_input { b"\x1b[?9001;1$y" } else { b"\x1b[?9001;2$y" };
+                        screen.replace_response(before, b"\x1b[?9001;0$y", reply);
+                    }
                     if screen.pending_responses() == before {
                         out.extend_from_slice(&seq); // not answered here: the viewer may
                     }
                 } else {
                     if let Some(on) = win32_input(&seq) {
-                        self.win32_input = Some(on);
+                        self.win32_input = on;
                     }
                     if seq == b"\x1b_" {
                         self.apc = Some(screen.pending_responses());
@@ -245,6 +262,11 @@ impl Relay {
     }
 }
 
+/// The replies programs read up to after a query: DA1, or DSR's `0n`.
+pub(crate) fn end_marker_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.starts_with(b"\x1b[0n") { Some(4) } else { da1_len(bytes) }
+}
+
 pub(crate) fn da1_len(bytes: &[u8]) -> Option<usize> {
     let rest = bytes.strip_prefix(b"\x1b[?")?;
     let n = rest.iter().take_while(|b| b.is_ascii_digit() || **b == b';').count();
@@ -292,6 +314,33 @@ mod tests {
 
     fn feed_bytewise(relay: &mut Relay, screen: &mut Screen, input: &[u8]) -> Vec<u8> {
         input.iter().flat_map(|b| relay.feed(screen, std::slice::from_ref(b))).collect()
+    }
+
+    #[test]
+    fn win32_input_queries_follow_mode_changes_in_order() {
+        let input = b"\x1b[?9001$p\x1b[?9001;2004h\x1b[?2004$p\x1b[?9001$p\x1b[?2004;9001l\x1b[?9001$p\x1b[?2004$p";
+        for chunk in [1, input.len()] {
+            let mut screen = Screen::new(80, 24, 1 << 20);
+            let mut relay = Relay::default();
+            let mut out = Vec::new();
+            let mut replies = Vec::new();
+            for bytes in input.chunks(chunk) {
+                out.extend(relay.feed_pty(&mut screen, bytes, true));
+                replies.extend(relay.take_replies(&mut screen, false, false).0);
+            }
+            assert_eq!(out, b"\x1b[?9001;2004h\x1b[?2004;9001l");
+            assert_eq!(
+                String::from_utf8_lossy(&replies),
+                "\x1b[?9001;2$y\x1b[?2004;1$y\x1b[?9001;1$y\x1b[?9001;2$y\x1b[?2004;2$y"
+            );
+        }
+    }
+
+    #[test]
+    fn win32_input_is_unknown_without_conpty() {
+        let mut screen = Screen::new(80, 24, 1 << 20);
+        Relay::default().feed_pty(&mut screen, b"\x1b[?9001h\x1b[?9001$p", false);
+        assert_eq!(screen.take_responses(), b"\x1b[?9001;0$y");
     }
 
     #[test]
@@ -406,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn only_da1_waits_and_answers_must_be_complete_and_correlated() {
+    fn only_end_markers_wait_and_answers_must_be_complete_and_correlated() {
         let mut screen = Screen::new(80, 24, 1 << 20);
         let mut relay = Relay::default();
         let mut viewer = Answers::default();
@@ -415,7 +464,8 @@ mod tests {
         relay.feed(&mut screen, probe);
         relay.expect_answers([&mut viewer, &mut second].into_iter());
         let (now, wait) = relay.take_replies(&mut screen, true, false);
-        assert_eq!(now, b"\x1b[1;1R\x1b[0n", "prompt queries must not wait");
+        // ratatui-image reads up to DSR's `0n`, as others read up to DA1.
+        assert_eq!(now, b"\x1b[1;1R", "prompt queries must not wait");
         for part in [
             b"\x1b[200~\x1b_Gi=31;OK\x1b\\\x1b[201~".as_slice(),
             b"\x1b[200~\x1b_Garbitrary pasted text\x1b[201~",
@@ -428,7 +478,7 @@ mod tests {
         ] {
             assert!(relay.answered(&viewer.feed(part)).is_empty());
         }
-        assert_eq!(relay.answered(&viewer.feed(b"\\")), b"\x1b[?62;22c");
+        assert_eq!(relay.answered(&viewer.feed(b"\\")), b"\x1b[?62;22c\x1b[0n");
         assert!(relay.expire(wait.unwrap()).is_empty());
 
         // The second viewer's duplicate belongs to the first query, even
@@ -437,14 +487,14 @@ mod tests {
         relay.expect_answers([&mut viewer, &mut second].into_iter());
         let (_, wait) = relay.take_replies(&mut screen, true, false);
         assert!(relay.answered(&second.feed(b"\x1b_Gi=31;OK\x1b\\")).is_empty());
-        assert_eq!(relay.answered(&viewer.feed(b"\x1b_Gi=31;OK\x1b\\")), b"\x1b[?62;22c");
+        assert_eq!(relay.answered(&viewer.feed(b"\x1b_Gi=31;OK\x1b\\")), b"\x1b[?62;22c\x1b[0n");
         assert!(relay.expire(wait.unwrap()).is_empty());
 
         // An expired query's late answer cannot release a newer ID's DA1.
         relay.feed(&mut screen, probe);
         relay.expect_answers(std::iter::once(&mut viewer));
         let (_, wait) = relay.take_replies(&mut screen, true, false);
-        assert_eq!(relay.expire(wait.unwrap()), b"\x1b[?62;22c");
+        assert_eq!(relay.expire(wait.unwrap()), b"\x1b[?62;22c\x1b[0n");
         relay.feed(&mut screen, b"\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
         relay.expect_answers(std::iter::once(&mut viewer));
         let (_, wait) = relay.take_replies(&mut screen, true, false);

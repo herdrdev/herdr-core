@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod framed;
+pub mod holder;
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
@@ -306,6 +307,21 @@ pub fn script(s: &Session, body: &str) -> String {
         "r(){{ printf '\\033]7501;%s\\033\\\\' \"$1\"; }}; w(){{ while [ ! -e {}/$1 ]; do sleep 0.02; done; }}; {body}",
         s.root.display()
     )
+}
+
+pub fn as_parent(s: &Session, parent: &str, args: &[&str]) -> Value {
+    let out = s.cmd().env("HC_TERMINAL_ID", parent).arg("--json").args(args).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+pub fn named_core(name: &str) -> Session {
+    let s = Session::new();
+    let state = s.root.join("state/herdr-core/test");
+    std::fs::create_dir_all(&state).unwrap();
+    let info = serde_json::json!({"id": herdr_core::platform::random_hex(), "name": name});
+    std::fs::write(state.join("core.json"), info.to_string()).unwrap();
+    s
 }
 
 /// A named executable fixture, so reporting agents are distinct from root shells.

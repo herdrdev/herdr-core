@@ -44,21 +44,6 @@ pub(super) fn up_to_date(paths: &Paths, release: &str, human: String) -> Result<
             out.human.push_str(&format!("; older core restarted (pid {}), terminals kept", status["pid"]));
         }
     }
-    if let Some(home_version) = crate::home::running_version()
-        && (home_version.is_empty() || older(&format!("hc {home_version}"), &this))
-        && let Ok(exe) = std::env::current_exe()
-    {
-        match crate::home::restart_with(&exe) {
-            Ok(()) => {
-                out.json["home_restarted"] = true.into();
-                out.human.push_str("; older Home restarted");
-            }
-            Err(err) => {
-                out.json["home_restarted"] = false.into();
-                out.human.push_str(&format!("; older Home could not be restarted ({err}); run `hc home init` with `--ip` or `--host` again if this is a public Home"));
-            }
-        }
-    }
     Ok(out)
 }
 
@@ -156,23 +141,11 @@ pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Resu
     } else {
         call(paths, "server.status", json!({}))?
     };
-    let mut human = format!(
+    let human = format!(
         "{shown}: {was} -> {now}; core running again (pid {}), terminals kept{}",
         status["pid"],
         crate::platform::privacy_upgrade_notice(&dest)
     );
-    let mut json = json!({"path": shown, "was": was, "now": now, "restarted": restarted, "pid": status["pid"]});
-    if crate::home::running_version().is_some() {
-        match crate::home::restart_with(&dest) {
-            Ok(()) => {
-                json["home_restarted"] = true.into();
-                human.push_str("; Home restarted");
-            }
-            Err(err) => {
-                json["home_restarted"] = false.into();
-                human.push_str(&format!("; Home could not be restarted ({err}); run `hc home init` with `--ip` or `--host` again if this is a public Home"));
-            }
-        }
-    }
+    let json = json!({"path": shown, "was": was, "now": now, "restarted": restarted, "pid": status["pid"]});
     Ok(Out { json, human })
 }

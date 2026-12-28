@@ -13,12 +13,12 @@ struct RunGrant<'a> {
     keep: bool,
 }
 
-/// Callback grant key stored in `t.afar`. Home grants are bound to the
-/// authenticated `(home_id, member_key)` so a new key reusing a retired core id
+/// Callback grant key stored in `t.afar`. Network grants are bound to the
+/// authenticated `(network_id, member_key)` so a new key reusing a retired core id
 /// cannot inherit a former member's callback grant.
-pub(crate) fn grant_key(home_id: Option<iroh::EndpointId>, m: &Machine) -> Option<String> {
-    if let Some(member) = m.target.strip_prefix("home:") {
-        Some(format!("home:{}:{member}", home_id?))
+pub(crate) fn grant_key(network_id: Option<[u8; 32]>, m: &Machine) -> Option<String> {
+    if let Some(member) = m.target.strip_prefix(crate::network::TARGET) {
+        Some(format!("net:{}:{member}", crate::network::chain::hex_encode(&network_id?)))
     } else {
         Some(m.id.clone())
     }
@@ -32,8 +32,8 @@ impl<'a> RunGrant<'a> {
         }
         let caller = crate::addr::local(params["caller"].as_str()?, &core.info.id, &core.info.name).ok()?;
         let parent = crate::terminals::parse_id(caller)?;
-        let home_id = core.home().map(|h| h.id());
-        let grant = grant_key(home_id, m)?;
+        let network_id = core.network().map(|n| n.id());
+        let grant = grant_key(network_id, m)?;
         let key = (parent, grant.clone());
         let mut st = core.lock();
         let t = st.reg.terminals.get(&parent)?;
@@ -100,7 +100,7 @@ pub(super) async fn forward_once(core: &Core, m: &Machine, method: &str, mut par
         return Err(RpcError::new(
             "needs_update",
             format!("{}'s hc is older and can't pick its own shell", m.name),
-            crate::machines::update_hint(&m.name, m.is_home()),
+            crate::machines::update_hint(&m.name, m.is_network()),
         ));
     }
     let grant = RunGrant::start(core, m, method, &params);
@@ -112,7 +112,7 @@ pub(super) async fn forward_once(core: &Core, m: &Machine, method: &str, mut par
         "unknown_method" => RpcError::new(
             "needs_update",
             format!("{}'s hc is older and has no {method}", m.name),
-            crate::machines::update_hint(&m.name, m.is_home()),
+            crate::machines::update_hint(&m.name, m.is_network()),
         ),
         _ => e,
     })?;
