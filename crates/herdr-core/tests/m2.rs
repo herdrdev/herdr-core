@@ -726,6 +726,42 @@ fn a_terminal_cannot_attach_to_itself() {
 }
 
 #[test]
+fn recording_to_a_file_does_not_close_an_attach_loop() {
+    for record_first in [true, false] {
+        let s = Session::new();
+        let bin = s.bin.display();
+        let log = s.root.join("recording");
+        let a = run(&s, &["sh", "-c", "echo from-a; exec sh"]);
+        let b = run(&s, &["sh", "-c", "echo from-b; exec sh"]);
+        let record = || {
+            s.json(&["send", &a, &format!("{bin} attach --observe {b} > {} </dev/null &", log.display())]);
+        };
+        let recorded = |marker: &str| std::fs::read_to_string(&log).unwrap_or_default().contains(marker);
+        if record_first {
+            record();
+            wait_until("recording b", || recorded("from-b"));
+        }
+        s.json(&["send", &b, &format!("{bin} attach {a}")]);
+        wait_until("b shows a", || text(&s, &b).contains("from-a"));
+        if !record_first {
+            record();
+        }
+        wait_until("recording b showing a", || recorded("from-a"));
+    }
+}
+
+#[test]
+fn a_pipe_can_still_show_the_attached_terminal() {
+    let s = Session::new();
+    let bin = s.bin.display();
+    let a = run(&s, &["sh", "-c", "echo from-a; exec sh"]);
+    let b = run(&s, &["sh", "-c", &format!("{bin} attach {a}")]);
+    wait_until("b shows a", || text(&s, &b).contains("from-a"));
+    s.json(&["send", &a, &format!("{bin} attach --observe {b} | tee /dev/null")]);
+    wait_until("loop refused", || text(&s, &a).contains("already shows"));
+}
+
+#[test]
 fn a_terminal_cannot_attach_to_one_that_shows_it() {
     // c shows b shows a: a showing either would send the same output round forever.
     let s = Session::new();

@@ -209,7 +209,9 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
     };
 
     let (cols, rows) = window_size();
-    let caller = crate::client::terminal_id();
+    // A regular file can't feed output back to this terminal. A pipe still can (tee).
+    let caller = crate::client::terminal_id()
+        .filter(|_| !crate::platform::console::stdout().metadata().is_ok_and(|m| m.is_file()));
     let params = json!({
         "terminal": terminal, "observe": observe, "history": history, "caller": caller,
         "cols": cols, "rows": rows, "display": facts, "size_control": !observe
