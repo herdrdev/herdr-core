@@ -36,6 +36,11 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
     waiting.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| if a.2 { b.1.cmp(&a.1) } else { a.1.cmp(&b.1) }));
     for (key @ (_, here), was_active_at, _) in waiting {
         let Some(r) = core.lock().relayed.get(&key).cloned() else { continue };
+        // Queued before the attach goes out, so nothing of the new line can come first.
+        if r.params["line_changes"] == true {
+            let number = line.number.load(Ordering::Relaxed);
+            r.conn.with(|out| out.size_marker(here, wire::LINE, &number.to_le_bytes()));
+        }
         // The screen is painted again; the viewer already has its history.
         let mut params = r.params.clone();
         params["history"] = 0.into();
@@ -159,6 +164,7 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
             let size_control = params["size_control"] == true && r["size_control"] == true;
             r["size_control"] = size_control.into();
             params["size_control"] = size_control.into();
+            r["line_changes"] = (params["line_changes"] == true).into();
             let automatic_input = automatic_input(&line, &r);
             r["automatic_input"] = automatic_input.into();
             let viewer = Relayed {

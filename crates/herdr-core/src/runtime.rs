@@ -94,6 +94,8 @@ pub struct State {
     /// The line to each machine, by its core id, and the task keeping it up.
     pub lines: HashMap<String, crate::remote::LineState>,
     pub line_tasks: HashMap<String, tokio::task::AbortHandle>,
+    /// How many lines each machine has had, by its core id: the number of the current one.
+    pub line_numbers: HashMap<String, u64>,
     /// Viewers here on terminals there, by (connection, channel here).
     pub relayed: HashMap<(usize, u32), crate::remote::Relayed>,
     /// Cores that dialed in, by id (kept), and the line to each while connected.

@@ -13,6 +13,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "line_changes": {
+            "default": false,
+            "description": "This stream sends LINE (kind 8). Always false for a terminal here.",
+            "type": "boolean"
+          },
           "resize_notifications": {
             "description": "True only when the entire path sends RESIZE before replacement paints.\nFalse or absent means the observer must track size changes separately.",
             "type": "boolean"
@@ -659,6 +664,15 @@
             "description": "Member public key (hex), for network devices.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "line": {
+            "description": "The number of the line it is connected over: it changes with every new line.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -3634,6 +3648,16 @@
             "format": "uint",
             "minimum": 0,
             "type": "integer"
+          }
+        },
+        {
+          "description": "Understands LINE (kind 8), sent when the line to the terminal's machine is replaced.",
+          "name": "line_changes",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Understands LINE (kind 8), sent when the line to the terminal's machine is replaced.",
+            "type": "boolean"
           }
         },
         {

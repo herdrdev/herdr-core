@@ -64,6 +64,8 @@ pub struct Line {
     /// Stream channel there -> the viewer here.
     streams: Mutex<HashMap<u32, Stream>>,
     next: AtomicU64,
+    /// Which line to this machine it is, counted from 1.
+    number: AtomicU64,
     /// The events subscription that keeps this machine's mirror: its call id,
     /// then its channel, and a line of events not yet whole.
     mirror: Mutex<(u64, Option<u32>, Vec<u8>)>,
@@ -92,6 +94,7 @@ impl Line {
             pending: Mutex::default(),
             streams: Mutex::default(),
             next: AtomicU64::new(2),
+            number: AtomicU64::new(0),
             mirror: Mutex::default(),
             bulk: Default::default(),
             retired: Default::default(),
@@ -247,6 +250,9 @@ pub struct MachineView {
     /// Since when it is not connected (ms since the epoch).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since_ms: Option<u64>,
+    /// The number of the line it is connected over: it changes with every new line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     /// When this local SSH entry hides a network member with the same core id, that member's name.
@@ -277,7 +283,12 @@ pub fn view(st: &State, m: &Machine) -> MachineView {
         Some(LineState::NeedsUpdate { since_ms }) => ("needs_update", Some(*since_ms), None),
         Some(LineState::Unreachable { since_ms, why }) => ("unreachable", Some(*since_ms), Some(why.clone())),
     };
+    let line = match st.lines.get(&m.id) {
+        Some(LineState::Connected(line)) => Some(line.number.load(Ordering::Relaxed)),
+        _ => None,
+    };
     MachineView {
+        line,
         machine: m.clone(),
         network: m.is_network(),
         state: state.into(),
@@ -508,6 +519,9 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     let line = Line::new(frames, &d.hello, d.network.clone());
     {
         let mut st = core.lock();
+        let number = st.line_numbers.entry(m.id.clone()).or_default();
+        *number += 1;
+        line.number.store(*number, Ordering::Relaxed);
         st.lines.insert(m.id.clone(), LineState::Connected(line.clone()));
         for message in st.machine_outbox.remove(&m.id).unwrap_or_default() {
             line.message(&message);

@@ -493,6 +493,10 @@ pub struct AttachParams {
     #[arg(skip)]
     #[serde(default)]
     pub size_control: bool,
+    /// Understands LINE (kind 8), sent when the line to the terminal's machine is replaced.
+    #[arg(skip)]
+    #[serde(default)]
+    pub line_changes: bool,
     /// Scrollback lines to show first (main screen only).
     #[arg(long, default_value_t = 0)]
     #[serde(default)]
@@ -529,6 +533,9 @@ pub struct AttachResult {
     pub automatic_input: bool,
     /// The entire attach path supports ordered SIZE_CONTROL (kind 7).
     pub size_control: bool,
+    /// This stream sends LINE (kind 8). Always false for a terminal here.
+    #[serde(default)]
+    pub line_changes: bool,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Default)]
