@@ -5,6 +5,8 @@ mod common;
 mod shutdown_guard;
 
 use common::*;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -16,7 +18,7 @@ impl Drop for Guard {
     }
 }
 
-fn systemd_session() -> Session {
+fn systemd_session() -> (Guard, Session) {
     let uid = unsafe { libc::getuid() };
     let run = format!("/run/user/{uid}");
     assert!(PathBuf::from(&run).join("systemd/private").exists(), "no systemd user manager at {run}");
@@ -34,7 +36,10 @@ fn systemd_session() -> Session {
         ("XDG_RUNTIME_DIR".into(), run),
         ("HC_SOCKET".into(), s.root.join("core.sock").display().to_string()),
     ]);
-    s
+    let log = s.root.join("state/herdr-core/test/core.log");
+    let mut stop = s.program("systemctl");
+    stop.args(["--user", "stop", &shutdown_guard::shutdown_guard(&log)]);
+    (Guard(stop), s)
 }
 
 /// The cgroup a process is in, as a path under /sys/fs/cgroup.
@@ -51,19 +56,18 @@ fn name(dir: &std::path::Path) -> String {
 #[test]
 #[ignore = "needs cgroup v2 and a systemd user manager with lingering already enabled"]
 fn each_terminal_gets_its_own_cgroup_under_the_holder_service() {
-    let _guard; // Drop after the session, which still uses the service.
-    let s = systemd_session();
-    let log = s.root.join("state/herdr-core/test/core.log");
-    let mut stop = s.program("systemctl");
-    stop.args(["--user", "stop", &shutdown_guard::shutdown_guard(&log)]);
-    _guard = Guard(stop);
-    let program = ["python3", "-I", "-c", "b = bytearray(16 << 20); import time; time.sleep(60)"];
-    let (a, b) = (run(&s, &program), run(&s, &program));
+    let (_guard, s) = systemd_session();
+    let a = run(&s, &["python3", "-I", "-c", "b = bytearray(16 << 20); import time; time.sleep(60)"]);
+    let pid_file = s.root.join("child.pid");
+    let b = run(&s, &["sh", "-c", "sleep 60 & echo $! > \"$1\"; wait", "sh", pid_file.to_str().unwrap()]);
     let (pa, pb) = (get(&s, &a)["pid"].as_u64().unwrap(), get(&s, &b)["pid"].as_u64().unwrap());
     let (ga, gb) = (cgroup(pa), cgroup(pb));
 
     assert_eq!(name(&ga), a, "{ga:?}");
     assert_eq!(name(&gb), b, "{gb:?}");
+    wait_until("the terminal starts a child", || fs::read_to_string(&pid_file).is_ok_and(|s| s.ends_with('\n')));
+    let child_pid = fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();
+    assert_eq!(cgroup(child_pid), gb);
     let service = ga.parent().unwrap().to_path_buf();
     assert_eq!(gb.parent().unwrap(), service);
     assert!(name(&service).starts_with("hc-hold-") && name(&service).ends_with(".service"), "{service:?}");
@@ -87,4 +91,48 @@ fn each_terminal_gets_its_own_cgroup_under_the_holder_service() {
     assert!(!ga.exists(), "{ga:?} still there after {a} ended");
     assert!(gb.exists(), "{b} keeps its group");
     assert!(control.is_dir(), "systemd's group survives terminal cleanup");
+}
+
+#[test]
+#[ignore = "needs cgroup v2 and a systemd user manager with lingering already enabled"]
+fn terminal_starts_when_its_cgroup_cannot_be_created() {
+    let (_guard, s) = systemd_session();
+    let a = run(&s, &["sleep", "60"]);
+    let ga = cgroup(get(&s, &a)["pid"].as_u64().unwrap());
+    assert_eq!(name(&ga), a, "{ga:?}");
+    let service = ga.parent().unwrap();
+    let limit = service.join("cgroup.max.descendants");
+
+    fs::write(&limit, "0").unwrap();
+    let b = run(&s, &["sleep", "60"]);
+    assert_eq!(cgroup(get(&s, &b)["pid"].as_u64().unwrap()), service.join("holder"));
+
+    fs::write(&limit, "max").unwrap();
+    let c = run(&s, &["sleep", "60"]);
+    assert_eq!(cgroup(get(&s, &c)["pid"].as_u64().unwrap()), service.join(&c));
+    assert!(ga.exists(), "{a} keeps its group");
+}
+
+#[test]
+#[ignore = "needs cgroup v2 and a non-root systemd user manager with lingering already enabled"]
+fn terminal_starts_when_it_cannot_join_its_cgroup() {
+    let (_guard, s) = systemd_session();
+    let a = run(&s, &["sleep", "60"]);
+    let ga = cgroup(get(&s, &a)["pid"].as_u64().unwrap());
+    assert_eq!(name(&ga), a, "{ga:?}");
+    let service = ga.parent().unwrap();
+    let procs = service.join("cgroup.procs");
+    let perms = fs::metadata(&procs).unwrap().permissions();
+    // Migration checks write access at the common ancestor, not just the destination.
+    fs::set_permissions(&procs, fs::Permissions::from_mode(perms.mode() & !0o222)).unwrap();
+    let b = run(&s, &["sleep", "60"]);
+    fs::set_permissions(&procs, perms).unwrap();
+    assert_eq!(cgroup(get(&s, &b)["pid"].as_u64().unwrap()), service.join("holder"));
+    let unused = service.join(&b);
+    assert!(unused.is_dir(), "the destination was created");
+
+    assert!(s.hc(&["kill", &b]).status.success());
+    wait_until("fallback terminal finished", || get(&s, &b)["state"] == "finished");
+    assert!(!unused.exists(), "the unused cgroup was not swept");
+    assert_eq!(cgroup(get(&s, &a)["pid"].as_u64().unwrap()), ga);
 }

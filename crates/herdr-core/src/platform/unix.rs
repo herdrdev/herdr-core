@@ -845,7 +845,17 @@ pub fn spawn_pty(
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));
     #[cfg(target_os = "linux")]
-    let group = super::cgroup::group(name)?;
+    let fallback = |e| {
+        let _ = writeln!(io::stderr(), "holder: {name} stays in the holder's cgroup: {e}");
+    };
+    #[cfg(target_os = "linux")]
+    let group = super::cgroup::group(name).unwrap_or_else(|e| {
+        fallback(e);
+        None
+    });
+    // Report join errors in the direction opposite the PTY wakeup.
+    #[cfg(target_os = "linux")]
+    let (joining, report_to) = (group.is_some(), stop.as_raw_fd());
     unsafe {
         cmd.pre_exec(move || {
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
@@ -854,12 +864,16 @@ pub fn spawn_pty(
             // Before exec, so everything the program uses is charged to its terminal.
             #[cfg(target_os = "linux")]
             if let Some(group) = &group {
-                group.join()?;
+                group.join(report_to);
             }
             Ok(())
         });
     }
     let child = cmd.spawn()?;
+    #[cfg(target_os = "linux")]
+    if joining && let Some(e) = super::cgroup::join_error(stop_sender.as_raw_fd()) {
+        fallback(e);
+    }
     Ok((Pty { master, stop, _stop_sender: stop_sender, signaled_foreground: AtomicI32::new(0) }, child))
 }
 

@@ -1,8 +1,8 @@
 //! Separate terminal cgroups let systemd-oomd kill one terminal without killing the holder.
 
 use std::fs::{self, File};
-use std::io;
-use std::os::fd::AsRawFd;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -19,7 +19,7 @@ static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
 pub fn setup() {
     ROOT.get_or_init(|| {
         divide().unwrap_or_else(|e| {
-            eprintln!("holder: terminals share the holder's cgroup: {e}");
+            let _ = writeln!(io::stderr(), "holder: terminals share the holder's cgroup: {e}");
             None
         })
     });
@@ -40,7 +40,7 @@ fn divide() -> io::Result<Option<PathBuf>> {
     if !wanted.is_empty() {
         // Missing controllers do not prevent per-terminal process isolation.
         if let Err(e) = fs::write(root.join("cgroup.subtree_control"), &wanted) {
-            eprintln!("holder: terminal cgroups without {wanted}: {e}");
+            let _ = writeln!(io::stderr(), "holder: terminal cgroups without {wanted}: {e}");
         }
     }
     Ok(Some(root))
@@ -59,13 +59,21 @@ pub fn group(name: &str) -> io::Result<Option<Group>> {
 }
 
 impl Group {
-    /// Moves the calling process into the group. Async-signal-safe, for between fork and exec.
-    pub fn join(&self) -> io::Result<()> {
+    /// Moves the child into its group or reports the error without blocking or aborting exec.
+    pub fn join(&self, report_to: RawFd) {
         if unsafe { libc::write(self.0.as_raw_fd(), b"0".as_ptr().cast(), 1) } < 0 {
-            return Err(io::Error::last_os_error());
+            let errno = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO).to_ne_bytes();
+            unsafe {
+                libc::send(report_to, errno.as_ptr().cast(), errno.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
+            };
         }
-        Ok(())
     }
+}
+
+pub fn join_error(report_from: RawFd) -> Option<io::Error> {
+    let mut errno = [0; size_of::<libc::c_int>()];
+    let n = unsafe { libc::recv(report_from, errno.as_mut_ptr().cast(), errno.len(), libc::MSG_DONTWAIT) };
+    (n == errno.len() as isize).then(|| io::Error::from_raw_os_error(libc::c_int::from_ne_bytes(errno)))
 }
 
 /// Serialize cleanup with group creation and spawn so it cannot remove a group before its child joins.
