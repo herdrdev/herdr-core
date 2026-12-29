@@ -201,6 +201,8 @@ fn ssh(paths: &crate::paths::Paths, target: &str, extra: &[&str]) -> std::proces
     }
     #[cfg(windows)]
     let _ = (paths, target); // Windows OpenSSH has no ControlMaster support.
+    // Forwards in ~/.ssh/config are for the user's own ssh: ours would hold their ports.
+    ssh.args(["-o", "ClearAllForwardings=yes"]);
     for option in extra {
         ssh.args(["-o", option]);
     }
@@ -692,6 +694,14 @@ mod tests {
             );
         }
         assert_eq!(default_name("t14!", |_| false), None);
+    }
+
+    #[test]
+    fn ssh_leaves_the_forwards_in_the_users_config_alone() {
+        let paths = crate::paths::Paths::from_env().unwrap();
+        let cmd = pipe(&paths, Reach { target: "box", via: false }, None, false).unwrap();
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert!(args.windows(2).any(|a| a == ["-o", "ClearAllForwardings=yes"]), "{args:?}");
     }
 
     #[test]
