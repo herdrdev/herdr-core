@@ -347,10 +347,6 @@ pub(crate) fn default_draft_timeout() -> Duration {
     env_ms("HC_DRAFT_MS", 60_000)
 }
 
-pub(crate) fn draft_timeout(config: &std::path::Path) -> Duration {
-    crate::config::delivery(config).draft_wait.unwrap_or_else(default_draft_timeout)
-}
-
 /// How long `send` watches for the program to start working.
 fn started_window() -> Duration {
     env_ms("HC_STARTED_MS", 5000)
@@ -412,10 +408,14 @@ impl Core {
         submits: bool,
         prepare: impl FnOnce(&State, &Terminal) -> Result<(T, Vec<Step>), RpcError>,
     ) -> Result<T, RpcError> {
-        let draft = draft_timeout(&self.paths.config);
         let queue = self.lock().queues.entry(id).or_default().clone();
         let sends = self.lock().sends.entry(id).or_default().clone();
         let _send_turn = if submits { Some(sends.lock().await) } else { None };
+        let draft = if submits {
+            crate::config::delivery(self.config.fresh().await).draft_wait.unwrap_or_else(default_draft_timeout)
+        } else {
+            Duration::ZERO
+        };
         let mut prepare = Some(prepare);
         let (out, steps, _turn, _busy) = 'waiting: loop {
             if submits {

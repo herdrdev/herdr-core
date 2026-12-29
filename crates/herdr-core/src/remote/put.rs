@@ -49,7 +49,7 @@ pub(super) async fn forward(core: &Core, m: &Machine, params: Value) -> Result<V
         return Err(too_big());
     }
     // Each step has the ordinary deadline; the whole put takes what the link needs.
-    let deadline = crate::config::load(&core.paths.config).unwrap_or_default().machine_timeout();
+    let deadline = core.config.fresh().await.unwrap_or_default().machine_timeout();
     // Named here, so a begin whose answer never comes can still be aborted.
     let transfer = crate::platform::random_hex();
     let mut abort = Abort { line: &line, transfer: &transfer, armed: false };

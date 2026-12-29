@@ -3,16 +3,16 @@
 use super::*;
 
 /// The given seconds, else config `wait_timeout`, else 180.
-pub(super) fn wait_timeout(core: &Core, given: Option<f64>) -> Result<Duration, RpcError> {
+pub(super) async fn wait_timeout(core: &Core, given: Option<f64>) -> Result<Duration, RpcError> {
     let secs = match given {
         Some(s) => s,
-        None => crate::config::delivery(&core.paths.config).wait_timeout.unwrap_or(180.0),
+        None => crate::config::delivery(core.config.fresh().await).wait_timeout.unwrap_or(180.0),
     };
     Ok(seconds(Some(secs))?.unwrap_or_default())
 }
 
 pub(super) async fn terminal_wait(core: Ctx<'_>, p: WaitParams) -> Result<WaitResult, RpcError> {
-    let timeout = wait_timeout(core, p.timeout)?;
+    let timeout = wait_timeout(core, p.timeout).await?;
     if let Some(mode) = p.children {
         let result = wait_children_everywhere(core, &p, &word(&mode), timeout).await;
         core.flush_observed().await?;
