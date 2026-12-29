@@ -19,6 +19,20 @@ pub struct Events {
     pub(crate) subs: Vec<Sub>,
 }
 
+impl Events {
+    pub(crate) fn rename_machine(&mut self, old: &str, new: &str) {
+        let prefix = format!("{old}/");
+        for sub in &mut self.subs {
+            let filter = &mut sub.filter;
+            for address in filter.terminal.iter_mut().chain(&mut filter.children_of) {
+                if address.starts_with(&prefix) {
+                    address.replace_range(..old.len(), new);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Filter {
     /// One terminal, by its address here (`t7`, `rohan/t7`).

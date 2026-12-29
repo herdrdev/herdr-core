@@ -33,6 +33,108 @@ fn join(core: &Arc<Core>, id: &str, name: &str, network: bool) -> Arc<Conn> {
 }
 
 #[tokio::test]
+async fn routes_follow_the_network_key_through_first_dial_and_rename() {
+    let root = crate::test_tmp().join(crate::platform::random_hex());
+    let core = start(&root);
+    let net = format!("net:{}", iroh::SecretKey::generate().public());
+    let machine: Machine = serde_json::from_value(json!({
+        "name":"away","id":net,"target":net,"host":"","version":""
+    }))
+    .unwrap();
+    core.lock().machines.push(machine.clone());
+    core.lock().lines.insert(net.clone(), LineState::Connecting);
+    let call = crate::api::Call { core: &core, conn: None, peer: None, plain: None, can_wait: true };
+    let list = crate::api::dispatch(&call, "machine.list", json!({})).await.unwrap();
+    assert_eq!(list["machines"][0]["route_id"], net);
+    let err = route(&core, "machine.exec", &json!({"on":format!("core:{net}")})).err().unwrap();
+    assert_eq!(err.kind, "machine_unknown");
+    let Some((To::Machine(first), _)) = route(&core, "machine.exec", &json!({"on":net})).unwrap() else { panic!() };
+    let conn = Arc::new(Conn::default());
+    let mut pending = Box::pin(attach(&core, &conn, &first, json!({"terminal":"t7"})));
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("still dialing"),
+        _ = tokio::task::yield_now() => {}
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let connected = Line::new(tx, &json!({}), None);
+    {
+        let mut st = core.lock();
+        st.machines[0].id = "learned".into();
+        st.machines[0].name = "renamed".into();
+        crate::network::migrate_machine_id(&mut st, &net, "learned");
+    }
+    core.changed.notify_waiters();
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("binding an id did not finish dialing"),
+        _ = tokio::task::yield_now() => {}
+    }
+    core.lock().lines.insert("learned".into(), LineState::Connected(connected.clone()));
+    core.changed.notify_waiters();
+    let frame = tokio::select! {
+        result = &mut pending => panic!("attach ended before reply: {result:?}"),
+        frame = rx.recv() => frame.unwrap(),
+    };
+    let request: Value = serde_json::from_slice(&frame[wire::HEADER..]).unwrap();
+    connected.take_reply(json!({"id": request["id"], "result": {"channel": 9, "terminal": {"address": "t7"}}}));
+    assert_eq!(pending.await.unwrap()["terminal"]["address"], "renamed/t7");
+    assert_eq!(core.lock().relayed.values().next().unwrap().machine, "learned");
+    for on in [net.as_str(), "core:learned"] {
+        let row = crate::api::dispatch(&call, "machine.connect", json!({"machine":on})).await.unwrap();
+        assert_eq!(row["name"], "renamed");
+        assert_eq!(row["route_id"], net);
+        assert_eq!(row["state"], "connected");
+    }
+
+    // Only SSH remains, with the same core id. Neither its name nor a reverse line is a route to the member.
+    let mut ssh = machine;
+    ssh.id = "learned".into();
+    ssh.via = true;
+    core.lock().machines[0] = ssh;
+    assert_eq!(line(&core, &first).await.err().unwrap().kind, "machine_unknown");
+    join(&core, "reverse", "other", false);
+    for missing in [net.as_str(), "net:", "net:bad", "core:", "core:reverse", "core:missing"] {
+        core.lock().machines[0].name = missing.into();
+        let err = route(&core, "terminal.get", &json!({"terminal":format!("{missing}/t1")})).err().unwrap();
+        assert_eq!(err.kind, "machine_unknown");
+    }
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn subscriptions_follow_renames_before_and_after_the_first_mirror() {
+    let root = crate::test_tmp().join(crate::platform::random_hex());
+    let core = start(&root);
+    let machine: Machine = serde_json::from_value(json!({
+        "name":"away","id":"remote","target":"away","host":"","version":"test"
+    }))
+    .unwrap();
+    core.lock().machines.push(machine.clone());
+    let slot = Mutex::new(None);
+    let call = crate::api::Call { core: &core, conn: None, peer: None, plain: Some(&slot), can_wait: true };
+    let params = json!({"terminal":"core:remote/t7","children_of":"core:remote/t1"});
+    crate::api::dispatch(&call, "events.subscribe", params).await.unwrap();
+    let mut rx = lock(&slot).take().unwrap().rx;
+    let rename = |old, new: &str| {
+        let mut st = core.lock();
+        st.machines[0].name = new.into();
+        rename_mirror(&core, &mut st, &machine.id, old, new);
+    };
+    rename("away", "middle");
+    mirror_replace(&core, &machine, vec![json!({"address":"t7","parent":"t1"})]);
+    rename("middle", "final");
+    for (kind, address) in [("created", "middle/t7"), ("removed", "middle/t7"), ("created", "final/t7")] {
+        let event: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(event["params"]["type"], kind);
+        assert_eq!(event["params"]["terminal"], address);
+    }
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn children_wait_retries_with_the_same_remote_parent() {
     let root = crate::test_tmp().join(crate::platform::random_hex());
     let core = start(&root);

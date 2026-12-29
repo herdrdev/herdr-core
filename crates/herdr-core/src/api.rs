@@ -651,9 +651,13 @@ async fn terminal_interrupt(core: Ctx<'_>, p: InterruptParams) -> Result<Interru
 async fn events_subscribe(core: Ctx<'_>, p: SubscribeParams) -> Result<SubscribeResult, RpcError> {
     use crate::events::{Filter, Sink};
     // A terminal on a machine is named as it is here; one here, by its id.
-    let address = |t: &str| match t.split_once('/').filter(|(m, _)| core.lock().machines.iter().any(|x| x.name == *m)) {
-        Some(_) => Ok(t.to_string()),
-        None => resolve(core, t).map(crate::terminals::address),
+    let address = |t: &str| {
+        if let Some((prefix, local)) = t.split_once('/')
+            && let Some(m) = crate::remote::outbound(&core.lock(), prefix, false)
+        {
+            return Ok(format!("{}/{local}", m.name));
+        }
+        resolve(core, t).map(crate::terminals::address)
     };
     let terminal = p.terminal.as_deref().map(address).transpose()?;
     let children_of = p.children_of.as_deref().map(address).transpose()?;
@@ -888,19 +892,20 @@ async fn machine_list(core: Ctx<'_>, _: Empty) -> Result<MachineListResult, RpcE
 
 async fn machine_connect(core: Ctx<'_>, p: MachineParams) -> Result<crate::remote::MachineView, RpcError> {
     let m = {
-        let st = core.lock();
-        st.machines
-            .iter()
-            .find(|m| m.name == p.machine)
+        let mut st = core.lock();
+        let m = crate::remote::outbound(&st, &p.machine, false)
             .cloned()
-            .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?
+            .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
+        use crate::remote::LineState;
+        if !matches!(st.lines.get(&m.id), Some(LineState::Connected(_) | LineState::Connecting)) {
+            crate::remote::keep_up_locked(core.core, &mut st, m.id.clone());
+        }
+        m
     };
-    let connected = matches!(core.lock().lines.get(&m.id), Some(crate::remote::LineState::Connected(_)));
-    if !connected {
-        crate::remote::keep_up(core.core, m.id.clone());
-        crate::remote::dialed(core, &m.id).await;
-    }
-    Ok(crate::remote::view(&core.lock(), &m))
+    crate::remote::dialed(core, &m).await;
+    let st = core.lock();
+    let saved = crate::remote::current(&st, &m).ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
+    Ok(crate::remote::view(&st, saved))
 }
 
 async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::machines::Machine, RpcError> {

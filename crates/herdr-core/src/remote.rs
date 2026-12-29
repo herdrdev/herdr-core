@@ -239,6 +239,8 @@ pub enum LineState {
 pub struct MachineView {
     #[serde(flatten)]
     pub machine: Machine,
+    /// Stable selector for `on` and terminal addresses: `net:<member key>` or `core:<core id>`.
+    pub route_id: String,
     /// This machine is a member of your network.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network: bool,
@@ -277,9 +279,11 @@ pub fn view(st: &State, m: &Machine) -> MachineView {
         Some(LineState::NeedsUpdate { since_ms }) => ("needs_update", Some(*since_ms), None),
         Some(LineState::Unreachable { since_ms, why }) => ("unreachable", Some(*since_ms), Some(why.clone())),
     };
+    let network = m.is_network();
     MachineView {
         machine: m.clone(),
-        network: m.is_network(),
+        route_id: if network { m.target.clone() } else { format!("{}{}", crate::addr::CORE_PREFIX, m.id) },
+        network,
         state: state.into(),
         since_ms,
         why,
@@ -329,11 +333,15 @@ pub fn start_all(core: &Arc<Core>) {
 /// Dials the machine, holds the line, and dials again after a drop (backing
 /// off to 30 s, or more slowly when a login is needed) until it is removed.
 pub fn keep_up(core: &Arc<Core>, id: String) {
-    let mut st = core.lock();
+    keep_up_locked(core, &mut core.lock(), id);
+}
+
+pub(crate) fn keep_up_locked(core: &Arc<Core>, st: &mut State, id: String) {
+    let Some(machine) = st.machines.iter().find(|m| m.id == id).cloned() else { return };
     if let Some(LineState::Connected(old)) = st.lines.insert(id.clone(), LineState::Connecting) {
         old.close();
     }
-    let task = tokio::spawn(supervise(core.clone(), id.clone()));
+    let task = tokio::spawn(supervise(core.clone(), machine));
     if let Some(old) = st.line_tasks.insert(id, task.abort_handle()) {
         old.abort();
     }
@@ -359,26 +367,16 @@ pub fn forget(core: &Core, st: &mut State, id: &str) {
     }
 }
 
-async fn supervise(core: Arc<Core>, mut id: String) {
+async fn supervise(core: Arc<Core>, machine: Machine) {
     let mut backoff = Duration::from_millis(250);
     let mut login_backoff = Duration::ZERO;
     let mut attempt = 0u32;
-    let mut net_target: Option<String> = None;
     loop {
-        let Some(mut m) = core
-            .lock()
-            .machines
-            .iter()
-            .find(|m| m.id == id || net_target.as_deref().is_some_and(|t| m.target == t))
-            .cloned()
-        else {
-            return;
-        };
-        id.clone_from(&m.id);
-        if m.is_network() {
-            net_target = Some(m.target.clone());
-        }
+        let Some(mut m) = current(&core.lock(), &machine).cloned() else { return };
+        let mut id = m.id.clone();
         let down = |st: &mut State, why: String| {
+            let Some(saved) = current(st, &machine) else { return };
+            let id = saved.id.clone();
             let since_ms = match st.lines.get(&id) {
                 Some(
                     LineState::Unreachable { since_ms, .. }
@@ -398,7 +396,7 @@ async fn supervise(core: Arc<Core>, mut id: String) {
                 "needs_update" => LineState::NeedsUpdate { since_ms },
                 _ => LineState::Unreachable { since_ms, why },
             };
-            st.lines.insert(id.clone(), state);
+            st.lines.insert(id, state);
             if !unchanged {
                 core.changed.notify_waiters();
             }
@@ -777,7 +775,7 @@ fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
 }
 
 pub fn rename_mirror(core: &Core, st: &mut State, id: &str, old: &str, new: &str) {
-    let Some(records) = st.mirrors.remove(id) else { return };
+    let records = st.mirrors.remove(id).unwrap_or_default();
     let mut renamed = std::collections::BTreeMap::new();
     let mut total_bytes = 0usize;
     for record in records.values() {
@@ -795,6 +793,7 @@ pub fn rename_mirror(core: &Core, st: &mut State, id: &str, old: &str, new: &str
     for (address, record) in records {
         core.deliver(st, "removed", &address, json!({}), &record, Some(&record));
     }
+    st.events.rename_machine(old, new);
     for (address, record) in renamed {
         core.deliver(st, "created", &address, record.clone(), &record, None);
     }
@@ -1014,14 +1013,10 @@ async fn from_machine(
 }
 
 pub(crate) async fn stream_peer(core: &Core, on: &str) -> Result<crate::network::Peer, RpcError> {
-    let m = core
-        .lock()
-        .machines
-        .iter()
-        .find(|m| m.name == on || m.id == on)
-        .filter(|m| m.is_network() && on != core.info.name && on != core.info.id)
-        .cloned()
-        .ok_or_else(|| RpcError::new("denied", "streams require a Herdr Network machine", "hc machine ls"))?;
+    let m = match route::named(core, &core.lock(), on) {
+        Ok(Some(To::Machine(m))) if m.is_network() => m,
+        _ => return Err(RpcError::new("denied", "streams require a Herdr Network machine", "hc machine ls")),
+    };
     let line = route::line(core, &m).await?;
     let peer = line
         .network_peer
