@@ -36,6 +36,10 @@ and user and system settings on Windows take precedence. Reconnecting leaves
 the running core's environment alone. After a crash, the recovered core may
 lack connection variables until you stop it and reconnect.
 Use separate sessions for connections with different credentials.
+On macOS, an implicit start from an SSH connection is refused. This keeps a
+shared local core from starting in the SSH background security session, where
+login Keychain and other desktop permissions are unavailable. Open Herdr or run
+`hc server start` from a local desktop Terminal.app, then reconnect.
 
 Updates and `hc server restart` keep the running core's environment.
 Use `hc server start` for a stopped core or `hc server restart --fresh` to
