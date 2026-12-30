@@ -40,6 +40,8 @@ fn automatic_replies_do_not_take_the_size() {
     leader.conn.send(leader.channel, wire::AUTOMATIC_INPUT, b"done");
     wait_until("program received replies", || input(&log).ends_with("done"));
     assert_eq!(input(&log).matches(";OK").count(), 3);
+    assert_eq!(input(&log).matches("\x1b[48;30;100;").count(), 3);
+    assert_eq!(input(&log).matches("48;24;80").count(), 0);
     // Every possible frame boundary is safe, including a delayed lone ESC.
     for byte in b"\x1bP1+r544e=787465726d\x1b\\\x1b[48;24;80;384;640t" {
         idle.conn.send(idle.channel, wire::AUTOMATIC_INPUT, &[*byte]);
@@ -49,6 +51,10 @@ fn automatic_replies_do_not_take_the_size() {
     std::thread::sleep(Duration::from_millis(100));
     idle.conn.send(idle.channel, wire::AUTOMATIC_INPUT, b"[48;24;80;384;640t");
     idle.conn.call("terminal.get", json!({"terminal": t}));
+    leader.conn.send(leader.channel, wire::AUTOMATIC_INPUT, b"split-done");
+    wait_until("split sequence flushed", || input(&log).ends_with("split-done"));
+    assert!(input(&log).contains("\x1bP1+r544e=787465726d\x1b\\"));
+    assert_eq!(input(&log).matches("48;24;80").count(), 0);
     assert_eq!(get(&s, &t)["cols"], 100);
     idle.typed(b"x");
     wait_until("typing takes size", || get(&s, &t)["cols"] == 80);

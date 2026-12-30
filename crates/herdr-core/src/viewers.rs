@@ -392,21 +392,15 @@ impl Core {
         if viewer.observe || bytes.is_empty() {
             return;
         }
-        let negotiated = viewer.size_control;
+        let drop_resize = viewer.size_control || !viewer.leads;
         let (bytes, answered) = if automatic {
-            let filtered;
-            let bytes = if negotiated || owns_size_reports(st.viewers.get(&id)) {
-                filtered = crate::relay::without_resize_reports(bytes);
-                &filtered[..]
-            } else {
-                bytes
-            };
+            let (bytes, answered) = viewer.answers.input(bytes, true, drop_resize);
             if bytes.is_empty() {
                 return;
             }
-            st.viewers.get_mut(&id).unwrap()[index].answers.input(bytes, true)
+            (bytes, answered)
         } else {
-            let input = viewer.answers.input(bytes, false);
+            let input = viewer.answers.input(bytes, false, false);
             self.apply_size(&mut st, id, index);
             input
         };

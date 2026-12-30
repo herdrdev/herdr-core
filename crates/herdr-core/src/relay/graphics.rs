@@ -29,11 +29,40 @@ mod tests {
         assert!(answers.pending.is_empty());
         assert!(answers.feed(b"\x1b_Gi=31;OK\x1b\\").is_empty(), "uncertain history cannot release a newer wait");
     }
+
+    #[test]
+    fn follower_resize_reports_are_stripped_across_frame_boundaries() {
+        let mut answers = Answers::default();
+        answers.expect(key(b"\x1b_Gi=31;OK\x1b\\").unwrap(), Query::new(1));
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        for chunk in
+            [b"\x1bP1+r544e=787465726d\x1b\\".as_slice(), b"\x1b", b"[48;24;", b"80;384;640t\x1b_Gi=31;OK", b"\x1b\\"]
+        {
+            let (bytes, answered) = answers.input(chunk, true, true);
+            out.extend_from_slice(&bytes);
+            seen.extend(answered);
+        }
+        assert_eq!(out, b"\x1bP1+r544e=787465726d\x1b\\\x1b_Gi=31;OK\x1b\\");
+        assert_eq!(seen.len(), 1);
+    }
 }
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+enum Parsed {
+    Kitty(Vec<u8>),
+    Resize(usize),
+}
+
+fn is_resize_report(seq: &[u8]) -> bool {
+    let Some(body) = seq.strip_prefix(b"\x1b[48;").and_then(|s| s.strip_suffix(b"t")) else {
+        return false;
+    };
+    body.iter().all(|b| b.is_ascii_digit() || *b == b';')
+}
 
 #[derive(Default)]
 pub(super) struct Parser {
@@ -56,7 +85,31 @@ impl Parser {
         }
     }
 
+    fn partial_resize_len(&self) -> usize {
+        if self.paste {
+            return 0;
+        }
+        let opener = b"\x1b[48;";
+        match self.state {
+            1 => 1,
+            3 if opener.starts_with(&self.bytes)
+                || (self.bytes.starts_with(opener)
+                    && self.bytes[opener.len()..].iter().all(|b| b.is_ascii_digit() || *b == b';')) =>
+            {
+                self.bytes.len()
+            }
+            _ => 0,
+        }
+    }
+
     pub(super) fn push(&mut self, byte: u8) -> Option<Vec<u8>> {
+        match self.push_input(byte) {
+            Some(Parsed::Kitty(seq)) => Some(seq),
+            _ => None,
+        }
+    }
+
+    fn push_input(&mut self, byte: u8) -> Option<Parsed> {
         match self.state {
             0 => {
                 if byte == 0x1b {
@@ -89,7 +142,7 @@ impl Parser {
                     self.state = 0;
                     self.previous = 0;
                     if !self.paste {
-                        return Some(std::mem::take(&mut self.bytes));
+                        return Some(Parsed::Kitty(std::mem::take(&mut self.bytes)));
                     }
                 }
             }
@@ -100,6 +153,10 @@ impl Parser {
                         self.paste = true;
                     } else if self.bytes == b"\x1b[201~" {
                         self.paste = false;
+                    } else if !self.paste && is_resize_report(&self.bytes) {
+                        self.state = 0;
+                        self.previous = byte;
+                        return Some(Parsed::Resize(self.bytes.len()));
                     }
                     self.state = 0;
                 }
@@ -182,7 +239,7 @@ impl Answers {
         }
     }
 
-    pub(crate) fn input(&mut self, bytes: &[u8], automatic: bool) -> (Vec<u8>, Vec<(usize, u64)>) {
+    pub(crate) fn input(&mut self, bytes: &[u8], automatic: bool, drop_resize: bool) -> (Vec<u8>, Vec<(usize, u64)>) {
         let mut held = std::mem::take(&mut self.held);
         let prefix = held.len();
         let input = if prefix == 0 {
@@ -194,23 +251,32 @@ impl Answers {
         let mut output = Vec::with_capacity(input.len());
         let mut answered = Vec::new();
         let mut from = 0;
-        for (end, len, query) in self.matches(bytes) {
+        for (end, len, query) in self.matches(bytes, automatic && drop_resize) {
             let end = prefix + end;
-            if !query.replied.swap(true, Ordering::Relaxed) {
-                output.extend_from_slice(&input[from..end]);
-                answered.push((output.len(), query.number));
-            } else {
-                // Legacy DATA can be typing. Its incomplete escapes have already gone through.
-                let start = end.checked_sub(len).unwrap_or(end);
-                output.extend_from_slice(&input[from..start]);
+            match query {
+                Some(query) if !query.replied.swap(true, Ordering::Relaxed) => {
+                    output.extend_from_slice(&input[from..end]);
+                    answered.push((output.len(), query.number));
+                }
+                _ => {
+                    // Legacy DATA can be typing. Its incomplete escapes have already gone through.
+                    let start = end.checked_sub(len).unwrap_or(end);
+                    output.extend_from_slice(&input[from..start]);
+                }
             }
             from = end;
         }
         let mut end = input.len();
-        // Hold only a possible duplicate. A partial reply must be discarded in full.
-        if automatic
-            && self.pending.iter().any(|(_, q)| Arc::strong_count(q) > 1 || q.replied.load(Ordering::Relaxed))
-            && let Some(start) = end.checked_sub(self.parser.partial_kitty_len()).filter(|&at| at >= from)
+        // Hold only a possible duplicate or a partial follower resize report.
+        let hold_kitty = automatic
+            && self.pending.iter().any(|(_, q)| Arc::strong_count(q) > 1 || q.replied.load(Ordering::Relaxed));
+        let partial = (if hold_kitty { self.parser.partial_kitty_len() } else { 0 }).max(if automatic && drop_resize {
+            self.parser.partial_resize_len()
+        } else {
+            0
+        });
+        if partial > 0
+            && let Some(start) = end.checked_sub(partial).filter(|&at| at >= from)
         {
             self.held.extend_from_slice(&input[start..]);
             end = start;
@@ -221,13 +287,20 @@ impl Answers {
 
     #[cfg(test)]
     pub(super) fn feed(&mut self, input: &[u8]) -> Vec<(usize, u64)> {
-        self.input(input, false).1
+        self.input(input, false, false).1
     }
 
-    fn matches(&mut self, input: &[u8]) -> Vec<(usize, usize, Arc<Query>)> {
+    fn matches(&mut self, input: &[u8], drop_resize: bool) -> Vec<(usize, usize, Option<Arc<Query>>)> {
         let mut answered = Vec::new();
         for (at, &byte) in input.iter().enumerate() {
-            let Some(sequence) = self.parser.push(byte) else { continue };
+            let sequence = match self.parser.push_input(byte) {
+                Some(Parsed::Kitty(sequence)) => sequence,
+                Some(Parsed::Resize(len)) if drop_resize => {
+                    answered.push((at + 1, len, None));
+                    continue;
+                }
+                _ => continue,
+            };
             if self.parser.overflow {
                 continue;
             }
@@ -254,7 +327,7 @@ impl Answers {
             if let Some(pending) =
                 self.pending.iter().position(|(expected, _)| expected.0.iter().all(|id| key.0.contains(id)))
             {
-                answered.push((at + 1, sequence.len(), self.pending.remove(pending).unwrap().1));
+                answered.push((at + 1, sequence.len(), Some(self.pending.remove(pending).unwrap().1)));
             }
         }
         answered
