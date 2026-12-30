@@ -674,7 +674,7 @@ impl ExecGroup {
 
     fn signal(&self, signal: i32) {
         if self.0 > 0 {
-            unsafe { libc::kill(-self.0, signal) };
+            signal_group(self.0, signal);
         }
     }
 }
@@ -892,6 +892,21 @@ pub fn spawn_pty(
     Ok((Pty { master, stop, _stop_sender: stop_sender, signaled_foreground: AtomicI32::new(0) }, child))
 }
 
+/// Signals a process group. Some sandboxes refuse that (EPERM) but allow a
+/// signal to one process: then each process of the group gets it.
+fn signal_group(pgid: i32, signal: i32) {
+    if unsafe { libc::killpg(pgid, signal) } == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+        return;
+    }
+    // Linux only: without /proc there is nothing to list.
+    let Ok(entries) = std::fs::read_dir("/proc") else { return };
+    for pid in entries.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok()) {
+        if unsafe { libc::getpgid(pid) } == pgid {
+            unsafe { libc::kill(pid, signal) };
+        }
+    }
+}
+
 fn same_session(pgid: i32, sid: i32) -> bool {
     pgid > 0 && unsafe { libc::getsid(pgid) == sid }
 }
@@ -926,11 +941,9 @@ impl Pty {
         if fg > 0 && fg != sid {
             self.signaled_foreground.store(fg, Ordering::Relaxed);
         }
-        unsafe {
-            libc::killpg(sid, signal);
-            if fg > 0 && fg != sid {
-                libc::killpg(fg, signal);
-            }
+        signal_group(sid, signal);
+        if fg > 0 && fg != sid {
+            signal_group(fg, signal);
         }
     }
 
@@ -957,10 +970,8 @@ impl Pty {
             if pgid > 0 && !signaled[..count].contains(&pgid) && (pgid == sid || same_session(pgid, sid)) {
                 signaled[count] = pgid;
                 count += 1;
-                unsafe {
-                    libc::killpg(pgid, libc::SIGHUP);
-                    libc::killpg(pgid, libc::SIGCONT);
-                }
+                signal_group(pgid, libc::SIGHUP);
+                signal_group(pgid, libc::SIGCONT);
             }
         }
     }
