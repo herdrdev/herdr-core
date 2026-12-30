@@ -316,7 +316,7 @@ fn cache_capture(st: &mut crate::runtime::State, id: u32, seq: u64, capture: Cap
 impl Core {
     /// Reads a full-screen app's history by scrolling it with the mouse wheel,
     /// then scrolls it back. Only for an app on the alternate screen that takes
-    /// the wheel and isn't working, blocked or in error. `None`: read the plain
+    /// the wheel and isn't working, blocked, in error or asleep. `None`: read the plain
     /// screen instead, marked incomplete (any doubt ends up here).
     pub async fn stitch(self: &Arc<Self>, id: u32, lines: usize) -> Option<Answer> {
         // Nothing printed since a read that covers this one: answer from memory.
@@ -324,7 +324,7 @@ impl Core {
             let t = st.reg.terminals.get(&id).filter(|t| t.is_live()).ok_or(())?;
             let screen = st.screens.get(&id).ok_or(())?;
             let busy = crate::status::state(t).is_some_and(|w| matches!(w, "working" | "blocked" | "error"));
-            if !screen.alt_screen() || busy || screen.wheel(true).is_empty() {
+            if !screen.alt_screen() || busy || t.asleep || screen.wheel(true).is_empty() {
                 return Err(());
             }
             Ok(st

@@ -73,6 +73,9 @@ pub struct Terminal {
     /// A sent launch task still awaiting its first completed turn (private).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_task_turn: Option<u64>,
+    /// Its programs are stopped and their memory goes to swap (`terminal.sleep`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asleep: bool,
     /// Whether the program ever sent a 7501 report.
     #[serde(default)]
     pub reported: bool,
@@ -299,6 +302,7 @@ impl Registry {
                 records: BTreeMap::new(),
                 turn: 0,
                 first_task_turn: None,
+                asleep: false,
                 reported: false,
                 title: String::new(),
                 parent: new.parent,

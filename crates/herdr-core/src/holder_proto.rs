@@ -21,6 +21,8 @@ pub const GOODBYE: u8 = 7;
 pub const FOREGROUND: u8 = 8;
 /// An older build: take no new terminals, exit once the last one is gone.
 pub const DRAIN: u8 = 9;
+/// Stop a terminal's programs and move their memory to swap, or let them run again.
+pub const SLEEP: u8 = 10;
 // holder → core
 pub const WELCOME: u8 = 101;
 pub const TAIL: u8 = 102;
@@ -30,6 +32,8 @@ pub const SPAWN_FAILED: u8 = 105;
 pub const EXITED: u8 = 106;
 pub const BYE: u8 = 107;
 pub const FOREGROUND_IS: u8 = 108;
+/// Whether a terminal sleeps now: the answer to `SLEEP`, or it changed.
+pub const ASLEEP: u8 = 109;
 
 #[derive(Serialize, Deserialize)]
 pub struct Hello {
@@ -37,6 +41,9 @@ pub struct Hello {
     /// Send whole tails with their offsets; older cores expect a handover suffix.
     #[serde(default)]
     pub tail_offsets: bool,
+    /// It knows sleeping terminals and wakes them; for an older core none may stay asleep.
+    #[serde(default)]
+    pub sleeps: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -57,6 +64,26 @@ pub struct Size {
 #[derive(Serialize, Deserialize)]
 pub struct Signal {
     pub signal: i32,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Sleep {
+    pub asleep: bool,
+    /// Comes back in the answer; 0 when nobody waits for it.
+    pub request: u64,
+}
+
+/// What the holder observed, never what was asked.
+#[derive(Serialize, Deserialize, Default)]
+pub struct Asleep {
+    pub asleep: bool,
+    pub request: u64,
+    /// Bytes its programs had in RAM before, and have now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram: Option<(u64, u64)>,
+    /// Why it couldn't do what was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
@@ -88,6 +115,9 @@ pub struct Welcome {
     pub login_session: Option<crate::platform::LoginSession>,
     #[serde(default)]
     pub draining: bool,
+    /// It answers `SLEEP`; older holders ignore it.
+    #[serde(default)]
+    pub sleeps: bool,
     /// How the previous core left: "none", "handover" or "crash".
     pub previous: String,
     pub terminals: Vec<HeldTerminal>,
@@ -107,6 +137,8 @@ pub struct HeldTerminal {
     /// Raw stream position up to which the handover snapshot covers output.
     #[serde(default)]
     pub saved_offset: u64,
+    #[serde(default)]
+    pub asleep: bool,
 }
 
 #[derive(Serialize, Deserialize)]

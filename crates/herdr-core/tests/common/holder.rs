@@ -30,7 +30,7 @@ pub fn raw_hello_mode(
     let mut core = std::os::unix::net::UnixStream::connect(socket).unwrap();
     core.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     let hello = if tail_offsets {
-        proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION, tail_offsets })
+        proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION, tail_offsets, sleeps: true })
     } else {
         proto::json_frame(proto::HELLO, 0, &serde_json::json!({ "version": proto::VERSION }))
     };

@@ -61,6 +61,34 @@ pub(crate) fn resume_executable() -> std::io::Result<std::path::PathBuf> {
 
 #[cfg(target_os = "linux")]
 mod cgroup;
+/// Only Linux can stop a terminal's programs and move their memory out of RAM.
+#[cfg(not(target_os = "linux"))]
+mod cgroup {
+    use std::io;
+
+    fn unsupported<T>() -> io::Result<T> {
+        Err(io::Error::other("sleeping needs Linux"))
+    }
+
+    pub fn freeze(_: &str, _: u32) -> io::Result<()> {
+        unsupported()
+    }
+
+    pub fn thaw(_: &str) -> io::Result<()> {
+        unsupported()
+    }
+
+    pub fn thaw_abandoned(_: i32) {}
+
+    pub fn frozen(_: &str) -> io::Result<bool> {
+        unsupported()
+    }
+
+    pub fn reclaim(_: &str, _: impl Fn() -> bool) -> io::Result<(u64, u64)> {
+        unsupported()
+    }
+}
+pub use cgroup::{freeze, frozen, reclaim, thaw, thaw_abandoned};
 #[cfg(target_os = "linux")]
 pub mod systemd;
 #[cfg(unix)]

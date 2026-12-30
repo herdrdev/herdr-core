@@ -86,6 +86,7 @@ pub fn sweep(tokens: &[String]) {
             return;
         }
         for pid in pids {
+            crate::platform::thaw_abandoned(pid); // stopped programs can't act on a signal
             unsafe { libc::kill(pid, signal) };
         }
         let deadline = Instant::now() + Duration::from_millis(wait);

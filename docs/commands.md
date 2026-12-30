@@ -25,6 +25,8 @@ Terminals
   label <t> k=v...            set labels
   keep <t> [--off]            recover lost terminals in place (also run --keep)
                               signal death recovers too; streams end on loss, reattach
+  sleep <t>                   stop its programs, move their memory to swap (Linux)
+  wake <t>                    let them run again (so does typing, sending or focusing)
 
 Talk to programs
   send <t> <text>             paste text and press enter
@@ -633,6 +635,21 @@ Options:
   -h, --help  Print help
 ```
 
+## hc sleep
+
+```text
+Stop a terminal's programs and move their memory to swap until it's used (Linux)
+
+Usage: hc sleep [OPTIONS] [TERMINAL]
+
+Arguments:
+  [TERMINAL]  The terminal: `t7`, a name, or `machine/t7`
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
 ## hc stream
 
 ```text
@@ -707,4 +724,19 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+```
+
+## hc wake
+
+```text
+Let a sleeping terminal's programs run again
+
+Usage: hc wake [OPTIONS] [TERMINAL]
+
+Arguments:
+  [TERMINAL]  The terminal: `t7`, a name, or `machine/t7`
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
 ```

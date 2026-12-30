@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 const TAIL_BYTES: usize = 1 << 20;
 const EXIT_DRAIN: Duration = Duration::from_millis(200);
 const BYE_DEADLINE: Duration = Duration::from_secs(5);
+/// How long programs get to stop when their terminal goes to sleep.
+const FREEZE_WAIT: Duration = Duration::from_secs(2);
 
 struct Term {
     serial: u64,
@@ -34,6 +36,17 @@ struct Term {
     /// Since when its output could drain; None while its reader waits for a
     /// core that fell behind. An exit waits for its output from then on.
     drains_since: Option<Instant>,
+    /// Its programs are stopped until something wakes them.
+    asleep: bool,
+}
+
+impl Term {
+    /// Nobody can wake it any more: jobs it leaves behind must not stay stopped.
+    fn leave_running(&mut self, id: u32) {
+        if std::mem::take(&mut self.asleep) {
+            let _ = platform::thaw(&crate::terminals::address(id));
+        }
+    }
 }
 
 /// The connected core. Frames go out through its own writer thread: a core
@@ -223,6 +236,9 @@ impl Holder {
             st.generation += 1;
             let mut ids: Vec<u32> = st.terms.keys().copied().collect();
             ids.sort();
+            if !hello.sleeps {
+                ids.iter().for_each(|id| self.wake(&mut st, *id, 0));
+            }
             let legacy_handover = !hello.tail_offsets && st.previous == "handover";
             let tail_start = |t: &Term| {
                 if legacy_handover {
@@ -238,6 +254,7 @@ impl Holder {
                 build: crate::client::build_id(),
                 login_session: self.login_session,
                 draining: self.draining.load(std::sync::atomic::Ordering::SeqCst),
+                sleeps: true,
                 previous: st.previous.into(),
                 terminals: ids
                     .iter()
@@ -251,6 +268,7 @@ impl Holder {
                             exit: t.exit,
                             raw_offset: t.raw_offset + tail_start(t) as u64,
                             saved_offset: t.saved_offset,
+                            asleep: t.asleep,
                         }
                     })
                     .collect(),
@@ -302,6 +320,7 @@ impl Holder {
                 }
                 proto::SIGNAL => {
                     let sig: proto::Signal = proto::parse(&payload)?;
+                    self.wake(&mut st, id, 0); // stopped programs can't act on a signal
                     if let Some(t) = st.terms.get(&id).filter(|t| t.exit.is_none()) {
                         // A Windows interrupt can block on the PTY input pipe.
                         let (pty, pid) = (t.pty.clone(), t.pid);
@@ -309,13 +328,15 @@ impl Holder {
                         pty.signal(pid, sig.signal);
                     }
                 }
+                proto::SLEEP => self.sleep(&mut st, id, proto::parse(&payload)?),
                 proto::FOREGROUND => {
                     let pgid = st.terms.get(&id).filter(|t| t.exit.is_none()).map_or(-1, |t| t.pty.foreground());
                     self.respond(&mut st, id, proto::json_frame(proto::FOREGROUND_IS, id, &proto::Foreground { pgid }));
                 }
                 proto::RELEASE => {
                     st.core.as_ref().expect("current core").output.retire(id);
-                    if let Some(t) = st.terms.remove(&id) {
+                    if let Some(mut t) = st.terms.remove(&id) {
+                        t.leave_running(id);
                         // Leftover jobs may still hold the PTY (or, on macOS,
                         // survive after XNU revokes the PTY on leader exit).
                         t.pty.hang_up(t.pid, !t.reader_done);
@@ -332,6 +353,7 @@ impl Holder {
                     let output = st.core.as_ref().expect("current core").output.clone();
                     if mode == Goodbye::Shutdown {
                         st.stopping = true;
+                        st.terms.iter_mut().for_each(|(id, t)| t.leave_running(*id));
                         // A spawn may have completed after the core gave up waiting.
                         // End its program and foreground job, not detached descendants.
                         for t in st.terms.values().filter(|t| t.exit.is_none()) {
@@ -418,6 +440,7 @@ impl Holder {
                         exit: None,
                         reader_done: false,
                         drains_since: Some(Instant::now()),
+                        asleep: false,
                     },
                 );
                 let (holder, waiter) = (self.clone(), self.clone());
@@ -427,6 +450,77 @@ impl Holder {
             }
         };
         self.respond(st, id, frame);
+    }
+
+    /// Stops a terminal's programs or lets them run again, in the order asked.
+    /// Moving their memory out takes seconds, so that has its own thread.
+    fn sleep(self: &Arc<Self>, st: &mut State, id: u32, ask: proto::Sleep) {
+        if !ask.asleep {
+            return self.wake(st, id, ask.request);
+        }
+        let stopped = match st.terms.get_mut(&id).filter(|t| t.exit.is_none()) {
+            Some(t) => platform::freeze(&crate::terminals::address(id), t.pid).map(|()| {
+                t.asleep = true;
+                t.serial
+            }),
+            None => Err(io::Error::other("its program has ended")),
+        };
+        match stopped {
+            Ok(serial) => {
+                // The core hears it now, so that input meanwhile wakes it.
+                self.asleep(st, id, proto::Asleep::default());
+                let holder = self.clone();
+                std::thread::spawn(move || holder.fall_asleep(id, serial, ask.request));
+            }
+            Err(e) => {
+                let error = Some(e.to_string());
+                self.asleep(st, id, proto::Asleep { request: ask.request, error, ..Default::default() });
+            }
+        }
+    }
+
+    /// Once its programs have stopped, moves their memory out, unless it's woken first.
+    fn fall_asleep(&self, id: u32, serial: u64, request: u64) {
+        let name = crate::terminals::address(id);
+        let asleep = |st: &State| st.terms.get(&id).is_some_and(|t| t.serial == serial && t.asleep);
+        let deadline = Instant::now() + FREEZE_WAIT;
+        let stopped = loop {
+            if !asleep(&self.lock()) {
+                break Err(io::Error::other("it was used, or ended, before it fell asleep"));
+            }
+            match platform::frozen(&name) {
+                Ok(false) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                Ok(false) => break Err(io::Error::other("its programs did not stop within 2 s")),
+                other => break other,
+            }
+        };
+        let ram = stopped.and_then(|_| platform::reclaim(&name, || asleep(&self.lock())));
+        let mut st = self.lock();
+        if ram.is_err() && asleep(&st) {
+            self.wake(&mut st, id, 0);
+        }
+        let error = ram.as_ref().err().map(|e| e.to_string());
+        self.asleep(&mut st, id, proto::Asleep { request, ram: ram.ok(), error, ..Default::default() });
+    }
+
+    /// Lets a sleeping terminal's programs run again, and tells the core.
+    fn wake(&self, st: &mut State, id: u32, request: u64) {
+        let mut error = None;
+        match st.terms.get_mut(&id).filter(|t| t.asleep) {
+            Some(t) => match platform::thaw(&crate::terminals::address(id)) {
+                Ok(()) => t.asleep = false,
+                Err(e) => error = Some(e.to_string()),
+            },
+            None if request == 0 => return,
+            None => {}
+        }
+        self.asleep(st, id, proto::Asleep { request, error, ..Default::default() });
+    }
+
+    /// Tells the core whether a terminal sleeps now.
+    fn asleep(&self, st: &mut State, id: u32, mut report: proto::Asleep) {
+        report.asleep = st.terms.get(&id).is_some_and(|t| t.asleep);
+        self.respond(st, id, proto::json_frame(proto::ASLEEP, id, &report));
     }
 
     /// Reads into the recovery tail even while between cores.
@@ -479,6 +573,9 @@ impl Holder {
         let exit = Exit { code, signal };
         let exited = Instant::now();
         let mut st = self.lock();
+        if let Some(t) = st.terms.get_mut(&id).filter(|t| t.serial == serial) {
+            t.leave_running(id);
+        }
         // Hold the lock so cleanup can't remove a new group before its child joins.
         platform::cleanup_terminal_groups();
         while let Some(t) = st.terms.get(&id).filter(|t| t.serial == serial && !t.reader_done) {

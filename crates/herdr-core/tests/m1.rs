@@ -653,7 +653,11 @@ fn a_replaced_cores_late_goodbye_does_not_end_the_new_one() {
         std::thread::sleep(Duration::from_millis(10));
         raw_send(
             &mut new,
-            proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION, tail_offsets: true }),
+            proto::json_frame(
+                proto::HELLO,
+                0,
+                &proto::Hello { version: proto::VERSION, tail_offsets: true, sleeps: true },
+            ),
         );
         // Fails when the holder already cut the old core off: then there is nothing to read late.
         let goodbye = proto::json_frame(proto::GOODBYE, 0, &proto::Goodbye::Handover);
