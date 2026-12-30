@@ -529,7 +529,7 @@ fn fake_hosts_use_only_private_tools() {
     let s = Session::new();
     let (_, ssh) = fake_ssh(&s, &[("bare", &bare)]);
     let check = "case \":$PATH:\" in *:/usr/bin:*|*:/bin:*) exit 1;; esac; \
-                 for t in sh uname id mkdir mktemp rm head wc tar readlink chmod mv ln; do \
+                 for t in sh uname id mkdir mktemp rm head wc tar readlink chmod mv ln awk cat echo printf seq sleep tr true; do \
                    command -v \"$t\" >/dev/null || exit 1; \
                  done; \
                  ! command -v herdr-core >/dev/null 2>&1";

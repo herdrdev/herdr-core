@@ -248,11 +248,14 @@ fn procs_with(needle: &str) -> Vec<i32> {
         .collect()
 }
 
-/// The tools the remote install and probe scripts need. A private folder keeps
-/// `/usr/bin` and `/bin` off fake-host PATH, so a system `herdr-core` cannot
-/// answer a probe or shadow the binary that a test installs.
-const FAKE_TOOLS: &[&str] =
-    &["sh", "uname", "id", "mkdir", "mktemp", "rm", "head", "wc", "tar", "readlink", "chmod", "mv", "ln"];
+/// The tools the remote install and probe scripts need, and the ordinary
+/// commands tests run on fake hosts (`sleep`, `echo`, `cat`, ...). A private
+/// folder keeps `/usr/bin` and `/bin` off fake-host PATH, so a system
+/// `herdr-core` cannot answer a probe or shadow the binary that a test installs.
+const FAKE_TOOLS: &[&str] = &[
+    "sh", "uname", "id", "mkdir", "mktemp", "rm", "head", "wc", "tar", "readlink", "chmod", "mv", "ln", "awk", "cat",
+    "echo", "printf", "seq", "sleep", "tr", "true",
+];
 
 fn fake_tools(root: &Path) -> PathBuf {
     let dir = root.join("fake-tools");
