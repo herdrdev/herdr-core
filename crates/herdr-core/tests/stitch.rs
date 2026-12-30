@@ -66,6 +66,34 @@ fn a_full_screen_agent_is_read_whole_and_left_where_it_was() {
 }
 
 #[test]
+fn a_picture_taller_than_the_screen_is_crossed_and_marked_as_a_gap() {
+    let s = session();
+    let t = app(&s, &["--lines", "40", "--picture", "30"]);
+    let r = read(&s, &t);
+    assert_eq!(
+        (r["how"].as_str(), r["complete"].as_bool(), r["why"].as_str()),
+        (Some("stitched"), Some(false), Some("gap"))
+    );
+    assert!(whole(r["text"].as_str().unwrap(), 40), "{}", r["text"]);
+    wait_until("view restored", || screen(&s, &t).contains("line 040"));
+    // Below the picture, nothing is missing.
+    let near = s.json(&["read", &t, "--lines", "5"]);
+    assert_eq!((near["complete"].as_bool(), near["why"].as_str()), (Some(true), None), "{near}");
+
+    // A half-drawn frame mid-picture, and a picture the read starts inside of.
+    for flags in [&["--loading"][..], &["--after", "0", "--scrollbar", "--still-status"]] {
+        let mut all = vec!["--lines", "20", "--picture", "30"];
+        all.extend_from_slice(flags);
+        let t = app(&s, &all);
+        let r = read(&s, &t);
+        assert_eq!((r["complete"].as_bool(), r["why"].as_str()), (Some(false), Some("gap")), "{flags:?}: {r}");
+        let text = r["text"].as_str().unwrap().lines().map(|l| l.trim_end_matches(['│', '┃'])).collect::<Vec<_>>();
+        assert!(whole(&text.join("\n"), 20), "{flags:?}: {}", r["text"]);
+        assert!(!r["text"].as_str().unwrap().contains("loading"), "{flags:?}: {}", r["text"]);
+    }
+}
+
+#[test]
 fn after_a_full_screen_agent_exits_its_history_is_never_called_complete() {
     let s = session();
     let t = app(&s, &["--lines", "50"]);
@@ -144,6 +172,44 @@ fn a_short_read_does_not_answer_a_longer_one() {
     let r = read(&s, &t);
     assert_eq!(r["complete"], true, "{r}");
     assert!(whole(r["text"].as_str().unwrap(), 50), "{}", r["text"]);
+}
+
+fn type_during_probe(s: &Session, t: &str, v: &mut Viewer) -> std::time::Duration {
+    let probe = std::os::unix::net::UnixDatagram::bind(s.root.join("probe")).unwrap();
+    probe.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    let reader =
+        s.cmd().args(["--json", "read", t, "--lines", "80"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    probe.recv(&mut [0; 4]).expect("first wheel down");
+
+    let started = std::time::Instant::now();
+    v.typed(b"x");
+    v.shows("keys=x");
+    let elapsed = started.elapsed();
+    let r: Value = serde_json::from_slice(&reader.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(r["how"], "screen", "{r}");
+    elapsed
+}
+
+#[test]
+fn an_unmoved_probe_does_not_hold_a_key_for_a_quiet_second() {
+    let s = session();
+    let t = app(&s, &["--fixed", "--probe", s.root.join("probe").to_str().unwrap()]);
+    let mut v = Viewer::attach(&s, &t, 40, 12, json!({}));
+    v.shows("line 050");
+    let elapsed = type_during_probe(&s, &t, &mut v);
+    assert!(slow_runner() || elapsed < std::time::Duration::from_millis(400), "key took {elapsed:?}");
+}
+
+#[test]
+fn a_key_before_the_probe_redraw_still_puts_the_view_back() {
+    let s = session();
+    let t = app(&s, &["--slow", "60", "--probe", s.root.join("probe").to_str().unwrap()]);
+    let mut v = Viewer::attach(&s, &t, 40, 12, json!({}));
+    v.shows("line 050");
+    v.typed(b"\x1b[<64;5;5M");
+    v.shows("line 039");
+    type_during_probe(&s, &t, &mut v);
+    assert!(v.text().contains("line 039") && !v.text().contains("line 050"), "not put back:\n{}", v.text());
 }
 
 #[test]

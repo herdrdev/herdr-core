@@ -244,6 +244,7 @@ fn bundle_completion_skips_releases_without_a_bundle() {
     let out = s
         .program("sh")
         .arg(format!("{ROOT}/../../distribution/install.sh"))
+        .env("PATH", "/usr/bin:/bin")
         .env("HERDR_RELEASES_URL", &r.url)
         .env("HC_INSTALL_DIR", &bin)
         .env("HC_BUNDLE_ONLY", "1")
@@ -251,6 +252,56 @@ fn bundle_completion_skips_releases_without_a_bundle() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(!bin.exists(), "no binary swap or restart for a pre-bundle release");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_install_script_installs_when_the_temp_dir_cannot_execute() {
+    // The bug, reproduced as it happens on a host with a noexec /tmp: the
+    // installer downloads and extracts fine, but the first `--version`
+    // check is refused by the mount (EACCES). It must stage the binary on
+    // the destination filesystem and install, not cry "wrong machine".
+    let s = Session::new();
+    let r = Releases::new(&s, THIS, &[&here()]);
+    let bin = s.root.join("bin");
+    let tmp = s.root.join("noexec-tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    // The runner may forbid user namespaces (hardened CI): probe with a
+    // no-op before relying on it, and skip when unprivileged mounting is out.
+    let probe = Command::new("unshare").args(["-rm", "--map-root-user", "true"]).output().unwrap();
+    if !probe.status.success() {
+        return;
+    }
+    // Root inside a fresh mount namespace: a noexec tmpfs for TMPDIR, the
+    // install dir on a normal filesystem. (Root cannot bypass noexec: the
+    // refusal is a mount flag, not a permission bit.)
+    let script = format!(
+        "set -e; mount --make-rprivate /; mount -t tmpfs -o size=256M,noexec tmpfs {}; \
+         export TAR_OPTIONS=--no-same-owner; \
+         export HC_INSTALL_DIR={} TMPDIR={} HERDR_RELEASES_URL={}; \
+         /usr/bin/sh {}/../../distribution/install.sh; \
+         /usr/bin/sh {}/../../distribution/install.sh",
+        tmp.display(),
+        bin.display(),
+        tmp.display(),
+        r.url,
+        ROOT,
+        ROOT
+    );
+    let out = s
+        .program("unshare")
+        .env("PATH", "/usr/bin:/bin")
+        .args(["-rm", "--map-root-user", "sh", "-c", &script])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("does not run"), "the noexec mount was read as a wrong machine: {stdout}{stderr}");
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("installed"));
+    assert!(stdout.contains("updated"));
+    assert!(bin.join("herdr-core").is_file());
+    assert!(!bin.join("herdr-core.staged").exists(), "the stage is cleaned up");
 }
 
 #[cfg(target_os = "macos")]
@@ -447,6 +498,7 @@ fn a_bundle_install_preserves_an_unrelated_hc_symlink() {
     let out = s
         .program("sh")
         .arg(format!("{ROOT}/../../distribution/install.sh"))
+        .env("PATH", "/usr/bin:/bin")
         .env("HERDR_RELEASES_URL", &r.url)
         .env("HC_INSTALL_DIR", &bin)
         .output()
@@ -529,6 +581,7 @@ fn install_script_downloads(s: &Session, url: &str, releases: &str, installed: b
     Command::new("chmod").arg("755").arg(stub.join("curl")).status().unwrap();
     let out = Command::new("sh")
         .arg(format!("{ROOT}/../../distribution/install.sh"))
+        .env("HOME", &s.root)
         .env("PATH", format!("{}:/usr/bin:/bin", stub.display()))
         .env("HERDR_RELEASES_URL", releases)
         .env_remove("HC_VERSION")
@@ -568,10 +621,11 @@ fn the_install_script_marks_only_plain_release_downloads() {
 fn hc_update_downloads_checks_and_swaps() {
     let mut s = Session::new();
     let r = Releases::new(&s, NEWER, &[&here()]);
-    let dir = s.root.join("bin");
+    let dir = s.root.join(".local/bin");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(BIN, dir.join("herdr-core")).unwrap();
     s.bin = dir.join("herdr-core");
+    s.env.push(("PATH".into(), "/usr/bin:/bin".into()));
     s.env.push(("HERDR_RELEASES_URL".into(), r.url.clone()));
     let pid = s.json(&["server", "status"])["pid"].clone();
 
@@ -590,10 +644,11 @@ fn hc_update_downloads_checks_and_swaps() {
 fn hc_update_to_a_version_takes_at_least_that_one() {
     let mut s = Session::new();
     let r = Releases::new(&s, NEWER, &[&here()]);
-    let dir = s.root.join("bin");
+    let dir = s.root.join(".local/bin");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(BIN, dir.join("herdr-core")).unwrap();
     s.bin = dir.join("herdr-core");
+    s.env.push(("PATH".into(), "/usr/bin:/bin".into()));
     s.env.push(("HERDR_RELEASES_URL".into(), r.url.clone()));
     s.json(&["server", "status"]);
 
@@ -616,10 +671,11 @@ fn hc_update_never_takes_a_release_of_another_generation() {
     let latest = r.root.join("core/latest.json");
     let breaking = std::fs::read_to_string(&latest).unwrap().replace("\"generation\": 1", "\"generation\": 2");
     std::fs::write(&latest, breaking).unwrap();
-    let dir = s.root.join("bin");
+    let dir = s.root.join(".local/bin");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(BIN, dir.join("herdr-core")).unwrap(); // never the build under test
     s.bin = dir.join("herdr-core");
+    s.env.push(("PATH".into(), "/usr/bin:/bin".into()));
     s.env.push(("HERDR_RELEASES_URL".into(), r.url.clone()));
     let (_, e) = s.err(&["--json", "update"]);
     assert_eq!(e["error"]["kind"], "refused", "apps built for this generation must keep working: {e}");

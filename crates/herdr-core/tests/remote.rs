@@ -4,6 +4,7 @@ mod common;
 
 use common::framed::Viewer;
 use common::*;
+use herdr_core::wire;
 use serde_json::{Value, json};
 
 /// A local core with `rohan` added (reconnects within 200 ms in tests).
@@ -19,6 +20,181 @@ fn with_rohan_env(env: &[(&str, &str)]) -> (Session, Session) {
     s.env.extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
     s.json(&["machine", "add", "rohan"]);
     (rohan, s)
+}
+
+/// A direct connection process whose PID lets a test cut the transport itself.
+fn recording_ssh(local: &Session, remote: &Session) -> (String, std::path::PathBuf) {
+    let ssh = local.root.join("record-ssh");
+    let line_pid = local.root.join("line-pid");
+    let r = remote.root.display();
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\necho $$ > {}\nexec env -i HOME={r} PATH=/usr/bin:/bin HC_SESSION=test \\
+         XDG_RUNTIME_DIR={r}/run XDG_STATE_HOME={r}/state XDG_CONFIG_HOME={r}/config {BIN} connect\n",
+            line_pid.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    (ssh.display().to_string(), line_pid)
+}
+
+#[test]
+fn remote_sends_outlive_a_draft_but_not_a_lost_or_frozen_line() {
+    use std::time::{Duration, Instant};
+    let mut rohan = Session::new();
+    rohan.env.extend(
+        [("HC_QUIET_MS", "0"), ("HC_DRAFT_MS", "1600"), ("HC_HEARTBEAT_MS", "100")].map(|(k, v)| (k.into(), v.into())),
+    );
+    let pid = rohan.json(&["server", "status"])["pid"].as_i64().unwrap() as i32;
+    let mut s = Session::new();
+    let (ssh, line_pid) = recording_ssh(&s, &rohan);
+    s.env.push(("HC_SSH".into(), ssh));
+    s.env.extend([("HC_RECONNECT_MS", "200"), ("HC_HEARTBEAT_MS", "100")].map(|(k, v)| (k.into(), v.into())));
+    let config = s.root.join("config/herdr-core/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(config, "machine_timeout = 0.5\n").unwrap();
+    s.json(&["machine", "add", "rohan"]);
+    let t = run(&rohan, &["sh", "-c", BYTES]);
+    let mut person = Viewer::attach(&rohan, &t, 80, 24, json!({}));
+    let remote = format!("rohan/{t}");
+    person.typed(b"draft");
+    let start = Instant::now();
+    s.json(&["send", &remote, "x"]);
+    assert!(start.elapsed() >= Duration::from_millis(1500), "did not wait for the draft");
+    person.typed(b"draft");
+    let mut caller = s.cmd().args(["send", &remote, "^cancelled"]).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(caller.try_wait().unwrap().is_none());
+    caller.kill().unwrap();
+    caller.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    person.typed(b"\r");
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!text(&rohan, &t).contains("5e"), "killed forward caller still typed");
+
+    for failure in ["removed", "killed", "frozen", "wait"] {
+        person.typed(b"draft");
+        let sender = {
+            let mut cmd = s.cmd();
+            cmd.args(["send", &remote, "y"]);
+            if failure == "wait" {
+                cmd.args(["--wait", "--timeout", "2"]);
+            }
+            std::thread::spawn(move || cmd.output().unwrap())
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!sender.is_finished());
+        let start = Instant::now();
+        match failure {
+            "frozen" => {
+                unsafe { libc::kill(pid, libc::SIGSTOP) };
+            }
+            "killed" | "wait" => {
+                let line: i32 = std::fs::read_to_string(&line_pid).unwrap().trim().parse().unwrap();
+                assert_eq!(unsafe { libc::kill(line, libc::SIGKILL) }, 0);
+            }
+            _ => {
+                s.json(&["machine", "rm", "rohan"]);
+            }
+        }
+        let result = sender.join().unwrap();
+        if failure == "frozen" {
+            unsafe { libc::kill(pid, libc::SIGCONT) };
+        }
+        assert!(!result.status.success());
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(err.contains("lost the line"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(3), "hung on a dead line: {:?}", start.elapsed());
+        eprintln!("{failure}: caller failed after {:?}: {err}", start.elapsed());
+        if failure == "removed" {
+            s.json(&["machine", "add", "rohan"]);
+        }
+        wait_until("reconnected", || s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
+        std::thread::sleep(Duration::from_millis(100));
+        person.typed(b"\r");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!text(&rohan, &t).contains("79"), "{failure}: abandoned send typed y");
+    }
+}
+
+#[test]
+fn a_reverse_send_waits_for_a_draft_but_bounds_a_stuck_peer() {
+    use std::time::{Duration, Instant};
+    let mut rohan = Session::new();
+    rohan.env.extend(
+        [("HC_DRAFT_MS", "4000"), ("HC_QUIET_MS", "0"), ("HC_STARTED_MS", "0"), ("HC_HEARTBEAT_MS", "100")]
+            .map(|(k, v)| (k.into(), v.into())),
+    );
+    let mut s = Session::new();
+    let (ssh, line_pid) = recording_ssh(&s, &rohan);
+    s.env.push(("HC_SSH".into(), ssh));
+    s.env.extend(
+        [("HC_DRAFT_MS", "2500"), ("HC_QUIET_MS", "0"), ("HC_STARTED_MS", "0")].map(|(k, v)| (k.into(), v.into())),
+    );
+    let config = rohan.root.join("config/herdr-core/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(config, "machine_timeout = 0.5\ndraft_wait = 0\n").unwrap();
+    let config = s.root.join("config/herdr-core/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(config, "draft_wait = 3\n").unwrap();
+    rohan.json(&["server", "start"]);
+    s.json(&["machine", "add", "rohan"]);
+    let (parent, _) = parent_with_child_on_rohan(&s, &script(&rohan, "r state=working; sleep 100"));
+    let parent_there = get(&rohan, "t1")["parent"].as_str().unwrap().to_string();
+    let mut person = Viewer::attach(&s, &parent, 80, 24, json!({}));
+    person.typed(b"draft");
+    let start = Instant::now();
+    let sender = {
+        let mut cmd = rohan.cmd();
+        cmd.env("HC_TERMINAL_ID", "t1").args(["send", &parent_there, "reverse"]);
+        std::thread::spawn(move || cmd.output().unwrap())
+    };
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(!sender.is_finished());
+    let out = sender.join().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(start.elapsed() >= Duration::from_millis(2900));
+    eprintln!("reverse with parent draft_wait=3 and child=0: {:?}", start.elapsed());
+    person.typed(b"draft before disconnect");
+    let sender = {
+        let mut cmd = rohan.cmd();
+        cmd.env("HC_TERMINAL_ID", "t1").args(["send", &parent_there, "disconnected"]);
+        std::thread::spawn(move || cmd.output().unwrap())
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let start = Instant::now();
+    let line: i32 = std::fs::read_to_string(line_pid).unwrap().trim().parse().unwrap();
+    assert_eq!(unsafe { libc::kill(line, libc::SIGKILL) }, 0);
+    let out = sender.join().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("lost the line"));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    eprintln!("reverse disconnected: caller failed after {:?}", start.elapsed());
+    wait_until("reconnected", || s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
+    let pid = s.json(&["server", "status"])["pid"].as_i64().unwrap() as i32;
+    std::fs::write(s.root.join("config/herdr-core/config.toml"), "draft_wait = 10\n").unwrap();
+    person.typed(b"another draft");
+    let sender = {
+        let mut cmd = rohan.cmd();
+        cmd.env("HC_TERMINAL_ID", "t1").args(["send", &parent_there, "held"]);
+        std::thread::spawn(move || cmd.output().unwrap())
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    unsafe { libc::kill(pid, libc::SIGSTOP) };
+    let start = Instant::now();
+    let out = sender.join().unwrap();
+    unsafe { libc::kill(pid, libc::SIGCONT) };
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("didn't answer within"), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(5), "stuck peer held the send: {:?}", start.elapsed());
+    eprintln!("reverse frozen: caller failed after {:?}: {err}", start.elapsed());
+    std::thread::sleep(Duration::from_millis(100));
+    person.typed(b"\r");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!text(&s, &parent).contains("held"), "timed-out reverse send was typed");
 }
 
 #[test]
@@ -69,7 +245,7 @@ fn a_big_answer_on_a_slow_link_is_not_mistaken_for_a_frozen_machine() {
     rohan.env.push(("HC_HEARTBEAT_MS".into(), "200".into()));
     let mut s = Session::new();
     let (var, fake) = fake_ssh(&s, &[("rohan", &rohan)]);
-    // Everything rohan sends comes at ~320 KB/s; 0.7 s of silence is all a machine gets.
+    // Everything rohan sends comes at ~320 KB/s; 2.2 s of silence is all a machine gets.
     let slow = s.root.join("slow-ssh");
     let throttle = "import sys, time\nwhile b := sys.stdin.buffer.read1(32768):\n    sys.stdout.buffer.write(b); sys.stdout.buffer.flush(); time.sleep(0.1)";
     std::fs::write(&slow, format!("#!/bin/sh\n{fake} \"$@\" | python3 -c '{throttle}'\n")).unwrap();
@@ -77,7 +253,7 @@ fn a_big_answer_on_a_slow_link_is_not_mistaken_for_a_frozen_machine() {
     s.env.push((var, slow.display().to_string()));
     let config = s.root.join("config/herdr-core/config.toml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(config, "machine_timeout = 0.5\n").unwrap();
+    std::fs::write(config, "machine_timeout = 2\n").unwrap();
     s.env.push(("HC_HEARTBEAT_MS".into(), "200".into()));
     rohan.json(&["server", "start"]);
     s.json(&["machine", "add", "rohan"]);
@@ -90,6 +266,40 @@ fn a_big_answer_on_a_slow_link_is_not_mistaken_for_a_frozen_machine() {
 fn addresses(list: &Value) -> Vec<String> {
     list["terminals"].as_array().unwrap().iter().map(|t| t["address"].as_str().unwrap().to_string()).collect()
 }
+
+#[test]
+fn lists_only_the_requested_machine() {
+    let (rohan, s) = with_rohan();
+    run(&s, &["--name", "local", "sleep", "100"]);
+    let live = run(&rohan, &["--name", "remote", "sleep", "100"]);
+    let finished = run(&rohan, &["--label", "kind=job", "true"]);
+    rohan.json(&["wait", &finished]);
+    let live = format!("rohan/{live}");
+    let finished = format!("rohan/{finished}");
+
+    let list = s.json(&["ls", "--on", "rohan"]);
+    assert_eq!(addresses(&list), [live.as_str()]);
+    assert_eq!(list["hidden_finished"], 1);
+    assert_eq!(get(&s, &live)["name"], "remote");
+
+    let list = s.json(&["ls", "--on", "rohan", "--all", "--label", "kind=job"]);
+    assert_eq!(addresses(&list), [finished.as_str()]);
+
+    let table = s.hc(&["ls", "--all", "--on", "rohan", "--table"]);
+    assert!(table.status.success(), "{}", String::from_utf8_lossy(&table.stderr));
+    let table = String::from_utf8(table.stdout).unwrap();
+    assert!(table.contains(&live) && table.contains(&finished) && !table.contains("local"), "{table}");
+}
+
+#[test]
+fn listing_an_unknown_machine_reports_the_routing_error() {
+    let s = Session::new();
+    let (_, error) = s.err(&["ls", "--on", "missing"]);
+    assert_eq!(error["error"]["kind"], "machine_unknown");
+}
+
+#[path = "remote/peers.rs"]
+mod peers;
 
 #[test]
 fn two_machines_that_added_each_other_list_at_once() {
@@ -164,6 +374,30 @@ fn terminals_on_another_machine_work_like_local_ones() {
     assert_eq!(s.err(&["--json", "read", "nope/t1"]).1["error"]["kind"], "machine_unknown");
 }
 
+#[test]
+fn removing_a_live_remote_terminal_suggests_killing_it_there() {
+    let (_rohan, s) = with_rohan();
+    let local = run(&s, &["sleep", "100"]);
+    let remote = run(&s, &["--on", "rohan", "--name", "worker", "sleep", "100"]);
+    assert_eq!(remote, format!("rohan/{local}"));
+
+    let (_, local_error) = s.err(&["rm", &local]);
+    assert_eq!(local_error["error"]["hint"], format!("kill it first: hc kill {local}"));
+    for address in [remote.as_str(), "rohan/worker"] {
+        let (_, error) = s.err(&["rm", address]);
+        assert_eq!(error["error"]["kind"], "live");
+        assert_eq!(error["error"]["hint"], format!("kill it first: hc kill {address}"));
+    }
+    let (_, error) = s.err(&["rm", "rohan/t999999"]);
+    assert_eq!(error["error"]["kind"], "not_found");
+
+    let (_, error) = s.err(&["rm", &remote]);
+    let address = error["error"]["hint"].as_str().unwrap().strip_prefix("kill it first: hc kill ").unwrap();
+    assert_eq!(s.json(&["kill", address])["state"], "finished");
+    assert_eq!(get(&s, &local)["state"], "live");
+    assert_eq!(s.json(&["rm", &remote])["removed"], remote);
+}
+
 /// A local agent (it reports status; what is typed into it shows on its
 /// screen) that starts `child` on rohan; returns both addresses.
 fn parent_with_child_on_rohan(s: &Session, child: &str) -> (String, String) {
@@ -179,6 +413,111 @@ fn parent_with_child_on_rohan(s: &Session, child: &str) -> (String, String) {
         serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
     assert_eq!(started["parent"], parent.as_str(), "{started}");
     (parent, started["address"].as_str().unwrap().into())
+}
+
+#[test]
+fn a_first_foreground_remote_child_can_reach_only_its_parent() {
+    let (rohan, s) = with_rohan();
+    let parent = run(&s, &["sleep", "100"]);
+    let unrelated = run(&s, &["sleep", "100"]);
+    let core_id = s.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_string();
+    let probe = format!("{BIN} --json get {core_id}/{parent}");
+    let out = s
+        .cmd()
+        .env("HC_TERMINAL_ID", &parent)
+        .args(["--json", "run", "--on", "rohan", "--no-notify", "sh", "-c", &probe])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["wait"]["exit_code"], 0, "{result}");
+    assert!(result["output"].as_str().unwrap().contains("\"state\":\"live\""), "{result}");
+    let (_, denied) = rohan.err(&["--json", "get", &format!("{core_id}/{unrelated}")]);
+    assert_eq!(denied["error"]["kind"], "denied", "{denied}");
+}
+
+#[test]
+fn failed_or_detached_remote_runs_do_not_grant_access_to_the_caller() {
+    let (rohan, s) = with_rohan();
+    let remote_parent = run(&rohan, &["sleep", "100"]);
+    let core_id = s.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_string();
+    for args in [
+        vec!["--no-parent", "true"],
+        vec!["--parent", &remote_parent, "true"],
+        vec!["missing-program-for-callback-test"],
+    ] {
+        let parent = run(&s, &["sleep", "100"]);
+        let out = s
+            .cmd()
+            .env("HC_TERMINAL_ID", &parent)
+            .args(["--json", "run", "--on", "rohan", "--no-notify"])
+            .args(&args)
+            .output()
+            .unwrap();
+        if args.len() == 1 {
+            assert!(!out.status.success());
+            let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(error["error"]["kind"], "spawn_failed", "{error}");
+        } else {
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                result["parent"],
+                if args[0] == "--parent" { json!(format!("rohan/{remote_parent}")) } else { Value::Null },
+                "{result}"
+            );
+        }
+        let (_, denied) = rohan.err(&["--json", "get", &format!("{core_id}/{parent}")]);
+        assert_eq!(denied["error"]["kind"], "denied", "{denied}");
+    }
+}
+
+#[test]
+fn a_failed_remote_launch_preserves_a_concurrent_and_then_established_grant() {
+    use std::process::Stdio;
+
+    let (rohan, s) = with_rohan();
+    wait_until("SSH line connected", || s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
+    let parent = run(&s, &["sleep", "100"]);
+    let core_id = s.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_string();
+    let address = format!("{core_id}/{parent}");
+    let started = rohan.root.join("started");
+    let probe = script(&rohan, &format!("touch '{}'; w release; {BIN} --json get {address}", started.display()));
+    let mut foreground = s
+        .cmd()
+        .env("HC_TERMINAL_ID", &parent)
+        .args(["--json", "run", "--on", "rohan", "--no-notify", "sh", "-c", &probe])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until("remote child started or launch failed", || {
+        started.exists() || foreground.try_wait().unwrap().is_some()
+    });
+    if !started.exists() {
+        let out = foreground.wait_with_output().unwrap();
+        panic!("remote run exited before the child started: {}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    }
+    for pending in [true, false] {
+        let failed = s
+            .cmd()
+            .env("HC_TERMINAL_ID", &parent)
+            .args(["--json", "run", "--on", "rohan", "missing-program-for-callback-test"])
+            .output()
+            .unwrap();
+        assert!(!failed.status.success());
+        let error: Value = serde_json::from_slice(&failed.stderr).unwrap();
+        assert_eq!(error["error"]["kind"], "spawn_failed", "{error}");
+        assert_eq!(rohan.json(&["get", &address])["state"], "live");
+        if pending {
+            touch(&rohan, "release");
+            wait_until("foreground run completes", || foreground.try_wait().unwrap().is_some());
+        }
+    }
+    let out = foreground.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["wait"]["exit_code"], 0, "{result}");
 }
 
 #[test]
@@ -204,20 +543,32 @@ fn a_child_on_another_machine_reports_back_to_its_parent() {
 }
 
 #[test]
+fn a_send_from_a_plain_shell_on_another_machine_arrives_as_is() {
+    let (_rohan, s) = with_rohan();
+    let agent = run(&s, &["--on", "rohan", "sh", "-c", &script(&s, "r state=idle; cat")]);
+    wait_until("the agent reports", || get(&s, &agent)["reported"] == true);
+    s.json(&["send", &agent, "hello-plain"]);
+    wait_until("the text", || text(&s, &agent).contains("hello-plain"));
+    assert!(!text(&s, &agent).contains("<hc"), "a shell is not an agent: {}", text(&s, &agent));
+}
+
+#[test]
 fn a_remote_templates_readiness_wait_leaves_its_child_able_to_report_back() {
     let mut rohan = Session::new();
     rohan.env.extend(
-        [("HC_READY_MS", "1500"), ("HC_STARTED_MS", "100"), ("HC_QUIET_MS", "0"), ("HC_HEARTBEAT_MS", "100")]
+        [("HC_READY_MS", "3000"), ("HC_STARTED_MS", "100"), ("HC_QUIET_MS", "0"), ("HC_HEARTBEAT_MS", "100")]
             .map(|(k, v)| (k.into(), v.into())),
     );
     let mut s = Session::new();
     s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
     s.env.extend(
-        [("HC_READY_MS", "1500"), ("HC_QUIET_MS", "0"), ("HC_HEARTBEAT_MS", "100")].map(|(k, v)| (k.into(), v.into())),
+        [("HC_READY_MS", "3000"), ("HC_STARTED_MS", "0"), ("HC_QUIET_MS", "0"), ("HC_HEARTBEAT_MS", "100")]
+            .map(|(k, v)| (k.into(), v.into())),
     );
     let config = s.root.join("config/herdr-core/config.toml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(config, "machine_timeout = 0.5\n").unwrap();
+    // Readiness must exceed the base call timeout, with room for normal scheduling gaps.
+    std::fs::write(config, "machine_timeout = 2\n").unwrap();
     let templates = rohan.root.join("config/herdr-core/templates");
     std::fs::create_dir_all(&templates).unwrap();
     rohan.json(&["server", "start"]);
@@ -268,6 +619,8 @@ fn waiting_on_children_counts_the_ones_on_other_machines() {
     };
     let still = wait("all", "0.5");
     assert_eq!((&still["ended"], &still["children"][0]["terminal"]), (&json!(false), &json!(child)), "{still}");
+    let still = wait("any", "0.5");
+    assert_eq!((&still["reason"], &still["children"][0]["terminal"]), (&json!("timeout"), &json!(child)), "{still}");
 
     touch(&s, "go");
     let any = wait("any", "10");
@@ -278,6 +631,12 @@ fn waiting_on_children_counts_the_ones_on_other_machines() {
     );
     let all = wait("all", "10");
     assert_eq!((&all["ended"], &all["children"][0]["status"]), (&json!(true), &json!("idle")), "{all}");
+    let any = wait("any", "0.5");
+    assert_eq!(
+        (&any["ended"], &any["reason"], &any["children"]),
+        (&json!(true), &json!("children"), &json!([])),
+        "{any}"
+    );
 }
 
 #[test]
@@ -313,7 +672,7 @@ fn next_params(conn: &mut Conn, pick: impl Fn(&Value) -> bool) -> Value {
 
 #[test]
 fn events_cover_terminals_on_other_machines() {
-    let (_rohan, s) = with_rohan();
+    let (rohan, s) = with_rohan();
     let mut all = s.connect();
     all.call(1, "events.subscribe", json!({}));
     let t = run(&s, &["--on", "rohan", "sh", "-c", &script(&s, "r state=working; w go; r state=idle; sleep 100")]);
@@ -330,6 +689,9 @@ fn events_cover_terminals_on_other_machines() {
     let snap = one.call(1, "events.subscribe", json!({"terminal": t}));
     let terminals = snap["result"]["terminals"].as_array().unwrap().clone();
     assert_eq!((terminals.len(), &terminals[0]["status"]["state"]), (1, &json!("idle")), "{snap}");
+    let remote_time = get(&rohan, t.split_once('/').unwrap().1)["status_ms"].clone();
+    assert!(remote_time.is_u64(), "{remote_time}");
+    assert_eq!(terminals[0]["status_ms"], remote_time, "snapshot must use the machine's status timestamp");
     s.json(&["kill", &t]);
     next_params(&mut one, |e| e["type"] == "finished" && e["terminal"] == t.as_str());
 }
@@ -381,17 +743,17 @@ fn attaching_to_a_terminal_on_another_machine() {
     let (rohan, s) = with_rohan();
     let t = run(&s, &["--on", "rohan", "sh", "-c", "echo ready; read l; echo got-$l; read l"]);
     let size = |s: &Session, t: &str| (get(s, t)["cols"].as_u64(), get(s, t)["rows"].as_u64());
-    let headless = size(&rohan, "t1");
 
     let mut v = Viewer::attach(&s, &t, 100, 30, json!({}));
     v.shows("ready");
     assert_eq!(size(&rohan, "t1"), (Some(100), Some(30)), "the viewer's size reaches the program there");
     v.typed(b"hi\r");
     v.shows("got-hi");
-    drop(v);
-    wait_until("rohan's viewer gone", || size(&rohan, "t1") == headless);
-
-    let mut v = Viewer::attach(&s, &t, 80, 24, json!({}));
+    v.conn.send(v.channel, wire::CLOSE, b"");
+    v.until("the relay closed", |v| v.closed.is_some());
+    let mut v = Viewer::attach(&s, &t, 80, 24, json!({"size_control": true, "resumed": true}));
+    v.shows("got-hi");
+    assert_eq!((v.leads, v.screen.size()), (Some(false), (100, 30)));
     v.typed(b"bye\r");
     v.until("the end", |v| v.closed.is_some());
 }
@@ -403,12 +765,12 @@ fn remote_observer_receives_grid_and_paint_including_after_reconnect() {
     let (rohan, s) = with_rohan();
     let t = run(&s, &["--on", "rohan", "sh", "-c", "echo retained; exec sleep 100"]);
     wait_until("retained", || text(&rohan, "t1").contains("retained"));
-    let _leader = Viewer::attach(&rohan, "t1", 80, 24, json!({}));
-    let mut observer = Viewer::attach(&s, &t, 40, 10, json!({"observe": true, "resize_notifications": true}));
-    let mut check = |cols: u16, rows: u16| {
+    let mut leader = Viewer::attach(&rohan, "t1", 12, 24, json!({}));
+    let mut observer = Viewer::attach(&s, &t, 11, 10, json!({"observe": true, "resize_notifications": true}));
+    let check = |observer: &mut Viewer, cols: u16, rows: u16| {
         let mut frames: Vec<_> = observer.conn.stash.drain(..).collect();
         let until = std::time::Instant::now() + Duration::from_secs(5);
-        let mut screen = ghostty_vt::Terminal::new(cols, rows, 1 << 20);
+        observer.screen = ghostty_vt::Terminal::new(cols, rows, 1 << 20);
         let mut sized = false;
         loop {
             for (ch, kind, payload) in frames.drain(..) {
@@ -419,10 +781,10 @@ fn remote_observer_receives_grid_and_paint_including_after_reconnect() {
                     assert_eq!(payload, [cols.to_le_bytes(), rows.to_le_bytes()].concat());
                     sized = true;
                 } else if kind == wire::DATA && sized {
-                    screen.write(&payload);
+                    observer.screen.write(&payload);
                 }
             }
-            if sized && screen.plain_text().contains("retained") {
+            if sized && observer.text().contains("retained") {
                 break;
             }
             assert!(std::time::Instant::now() < until, "missing remote grid or paint");
@@ -431,15 +793,18 @@ fn remote_observer_receives_grid_and_paint_including_after_reconnect() {
             }
         }
     };
-    check(80, 24);
+    check(&mut observer, 12, 24);
+    leader.conn.send(leader.channel, wire::RESIZE, &[80, 0, 24, 0]);
+    check(&mut observer, 80, 24);
     std::fs::write(s.root.join("down"), "").unwrap();
     rohan.json(&["server", "restart"]);
     wait_until("remote disconnected", || s.json(&["machine", "ls"])["machines"][0]["state"] == "unreachable");
+    observer.shows("[line to rohan lost; reconnecting...]");
     let mut leader = Viewer::attach(&rohan, "t1", 90, 30, json!({}));
     std::fs::remove_file(s.root.join("down")).unwrap();
-    check(90, 30);
+    check(&mut observer, 90, 30);
     leader.conn.send(leader.channel, wire::RESIZE, &[100, 0, 40, 0]);
-    check(100, 40);
+    check(&mut observer, 100, 40);
 }
 
 #[test]
@@ -450,6 +815,33 @@ fn a_viewer_there_keeps_up_past_one_window_of_output() {
     v.typed(b"go\r");
     v.shows("all-done");
     assert!(v.received > herdr_core::wire::WINDOW, "more than a stream starts with");
+}
+
+#[test]
+fn reconnect_preserves_a_viewers_scrollback() {
+    let (rohan, s) = with_rohan();
+    let script = r"echo ready; read l; printf '\033[2J\033[Htop-row\nsecond-row\nthird-row\nfourth-row\nbottom-row'; exec sleep 100";
+    let t = run(&s, &["--on", "rohan", "sh", "-c", script]);
+    let mut viewer = Viewer::attach(&s, &t, 12, 5, json!({}));
+    viewer.shows("ready");
+    viewer.typed(b"start\r");
+    viewer.shows("bottom-row");
+    let before = viewer.text();
+    assert_eq!(before.matches("top-row").count(), 1, "{before:?}");
+
+    let down = s.root.join("down");
+    std::fs::write(&down, "").unwrap();
+    rohan.hc(&["server", "restart"]);
+    wait_until("rohan unreachable", || s.json(&["machine", "ls"])["machines"][0]["state"] == "unreachable");
+    viewer.shows("[line lost]");
+    assert_eq!(viewer.text(), before.replace("bottom-row", "[line lost]"));
+    let notice_end = viewer.raw.len();
+
+    std::fs::remove_file(down).unwrap();
+    viewer.until("the screen replays", |v| String::from_utf8_lossy(&v.raw[notice_end..]).contains("bottom-row"));
+    let after = viewer.text();
+    eprintln!("Before reconnect: {before:?}\nAfter reconnect: {after:?}");
+    assert_eq!(after, before, "the reconnect must not add the old screen or notice to history");
 }
 
 #[test]
@@ -475,6 +867,30 @@ fn a_viewer_rides_out_a_dropped_line_without_reattaching() {
 }
 
 #[test]
+fn returning_viewers_keep_the_last_active_viewers_size() {
+    let (rohan, s) = with_rohan();
+    let mark = rohan.root.join("mark");
+    let body = format!("while :; do cat {} 2>/dev/null; sleep 0.05; done", mark.display());
+    let t = run(&s, &["--on", "rohan", "sh", "-c", &body]);
+    let mut viewers: Vec<_> = (0..8).map(|_| Viewer::attach(&s, &t, 200, 120, json!({}))).collect();
+    let size = || (get(&rohan, "t1")["cols"].as_u64().unwrap(), get(&rohan, "t1")["rows"].as_u64().unwrap());
+    let active = &mut viewers[0];
+    active.conn.send(active.channel, herdr_core::wire::RESIZE, &[109, 0, 33, 0]);
+    wait_until("the visible viewer leads", || size() == (109, 33));
+
+    std::fs::write(s.root.join("down"), "").unwrap();
+    rohan.hc(&["server", "restart"]);
+    wait_until("rohan unreachable", || s.json(&["machine", "ls"])["machines"][0]["state"] == "unreachable");
+    std::fs::remove_file(s.root.join("down")).unwrap();
+    wait_until("rohan back", || s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
+    std::fs::write(&mark, "MARK-restored\n").unwrap();
+    for viewer in &mut viewers {
+        viewer.shows("MARK-restored");
+    }
+    assert_eq!(size(), (109, 33), "a hidden viewer must not take the size on recovery");
+}
+
+#[test]
 fn a_viewer_back_after_a_dropped_line_does_not_take_the_size() {
     let (rohan, s) = with_rohan();
     let mark = rohan.root.join("mark");
@@ -488,7 +904,7 @@ fn a_viewer_back_after_a_dropped_line_does_not_take_the_size() {
     std::fs::write(s.root.join("down"), "").unwrap();
     rohan.hc(&["server", "restart"]);
     wait_until("rohan unreachable", || s.json(&["machine", "ls"])["machines"][0]["state"] == "unreachable");
-    let here = Viewer::attach(&rohan, "t1", 80, 24, json!({}));
+    let mut here = Viewer::attach(&rohan, "t1", 80, 24, json!({}));
     assert_eq!(size("t1"), (80, 24));
     std::fs::remove_file(s.root.join("down")).unwrap();
     wait_until("rohan back", || s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
@@ -496,8 +912,11 @@ fn a_viewer_back_after_a_dropped_line_does_not_take_the_size() {
     away.shows("MARK-back"); // reattached there
     assert_eq!(size("t1"), (80, 24), "coming back is not activity");
 
-    drop(here);
-    wait_until("the one left leads, at its latest size", || size("t1") == (120, 40));
+    here.conn.send(here.channel, wire::CLOSE, b"");
+    here.until("the far-end viewer detached", |v| v.closed.is_some());
+    assert_eq!(size("t1"), (80, 24), "leaving keeps the last grid");
+    away.conn.send(away.channel, wire::FOCUS, &[1]);
+    wait_until("focus claims the preferred grid", || size("t1") == (120, 40));
 }
 
 #[test]

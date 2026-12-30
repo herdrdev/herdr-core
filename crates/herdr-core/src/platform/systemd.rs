@@ -15,7 +15,7 @@ use std::str::Bytes;
 /// What the login session decides. Programs get it from the user manager as
 /// it is now; a service takes the caller's only when the caller isn't an ssh
 /// login (desktops that don't share theirs with systemd: i3, startx).
-const SESSION: &[&str] = &[
+pub(super) const SESSION: &[&str] = &[
     "DISPLAY",
     "WAYLAND_DISPLAY",
     "XAUTHORITY",
@@ -48,11 +48,15 @@ pub const SERVICE: &[&str] = &[
     "LISTEN_FDNAMES",
 ];
 
+pub(super) fn runtime_dir() -> PathBuf {
+    PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }))
+}
+
 /// The user's runtime dir when this process uses it and a user manager runs
 /// there. Err(true): the default runtime dir but no manager (warn); Err(false):
 /// a custom runtime dir (isolated sessions, tests), which stays on its own.
-fn manager() -> Result<PathBuf, bool> {
-    let run = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+pub(super) fn manager() -> Result<PathBuf, bool> {
+    let run = runtime_dir();
     let ours = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()).map_or_else(|| run.clone(), PathBuf::from);
     match (ours == run, run.join("systemd/private").exists()) {
         (true, true) => Ok(run),
@@ -60,11 +64,23 @@ fn manager() -> Result<PathBuf, bool> {
     }
 }
 
+pub(super) fn version() -> u32 {
+    static VERSION: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| {
+        Command::new("systemd-run")
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8_lossy(&out.stdout).split_whitespace().nth(1)?.parse::<u32>().ok())
+            .unwrap_or(u32::MAX)
+    })
+}
+
 const NO_MANAGER: &str = "hc: no systemd user manager here: the core ends with whatever started it";
 
 /// Starts `cmd` as a user service with stderr appended to `log`. None: no
 /// user manager here, start it the plain way.
-pub fn spawn(cmd: &Command, log: &Path) -> Option<io::Result<()>> {
+pub fn spawn(cmd: &Command, log: &Path, clean: bool) -> Option<io::Result<()>> {
     let run = match manager() {
         Ok(run) => run,
         Err(warn) => {
@@ -81,7 +97,7 @@ pub fn spawn(cmd: &Command, log: &Path) -> Option<io::Result<()>> {
             false
         }
     };
-    let mut caller: BTreeMap<String, String> = super::utf8_vars().collect();
+    let mut caller: BTreeMap<String, String> = if clean { BTreeMap::new() } else { super::utf8_vars().collect() };
     let mut unset: Vec<&str> = super::SSH_LOGIN.to_vec();
     for (k, v) in cmd.get_envs() {
         let Some(k) = k.to_str() else { continue };
@@ -95,18 +111,14 @@ pub fn spawn(cmd: &Command, log: &Path) -> Option<io::Result<()>> {
     }
     let mut env = service_env(caller);
     env.insert("XDG_RUNTIME_DIR".into(), run.display().to_string());
+    if clean {
+        // Ordinary user-manager exports are the base, but may not select a different core.
+        unset.extend(super::SESSION_PATHS.iter().copied().filter(|key| !env.contains_key(*key)));
+    }
     let args: Vec<&OsStr> = cmd.get_args().collect();
     let name = format!("hc-{}-{}", args.first().and_then(|a| a.to_str()).unwrap_or("run"), &super::random_hex()[..8]);
     let here = std::env::current_dir().ok().filter(|d| d.is_dir()).unwrap_or_else(|| PathBuf::from("/"));
-    static VERSION: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let version = *VERSION.get_or_init(|| {
-        Command::new("systemd-run")
-            .arg("--version")
-            .output()
-            .ok()
-            .and_then(|out| String::from_utf8_lossy(&out.stdout).split_whitespace().nth(1)?.parse::<u32>().ok())
-            .unwrap_or(u32::MAX)
-    });
+    let version = version();
     let dir = match write_environment(&run, &name, &env) {
         Ok(dir) => dir,
         Err(e) => return Some(Err(e)),
@@ -216,7 +228,7 @@ fn write_environment(run: &Path, name: &str, env: &BTreeMap<String, String>) -> 
 
 /// The caller's environment as a service gets it: no ssh login's session, no
 /// service's, and only names systemd accepts (a bash function's isn't one).
-fn service_env(mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
+pub(super) fn service_env(mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
     let ssh = super::SSH_LOGIN.iter().any(|k| env.contains_key(*k));
     let valid = |k: &str| {
         k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
@@ -300,17 +312,118 @@ fn literal(arg: &OsStr) -> OsString {
     arg.to_string_lossy().replace('$', "$$").into()
 }
 
-/// Without linger the user manager, and every hc service with it, stops when
-/// the user's last login ends.
-fn linger() {
-    let user = unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if pw.is_null() {
-            return;
+static LOGOUT_LINGER: std::sync::Mutex<(Option<bool>, Option<String>)> = std::sync::Mutex::new((None, None));
+static LINGER_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub fn logout_linger() -> (Option<bool>, Option<String>) {
+    LOGOUT_LINGER.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+pub fn start_logout_linger() {
+    tokio::spawn(async {
+        loop {
+            let observed = observe_logout_linger().await;
+            *LOGOUT_LINGER.lock().unwrap_or_else(|p| p.into_inner()) = observed;
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {},
+                _ = LINGER_CHANGED.notified() => {},
+            }
         }
-        std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned()
+    });
+    if manager().is_ok() {
+        linger();
+    }
+}
+
+async fn observe_logout_linger() -> (Option<bool>, Option<String>) {
+    if manager().is_err() {
+        return (None, None);
+    }
+    let Some(user) = login_user() else { return (None, None) };
+    let linger = linger_enabled(Path::new("/var/lib/systemd/linger"), &user);
+    let survives = match linger {
+        Some(false) => logout_survival(linger, stop_delay().await.as_deref()),
+        other => other,
     };
-    if Path::new("/var/lib/systemd/linger").join(&user).exists() {
+    (survives, Some(user))
+}
+
+fn linger_enabled(directory: &Path, user: &str) -> Option<bool> {
+    let escaped: String = user
+        .bytes()
+        .map(|byte| match byte {
+            b'\x07' => "\\a".into(),
+            b'\x08' => "\\b".into(),
+            b'\x0c' => "\\f".into(),
+            b'\n' => "\\n".into(),
+            b'\r' => "\\r".into(),
+            b'\t' => "\\t".into(),
+            b'\x0b' => "\\v".into(),
+            b'\\' => "\\\\".into(),
+            b'\'' => "\\'".into(),
+            b'"' => "\\\"".into(),
+            b' '..=b'~' => char::from(byte).to_string(),
+            _ => format!("\\{:03o}", byte),
+        })
+        .collect();
+    directory.join(escaped).try_exists().ok()
+}
+
+async fn stop_delay() -> Option<String> {
+    let mut command = tokio::process::Command::new("busctl");
+    command.args([
+        "--timeout=1",
+        "get-property",
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+        "UserStopDelayUSec",
+    ]);
+    stop_delay_command(command).await
+}
+
+async fn stop_delay_command(mut command: tokio::process::Command) -> Option<String> {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).process_group(0);
+    let child = command.spawn().ok()?;
+    // Kill the private group too, including helpers inheriting the output pipe.
+    struct ProcessGroup(u32);
+    impl Drop for ProcessGroup {
+        fn drop(&mut self) {
+            unsafe { libc::kill(-(self.0 as i32), libc::SIGKILL) };
+        }
+    }
+    let group = ProcessGroup(child.id()?);
+    let output = child.wait_with_output();
+    tokio::pin!(output);
+    let out = match tokio::time::timeout(std::time::Duration::from_secs(1), &mut output).await {
+        Ok(out) => out.ok()?,
+        Err(_) => {
+            drop(group);
+            let _ = output.await;
+            return None;
+        }
+    };
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn logout_survival(linger: Option<bool>, stop_delay: Option<&str>) -> Option<bool> {
+    if linger != Some(false) {
+        return linger;
+    }
+    // Per-user finite delays override the global value; infinity means unset.
+    // Only a finite global delay proves that logind will stop this manager.
+    let delay = stop_delay?.strip_prefix("t ")?.trim().parse::<u64>().ok()?;
+    (delay != u64::MAX).then_some(false)
+}
+
+fn login_user() -> Option<String> {
+    super::unix::account().map(|(name, _)| name.to_string_lossy().into_owned())
+}
+
+/// Linger keeps the user manager alive independently of logind's stop delay.
+fn linger() {
+    let Some(user) = login_user() else { return };
+    if linger_enabled(Path::new("/var/lib/systemd/linger"), &user) == Some(true) {
         return;
     }
     // Polkit can leave loginctl waiting for 25 seconds, longer than a
@@ -324,16 +437,19 @@ fn linger() {
 fn enable_linger(mut command: Command, user: String) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name("hc-linger".into()).spawn(move || {
         let enabled = command
-            .args(["--no-ask-password", "enable-linger", &user])
+            .args(["--no-ask-password", "enable-linger", "--", &user])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
+        LINGER_CHANGED.notify_one();
         if enabled {
             eprintln!("hc: turned on linger for {user}, so the core outlives your logins");
         } else {
-            eprintln!("hc: the core stops when your last login ends; `sudo loginctl enable-linger {user}` keeps it");
+            eprintln!(
+                "hc: the core may stop when your last login ends; `sudo loginctl enable-linger -- {user}` keeps it"
+            );
         }
     })
 }
@@ -448,6 +564,78 @@ mod tests {
 
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn linger_marker_is_rechecked_after_admin_changes() {
+        let root = std::env::temp_dir().join(format!("hc-linger-{}", super::super::random_hex()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(super::linger_enabled(&root, "test"), Some(false));
+        std::fs::write(root.join("test"), "").unwrap();
+        assert_eq!(super::linger_enabled(&root, "test"), Some(true));
+        std::fs::remove_file(root.join("test")).unwrap();
+        assert_eq!(super::linger_enabled(&root, "test"), Some(false));
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn escaped_account_marker_is_rechecked() {
+        let root = std::env::temp_dir().join(format!("hc-linger-{}", super::super::random_hex()));
+        std::fs::create_dir_all(&root).unwrap();
+        let user = "DOMAIN\\o'né";
+        let marker = root.join(r"DOMAIN\\o\'n\303\251");
+        assert_eq!(super::linger_enabled(&root, user), Some(false));
+        std::fs::write(&marker, "").unwrap();
+        assert_eq!(super::linger_enabled(&root, user), Some(true));
+        std::fs::remove_file(marker).unwrap();
+        assert_eq!(super::linger_enabled(&root, user), Some(false));
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stalled_policy_query_does_not_block_and_is_reaped() {
+        let directory = Path::new("/var/tmp").join(format!("hc-policy-{}", super::super::random_hex()));
+        std::fs::create_dir(&directory).unwrap();
+        let pid_file = directory.join("pid");
+        use std::os::unix::fs::PermissionsExt;
+        let fake_busctl = directory.join("busctl");
+        std::fs::write(&fake_busctl, "#!/bin/sh\necho $$ > \"$1\"\nexec /bin/sleep 30\n").unwrap();
+        std::fs::set_permissions(&fake_busctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = tokio::process::Command::new("busctl");
+        command.env("PATH", &directory).arg(&pid_file);
+        let query = tokio::spawn(super::stop_delay_command(command));
+        tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while !pid_file.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("query blocked the executor");
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            super::logout_linger();
+            tokio::task::yield_now().await;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_millis(250));
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert_eq!(query.await.unwrap(), None);
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "policy child leaked");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn missing_linger_warns_only_with_a_known_finite_stop_delay() {
+        for (delay, expected) in [
+            (Some("t 10000000\n"), Some(false)),
+            (Some("t 0\n"), Some(false)),
+            (Some("t 18446744073709551615\n"), None),
+            (Some("not a property"), None),
+            (None, None),
+        ] {
+            assert_eq!(super::logout_survival(Some(false), delay), expected);
+            assert_eq!(super::logout_survival(Some(true), delay), Some(true));
+            assert_eq!(super::logout_survival(None, delay), None);
+        }
     }
 
     #[test]
@@ -576,7 +764,7 @@ mod tests {
     #[test]
     fn older_systemd_appends_logs_without_changing_the_main_pid() {
         use std::os::unix::fs::DirBuilderExt;
-        let test_directory = Path::new("/var/tmp").join(format!("hc-legacy-log-{}", super::super::random_hex()));
+        let test_directory = crate::test_tmp().join(format!("hc-legacy-log-{}", super::super::random_hex()));
         std::fs::DirBuilder::new().mode(0o700).create(&test_directory).unwrap();
         let log_path = test_directory.join("a '$dollar`tick` %h.log");
         std::fs::write(&log_path, "previous log\n").unwrap();
@@ -628,13 +816,12 @@ mod tests {
     fn environment_file_and_directory_are_private() {
         use std::os::unix::fs::PermissionsExt;
         let name = format!("hc-env-test-{}", super::super::random_hex());
-        let dir =
-            super::write_environment(Path::new("/var/tmp"), &name, &map(&[("API_KEY", "secret-canary")])).unwrap();
+        let dir = super::write_environment(&crate::test_tmp(), &name, &map(&[("API_KEY", "secret-canary")])).unwrap();
         let file = dir.join("environment");
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "API_KEY=\"secret-canary\"\n");
-        assert!(super::write_environment(Path::new("/var/tmp"), &name, &BTreeMap::new()).is_err());
+        assert!(super::write_environment(&crate::test_tmp(), &name, &BTreeMap::new()).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "API_KEY=\"secret-canary\"\n");
         std::fs::remove_dir_all(dir).unwrap();
     }

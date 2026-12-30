@@ -34,7 +34,7 @@ jobs:
           - { name: macos-aarch64, target: aarch64-apple-darwin, runner: macos-15 }
           # Cross-build on Apple Silicon; verify the Intel binary under Rosetta.
           - { name: macos-x86_64, target: x86_64-apple-darwin, runner: macos-15 }
-          - { name: windows-x86_64, target: x86_64-pc-windows-msvc, runner: windows-2025 }
+          - { name: windows-x86_64, target: x86_64-pc-windows-msvc, runner: windows-2022 }
     runs-on: ${{ matrix.runner }}
     # Only tag pushes can use the release environment's Apple certificate.
     environment: ${{ github.event_name == 'push' && github.ref_type == 'tag' && 'release' || 'build' }}
@@ -68,6 +68,9 @@ jobs:
           [ "$want" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $want"; exit 1; }
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p herdr-core
+        env:
+          CC_x86_64_unknown_linux_musl: ${{ github.workspace }}/scripts/zig-cc-cross.sh
+          CC_aarch64_unknown_linux_musl: ${{ github.workspace }}/scripts/zig-cc-cross.sh
       - name: Assemble macOS bundle
         if: runner.os == 'macOS'
         run: sh scripts/mac-bundle target/${{ matrix.target }}/release/herdr-core 'target/${{ matrix.target }}/release/Herdr Core.app'
@@ -139,7 +142,7 @@ jobs:
       github.triggering_actor == 'ogulcancelik' && vars.AZURE_SIGNING_PROFILE != ''
       && ((github.event_name == 'push' && github.ref_type == 'tag') || github.event_name == 'workflow_dispatch')
     environment: signing
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 15
     permissions:
       contents: read

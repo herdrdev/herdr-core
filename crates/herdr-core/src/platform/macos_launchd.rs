@@ -20,12 +20,17 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Inherited {
     env: Vec<(Vec<u8>, Vec<u8>)>,
+    #[serde(default)]
+    overlay: bool,
+    #[serde(default)]
+    unset: Vec<Vec<u8>>,
     limits: Vec<(libc::c_int, libc::rlim_t, libc::rlim_t)>,
 }
 
 impl Inherited {
-    fn capture(cmd: &Command) -> io::Result<Self> {
-        let mut env: BTreeMap<_, _> = std::env::vars_os().collect();
+    fn capture(cmd: &Command, clean: bool) -> io::Result<Self> {
+        let mut env: BTreeMap<_, _> = if clean { BTreeMap::new() } else { std::env::vars_os().collect() };
+        let mut unset = Vec::new();
         for (key, value) in cmd.get_envs() {
             match value {
                 Some(value) => {
@@ -33,11 +38,24 @@ impl Inherited {
                 }
                 None => {
                     env.remove(key);
+                    unset.push(key.as_encoded_bytes().to_vec());
                 }
             }
         }
-        env.remove(OsStr::new(DETACH));
-        env.remove(OsStr::new(DIRECT));
+        for key in [DETACH, DIRECT, "XPC_FLAGS", "_HC_RESPONSIBLE_PID"] {
+            env.remove(OsStr::new(key));
+            unset.push(key.as_bytes().to_vec());
+        }
+        if clean {
+            // The launchd domain can supply defaults, but cannot pick another session.
+            unset.extend(
+                super::SESSION_PATHS
+                    .iter()
+                    .chain(super::SSH_LOGIN)
+                    .filter(|&&key| !env.contains_key(OsStr::new(key)))
+                    .map(|key| key.as_bytes().to_vec()),
+            );
+        }
         env.insert("XPC_SERVICE_NAME".into(), "0".into());
         let mut limits = Vec::new();
         // Darwin's RLIM_NLIMITS is not stable across OS versions. Ask the
@@ -53,12 +71,29 @@ impl Inherited {
             }
             limits.push((resource, limit.rlim_cur, limit.rlim_max));
         }
-        Ok(Self { env: env.into_iter().map(|(k, v)| (k.into_vec(), v.into_vec())).collect(), limits })
+        Ok(Self {
+            env: env.into_iter().map(|(k, v)| (k.into_vec(), v.into_vec())).collect(),
+            overlay: clean,
+            unset,
+            limits,
+        })
+    }
+
+    fn environment_changes(
+        self,
+        current: impl Iterator<Item = OsString>,
+    ) -> impl Iterator<Item = (OsString, Option<OsString>)> {
+        let overlay = self.overlay;
+        current
+            .filter(move |_| !overlay)
+            .map(|key| (key, None))
+            .chain(self.unset.into_iter().map(|key| (OsString::from_vec(key), None)))
+            .chain(self.env.into_iter().map(|(key, value)| (OsString::from_vec(key), Some(OsString::from_vec(value)))))
     }
 
     /// Runs only in the newly forked core, before it creates any threads.
     fn restore(self) -> io::Result<()> {
-        for (resource, soft, hard) in self.limits {
+        for &(resource, soft, hard) in &self.limits {
             let mut current = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
             if unsafe { libc::getrlimit(resource, &mut current) } != 0 {
                 return Err(io::Error::last_os_error());
@@ -82,12 +117,13 @@ impl Inherited {
                 return Err(io::Error::other(format!("resource limit {resource} was clamped instead of inherited")));
             }
         }
-        unsafe {
-            for (key, _) in std::env::vars_os() {
-                std::env::remove_var(key);
-            }
-            for (key, value) in self.env {
-                std::env::set_var(OsString::from_vec(key), OsString::from_vec(value));
+        for (key, value) in self.environment_changes(std::env::vars_os().map(|(key, _)| key)) {
+            unsafe {
+                if let Some(value) = value {
+                    std::env::set_var(key, value);
+                } else {
+                    std::env::remove_var(key);
+                }
             }
         }
         Ok(())
@@ -130,7 +166,7 @@ pub fn prepare_core() {
         paths.create_dirs()?;
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg("serve");
-        launch(&cmd, &paths.state.join("core.log"))
+        launch(&cmd, &paths.state.join("core.log"), false)
     })();
     match result {
         Ok(()) => std::process::exit(0),
@@ -148,13 +184,13 @@ fn ssh() -> bool {
     std::env::var_os("SSH_CONNECTION").is_some()
 }
 
-/// Only `serve` uses this path. Holders and programs inherit its coalition.
+/// Cores and Homes use this path. Holders and programs inherit the core's coalition.
 /// SSH is already outside the app, and must retain its existing lifetime.
-pub fn spawn(cmd: &mut Command, log: &Path) -> bool {
+pub fn spawn(cmd: &mut Command, log: &Path, clean: bool) -> bool {
     if ssh() {
         return false;
     }
-    match launch(cmd, log) {
+    match launch(cmd, log, clean) {
         Ok(()) => true,
         Err(error) => {
             fallback(log, &error);
@@ -173,9 +209,9 @@ fn fallback(log: &Path, error: &io::Error) {
     }
 }
 
-fn launch(cmd: &Command, log: &Path) -> io::Result<()> {
+fn launch(cmd: &Command, log: &Path, clean: bool) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let inherited = Inherited::capture(cmd)?;
+    let inherited = Inherited::capture(cmd, clean)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
     let domain = format!("gui/{}", unsafe { libc::getuid() });
     remove_stale(&domain, now);
@@ -210,6 +246,11 @@ fn launch(cmd: &Command, log: &Path) -> io::Result<()> {
     }
     job.loaded = true;
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    // RunAtLoad is disabled: a second trigger could relaunch the short-lived
+    // parent after it has already detached the core.
+    if let Err(error) = job.request("kickstart", deadline) {
+        return Err(job.failure("kickstart", error));
+    }
     loop {
         match listener.accept() {
             Ok((mut ready, _)) => {
@@ -223,16 +264,24 @@ fn launch(cmd: &Command, log: &Path) -> io::Result<()> {
                 serde_json::to_writer(&mut ready, &inherited)?;
                 ready.shutdown(std::net::Shutdown::Write)?;
                 let mut ack = [0];
-                ready.read_exact(&mut ack)?;
+                ready.read_exact(&mut ack).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("{}: waiting for inherited-state acknowledgement (job removed): {error}", job.target),
+                    )
+                })?;
                 return Ok(());
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "launchd process did not complete the detach handshake within 10 s (it may be an older binary); removing the job before direct startup",
+                return Err(job.failure(
+                    "waiting for detach connection",
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "no detach connection within 10 s (the target may be an older binary)",
+                    ),
                 ));
             }
             Err(e) => return Err(e),
@@ -242,7 +291,7 @@ fn launch(cmd: &Command, log: &Path) -> io::Result<()> {
 
 fn detach(socket: &Path) -> io::Result<()> {
     let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.arg(SENTINEL).arg(socket).env_remove(DETACH);
+    cmd.arg(SENTINEL).arg(socket).args(std::env::args_os().skip(2)).env_remove(DETACH);
     match unsafe { libc::fork() } {
         -1 => return Err(io::Error::last_os_error()),
         0 => {}
@@ -277,6 +326,34 @@ struct Job {
     loaded: bool,
 }
 impl Job {
+    fn request(&self, action: &str, deadline: Instant) -> io::Result<String> {
+        // A private file avoids pipe backpressure while the bounded wait runs.
+        let path = self.dir.join("launchctl.out");
+        let output = std::fs::File::create(&path)?;
+        let mut child = Command::new(LAUNCHCTL)
+            .args([action, &self.target])
+            .stdin(Stdio::null())
+            .stderr(output.try_clone()?)
+            .stdout(output)
+            .spawn()?;
+        let status = wait_startup_command(&mut child, deadline)?;
+        let mut output = String::new();
+        std::fs::File::open(path)?.take(64 * 1024).read_to_string(&mut output)?;
+        if status.success() {
+            Ok(output)
+        } else {
+            Err(io::Error::other(format!("launchctl {action}: {} ({status})", output.trim())))
+        }
+    }
+
+    fn failure(&self, phase: &str, error: io::Error) -> io::Error {
+        let state = match self.request("print", Instant::now() + Duration::from_secs(1)) {
+            Ok(output) => job_state(&output),
+            Err(error) => format!("job state unavailable: {error}"),
+        };
+        io::Error::new(error.kind(), format!("{}: {phase}: {error}; {state}", self.target))
+    }
+
     fn remove(&mut self) -> io::Result<()> {
         if self.loaded {
             launchctl(&[OsStr::new("bootout"), OsStr::new(&self.target)])?;
@@ -284,6 +361,36 @@ impl Job {
         }
         Ok(())
     }
+}
+
+fn wait_startup_command(child: &mut std::process::Child, deadline: Instant) -> io::Result<std::process::ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(result.err().unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "launchctl startup command exceeded its deadline")
+                }));
+            }
+        }
+    }
+}
+
+fn job_state(output: &str) -> String {
+    let fields: Vec<_> = output
+        .lines()
+        .filter(|line| line.starts_with('\t') && !line.starts_with("\t\t"))
+        .map(str::trim)
+        .filter(|line| {
+            ["state =", "pid =", "runs =", "last exit code =", "last terminating signal ="]
+                .iter()
+                .any(|key| line.starts_with(key))
+        })
+        .collect();
+    if fields.is_empty() { "no spawn state reported".into() } else { fields.join("; ") }
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -388,7 +495,7 @@ fn plist(cmd: &Command, log: &Path, label: &str, socket: &Path, mask: libc::mode
     ] {
         result.push_str(&pair(key, value)?);
     }
-    result.push_str(&format!("<key>RunAtLoad</key><true/><key>KeepAlive</key><false/><key>AbandonProcessGroup</key><true/><key>Umask</key><integer>{mask}</integer></dict></plist>"));
+    result.push_str(&format!("<key>RunAtLoad</key><false/><key>KeepAlive</key><false/><key>AbandonProcessGroup</key><true/><key>Umask</key><integer>{mask}</integer></dict></plist>"));
     Ok(result)
 }
 
@@ -423,6 +530,66 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
 
     #[test]
+    fn startup_command_timeout_reaps_only_its_child() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let start = Instant::now();
+        let error = wait_startup_command(&mut child, start + Duration::from_millis(30)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(child.try_wait().unwrap().is_some());
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1, "child was reaped");
+    }
+
+    #[test]
+    fn job_diagnostics_report_spawn_state_without_environment() {
+        let state = "job = {\n\tstate = spawn scheduled\n\truns = 0\n\tpid = 42\n\tenvironment = {\n\t\tSECRET = private\n\t}\n\tlast exit code = 1\n}";
+        assert_eq!(job_state(state), "state = spawn scheduled; runs = 0; pid = 42; last exit code = 1");
+        assert_eq!(job_state("job = {\n}"), "no spawn state reported");
+    }
+
+    #[test]
+    fn one_shot_job_waits_for_demand_and_starts_once() {
+        let domain = format!("gui/{}", unsafe { libc::getuid() });
+        if launchctl(&[OsStr::new("print"), OsStr::new(&domain)]).is_err() {
+            return;
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let label = format!("{PREFIX}{}.{}", std::process::id(), now.as_nanos());
+        let dir = crate::test_tmp().join(format!("hc-demand-{}", super::super::random_hex()));
+        super::super::private_dir(&dir).unwrap();
+        let mut job = Job { dir, target: format!("{domain}/{label}"), loaded: false };
+        let contents =
+            plist(&Command::new("/usr/bin/true"), &job.dir.join("core.log"), &label, &job.dir.join("ready"), 0o077)
+                .unwrap();
+        let file = job.dir.join("job.plist");
+        std::fs::write(&file, contents).unwrap();
+        if let Err(error) = launchctl(&[OsStr::new("bootstrap"), OsStr::new(&domain), file.as_os_str()]) {
+            eprintln!("skipping: bootstrap denied: {error}");
+            return;
+        }
+        job.loaded = true;
+        std::thread::sleep(Duration::from_millis(100));
+        let state = job.request("print", Instant::now() + Duration::from_secs(1)).unwrap();
+        assert!(job_state(&state).contains("runs = 0"), "job must wait for demand: {state}");
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        job.request("kickstart", deadline).unwrap();
+        loop {
+            let state = job.request("print", deadline).unwrap();
+            if job_state(&state).contains("runs = 1") && !job_state(&state).contains("pid =") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "one demand must run the job once: {state}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let state = job.request("print", deadline).unwrap();
+        assert!(job_state(&state).contains("runs = 1"), "finished job must not relaunch: {state}");
+        job.remove().unwrap();
+        assert!(job.request("print", deadline).is_err(), "one-shot job was removed");
+    }
+
+    #[test]
     fn job_preserves_the_command_and_never_relaunches() {
         let mut cmd = Command::new("/a<&>/hc");
         cmd.arg("serve").env("LESS_TERMCAP_md", "\x1b[1m\r").env_remove("HOME");
@@ -443,17 +610,48 @@ mod tests {
         cmd.env("LESS_TERMCAP_md", OsStr::from_bytes(b"\x1b[1m\r\xff"))
             .env_remove("HOME")
             .env(DETACH, "old")
-            .env(DIRECT, "1");
-        let captured = Inherited::capture(&cmd).unwrap();
+            .env(DIRECT, "1")
+            .env("XPC_FLAGS", "0x2");
+        let captured = Inherited::capture(&cmd, false).unwrap();
         let received: Inherited = serde_json::from_slice(&serde_json::to_vec(&captured).unwrap()).unwrap();
         assert_eq!(received.limits, captured.limits);
         assert!(received.limits.len() > libc::RLIMIT_NOFILE as usize);
         let env: BTreeMap<_, _> = received.env.into_iter().collect();
         assert_eq!(env.get(b"LESS_TERMCAP_md".as_slice()), Some(&b"\x1b[1m\r\xff".to_vec()));
-        for name in [b"HOME".as_slice(), DETACH.as_bytes(), DIRECT.as_bytes()] {
+        for name in [b"HOME".as_slice(), DETACH.as_bytes(), DIRECT.as_bytes(), b"XPC_FLAGS".as_slice()] {
             assert!(!env.contains_key(name));
         }
         assert_eq!(env.get(b"XPC_SERVICE_NAME".as_slice()), Some(&b"0".to_vec()));
+    }
+
+    #[test]
+    fn an_implicit_launch_overlays_the_launchd_environment() {
+        let mut cmd = Command::new("hc");
+        cmd.env("EDITOR", "login-editor").env_remove("REMOVE_ME");
+        let inherited = Inherited::capture(&cmd, true).unwrap();
+        let mut manager: BTreeMap<OsString, OsString> = [
+            ("MANAGER_ONLY", "desktop"),
+            ("EDITOR", "desktop-editor"),
+            ("HC_SOCKET", "/wrong.sock"),
+            ("SSH_CONNECTION", "old login"),
+            ("REMOVE_ME", "old value"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+        let changes = inherited.environment_changes(manager.keys().cloned().collect::<Vec<_>>().into_iter());
+        for (key, value) in changes {
+            if let Some(value) = value {
+                manager.insert(key, value);
+            } else {
+                manager.remove(&key);
+            }
+        }
+        assert_eq!(manager.get(OsStr::new("MANAGER_ONLY")).unwrap(), "desktop");
+        assert_eq!(manager.get(OsStr::new("EDITOR")).unwrap(), "login-editor");
+        for key in ["HC_SOCKET", "SSH_CONNECTION", "REMOVE_ME"] {
+            assert!(!manager.contains_key(OsStr::new(key)), "{key}");
+        }
     }
 
     #[test]
@@ -470,7 +668,7 @@ mod tests {
 
     #[test]
     fn stale_directories_need_a_dead_starter_and_never_follow_symlinks() {
-        let dir = PathBuf::from(format!("/var/tmp/hc-c-{}", &super::super::random_hex()[..8]));
+        let dir = crate::test_tmp().join(format!("hc-c-{}", &super::super::random_hex()[..8]));
         super::super::private_dir(&dir).unwrap();
         let scratch = Job { dir, target: String::new(), loaded: false };
         let mut child = Command::new("/usr/bin/true").spawn().unwrap();
@@ -513,13 +711,13 @@ mod tests {
         if launchctl(&[OsStr::new("print"), OsStr::new(&domain)]).is_err() {
             return;
         }
-        let dir = PathBuf::from(format!("/var/tmp/hc-old-launchd-{}", super::super::random_hex()));
+        let dir = crate::test_tmp().join(format!("hc-old-launchd-{}", super::super::random_hex()));
         super::super::private_dir(&dir).unwrap();
         let scratch = Job { dir, target: String::new(), loaded: false };
         let log = scratch.dir.join("core.log");
         let mut cmd = Command::new(old);
         cmd.arg("serve");
-        let error = launch(&cmd, &log).unwrap_err();
+        let error = launch(&cmd, &log, false).unwrap_err();
         if error.to_string().contains("launchctl bootstrap") {
             eprintln!("skipping: bootstrap denied: {error}");
             return;

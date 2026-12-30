@@ -2,6 +2,8 @@
 
 use crate::rpc::RpcError;
 
+pub(crate) const CORE_PREFIX: &str = "core:";
+
 /// Terminal, machine and session names: typed anywhere without quoting.
 pub fn check_name(name: &str) -> Result<(), RpcError> {
     let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.');
@@ -25,6 +27,14 @@ pub fn clean_name(raw: &str) -> String {
     if check_name(&name).is_ok() { name } else { "local".into() }
 }
 
+pub(crate) fn is_local(selector: &str, core_id: &str, core_name: &str) -> bool {
+    if let Some(id) = selector.strip_prefix(CORE_PREFIX) {
+        id == core_id
+    } else {
+        !selector.starts_with(crate::network::TARGET) && (selector == core_id || selector == core_name)
+    }
+}
+
 /// Returns the local part (id or name) of `address` if it names this core.
 pub fn local<'a>(address: &'a str, core_id: &str, core_name: &str) -> Result<&'a str, RpcError> {
     let (machine, local) = match address.split_once('/') {
@@ -35,7 +45,7 @@ pub fn local<'a>(address: &'a str, core_id: &str, core_name: &str) -> Result<&'a
         return Err(RpcError::invalid_params(format!("bad terminal address {address:?}")));
     }
     match machine {
-        Some(m) if m != core_id && m != core_name => Err(RpcError::new(
+        Some(m) if !is_local(m, core_id, core_name) => Err(RpcError::new(
             "machine_unknown",
             format!("unknown machine {m:?}"),
             "this core only runs local terminals; use an address like t7",

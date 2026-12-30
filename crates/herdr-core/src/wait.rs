@@ -2,13 +2,19 @@
 //! quick flicker counts. Already not working: it returns at once.
 
 use crate::events::{Filter, Sink};
-use crate::runtime::Core;
+use crate::runtime::{Core, State};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Output kept for `output` matching.
 const SEEN_MAX: usize = 64 * 1024;
+
+impl State {
+    pub(crate) fn take_message(&mut self, waiter: u32) -> Option<Option<String>> {
+        self.messages.remove(&waiter).map(|from| from.map(|address| crate::remote::display_address(self, &address)))
+    }
+}
 
 pub struct WaitSpec {
     /// Ends when output produced after the wait started contains this; then
@@ -54,6 +60,20 @@ fn stuck(word: Option<&str>) -> bool {
     matches!(word, Some("blocked" | "error"))
 }
 
+/// The text of a chunk of output after what the last one `held`: a character
+/// cut at the chunk's end waits there for the rest instead of becoming U+FFFD.
+fn text_of(held: &mut Vec<u8>, bytes: &[u8]) -> String {
+    held.extend_from_slice(bytes);
+    // Only a start that more bytes could still make valid; anything else is U+FFFD now.
+    let open =
+        |at: usize| std::str::from_utf8(&held[at..]).is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none());
+    let at = (held.len().saturating_sub(3)..held.len()).find(|at| open(*at)).unwrap_or(held.len());
+    let rest = held.split_off(at);
+    let text = strip(held);
+    *held = rest;
+    text
+}
+
 /// Output without escape sequences, for matching what a person would read.
 fn strip(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
@@ -85,6 +105,27 @@ fn strip(bytes: &[u8]) -> String {
     out
 }
 
+/// A wait's subscription and output watch, gone with it however it returns.
+struct Registered<'a> {
+    core: &'a Core,
+    id: u32,
+    events: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+    output: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        let mut st = self.core.lock();
+        self.core.unsubscribe_waiter(&mut st, &self.events);
+        if let Some(watchers) = st.output_watch.get_mut(&self.id) {
+            watchers.retain(|w| !w.same_channel(&self.output));
+            if watchers.is_empty() {
+                st.output_watch.remove(&self.id);
+            }
+        }
+    }
+}
+
 impl Core {
     /// A wait's answer from the terminal's current facts; `word` overrides its status.
     pub fn wait_result(&self, id: u32, ended: bool, reason: &str, word: Option<Option<String>>) -> WaitResult {
@@ -94,7 +135,7 @@ impl Core {
             terminal: crate::terminals::address(id),
             ended,
             reason: reason.into(),
-            status: word.unwrap_or_else(|| t.and_then(|t| t.status.as_ref().map(|s| s.state.clone()))),
+            status: word.unwrap_or_else(|| t.and_then(|t| crate::status::state(t).map(String::from))),
             turn: t.map_or(0, |t| t.turn),
             exit_code: t.and_then(|t| t.exit_code),
             signal: t.and_then(|t| t.signal),
@@ -113,13 +154,14 @@ impl Core {
             self.subscribe(
                 &mut st,
                 Filter { terminal: Some(crate::terminals::address(id)), ..Default::default() },
-                Sink::Waiter(tx),
+                Sink::Waiter(tx.clone()),
             );
             if spec.output.is_some() {
-                st.output_watch.entry(id).or_default().push(out_tx);
+                st.output_watch.entry(id).or_default().push(out_tx.clone());
             }
             st.reg.terminals.get(&id).cloned()
         };
+        let _registered = Registered { core: self, id, events: tx, output: out_tx };
         let result =
             |ended: bool, reason: &str, word: Option<Option<String>>| self.wait_result(id, ended, reason, word);
         let Some(start) = start.filter(|t| t.is_live() && !t.program_lost()) else {
@@ -131,7 +173,7 @@ impl Core {
         // Already not working: that is the answer. A program that never reported
         // is working until it exits. Not after a send whose turn hasn't started:
         // idle then is the old turn's word.
-        let now = start.status.as_ref().map(|s| s.state.as_str());
+        let now = crate::status::state(&start);
         let pending = spec.after_turn.is_some() && !stuck(now);
         let already =
             if spec.output.is_some() { stuck(now) } else { start.reported && !pending && ends(Some("working"), now) };
@@ -139,13 +181,14 @@ impl Core {
             return result(true, "status", None);
         }
         let deadline = tokio::time::Instant::now() + spec.timeout;
-        let mut prev = start.status.map(|s| s.state);
+        let mut prev = crate::status::state(&start).map(String::from);
         let mut seen = String::new();
+        let mut held = Vec::new();
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let Some(from) = waiter.and_then(|w| self.lock().messages.remove(&w)) {
+            if let Some(from) = waiter.and_then(|w| self.lock().take_message(w)) {
                 return WaitResult { from, ..result(false, "message", None) };
             }
             tokio::select! {
@@ -154,9 +197,12 @@ impl Core {
                     let Some(event) = event else { return result(true, "exit", None) };
                     match event["type"].as_str() {
                         Some("status") => {
-                            let new = event["data"]["status"]["state"].as_str().map(String::from);
+                            let new = crate::status::event_state(&event["data"]).map(String::from);
                             let stop = if spec.output.is_some() { stuck(new.as_deref()) } else { ends(prev.as_deref(), new.as_deref()) };
-                            if stop {
+                            // A finish clears the status just before it says how the program
+                            // ended: that is an exit, and its finished or lost event follows.
+                            let gone = || !self.lock().reg.terminals.get(&id).is_some_and(|t| t.is_live() && !t.program_lost());
+                            if stop && !(new.is_none() && gone()) {
                                 return result(true, "status", Some(new));
                             }
                             prev = new;
@@ -174,7 +220,7 @@ impl Core {
                     }
                 }
                 Some(bytes) = output.recv() => {
-                    seen.push_str(&strip(&bytes));
+                    seen.push_str(&text_of(&mut held, &bytes));
                     if spec.output.as_deref().is_some_and(|needle| seen.contains(needle)) {
                         return result(true, "output", None);
                     }
@@ -209,5 +255,23 @@ mod tests {
     #[test]
     fn output_is_matched_without_escape_sequences() {
         assert_eq!(strip(b"\x1b[31mRE\x1b[0mADY\x1b]2;t\x07!\r\n"), "READY!\n");
+    }
+
+    #[test]
+    fn a_character_cut_between_chunks_is_matched_whole() {
+        let out = "é 준비 ✓ 완료 🚀\n".as_bytes();
+        for cut in 0..=out.len() {
+            let mut held = Vec::new();
+            let text = text_of(&mut held, &out[..cut]) + &text_of(&mut held, &out[cut..]);
+            assert_eq!(text, "é 준비 ✓ 완료 🚀\n", "cut at byte {cut}");
+            assert!(held.is_empty());
+        }
+        let mut held = Vec::new();
+        let text: String = out.iter().map(|b| text_of(&mut held, &[*b])).collect();
+        assert_eq!(text, "é 준비 ✓ 완료 🚀\n", "one byte at a time");
+        for bad in [&b"a\xc0"[..], b"a\xe0\x80", b"a\xf4\x90"] {
+            assert_eq!(text_of(&mut held, bad), String::from_utf8_lossy(bad), "{bad:?} can never become a character");
+            assert!(held.is_empty());
+        }
     }
 }

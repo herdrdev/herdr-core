@@ -21,7 +21,23 @@ fn a_machine_is_added_renamed_kept_and_forgotten() {
     let machines = s.json(&["machine", "ls"])["machines"].clone();
     assert_eq!((machines[0]["name"].as_str(), machines.as_array().unwrap().len()), (Some("vps"), 1), "{machines}");
 
+    let route = format!("core:{}", peer.as_str().unwrap());
+    assert_eq!(machines[0]["route_id"], route);
+    let mut rpc = s.connect();
+    assert_eq!(rpc.call(1, "machine.connect", json!({"machine":route}))["result"]["name"], "vps");
+    let local = format!("core:{}", s.json(&["server", "status"])["core"]["id"].as_str().unwrap());
+    for (on, prefix) in [(&route, "vps/"), (&local, "")] {
+        let run = rpc.call(2, "terminal.run", json!({"on":on,"argv":["echo","ok"]}));
+        let address = run["result"]["address"].as_str().unwrap();
+        let terminal = format!("{on}/{}", address.strip_prefix(prefix).unwrap());
+        assert_eq!(rpc.call(3, "terminal.get", json!({"terminal":terminal}))["result"]["address"], address);
+        assert_eq!(
+            rpc.call(4, "terminal.list", json!({"on":on,"all":true}))["result"]["terminals"][0]["address"],
+            address
+        );
+    }
     s.json(&["machine", "rm", "vps"]);
+    assert_eq!(rpc.call(5, "terminal.list", json!({"on":route}))["error"]["data"]["kind"], "machine_unknown");
     assert_eq!(s.json(&["machine", "ls"])["machines"], json!([]));
 }
 
@@ -374,10 +390,32 @@ fn another_session_on_the_same_box_is_another_machine() {
 }
 
 #[test]
+fn interactive_add_uses_the_same_ssh_target_for_login_and_install() {
+    let mut bare = Session::new();
+    bare.bin = bare.root.join("bin/herdr-core");
+    let mut s = Session::new();
+    let (_, ssh) = fake_ssh(&s, &[("bare", &bare)]);
+    let wrapper =
+        executable(&s, &format!("#!/bin/sh\n[ \"$1\" = ssh://can@bare:2222 ] || exit 255\nexec {ssh} \"$@\"\n"));
+    s.env.push(("HC_SSH".into(), wrapper));
+    let t = run(&s, &["sh", "-c", &format!("{BIN} machine add can@bare:2222 --install; echo added-$?; sleep 100")]);
+    wait_until("interactive add finished", || text(&s, &t).contains("added-"));
+    let screen = text(&s, &t);
+    assert!(screen.contains("added-0"), "{screen}");
+    assert_eq!(s.json(&["machine", "ls"])["machines"][0]["target"], "ssh://can@bare:2222");
+    bare.bin = bare.root.join(".local/bin/herdr-core");
+    assert!(bare.bin.exists(), "installed through the normalized target");
+}
+
+#[test]
 fn a_box_that_asks_for_a_code_is_added_from_a_terminal() {
     let rohan = Session::new();
     let mut s = Session::new();
-    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    let (_, ssh) = fake_ssh(&s, &[("rohan", &rohan)]);
+    let attempts = s.root.join("ssh-attempts");
+    let wrapper = executable(&s, &format!("#!/bin/sh\necho dial >> {}\nexec {ssh} \"$@\"\n", attempts.display()));
+    s.env.push(("HC_SSH".into(), wrapper));
+    s.env.push(("HC_RECONNECT_MS".into(), "100".into()));
     let (_, piped) = s.err(&["--json", "machine", "add", "otp-rohan"]);
     assert_eq!(piped["error"]["kind"], "needs_login", "{piped}");
 
@@ -393,6 +431,9 @@ fn a_box_that_asks_for_a_code_is_added_from_a_terminal() {
     std::fs::remove_file(s.root.join("otp-ok")).unwrap();
     rohan.hc(&["server", "restart"]);
     wait_until("needs login", || s.json(&["machine", "ls"])["machines"][0]["state"] == "needs_login");
+    let before = std::fs::read_to_string(&attempts).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    assert_eq!(std::fs::read_to_string(&attempts).unwrap(), before, "authentication must not retry rapidly");
     let t = run(&s, &["sh", "-c", &format!("{BIN} machine login otp-rohan; sleep 100")]);
     wait_until("the code prompt", || text(&s, &t).contains("Verification code:"));
     s.json(&["send", &t, "123456"]);
@@ -464,6 +505,17 @@ fn a_login_banner_does_not_get_in_the_way() {
     let mut s = Session::new();
     s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
     s.json(&["machine", "add", "noisy-rohan"]);
+}
+
+#[test]
+fn a_login_counts_when_the_shell_startup_there_ends_non_zero() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    let t = run(&s, &["sh", "-c", &format!("{BIN} machine add rc-rohan; echo added-$?; sleep 100")]);
+    wait_until("interactive add finished", || text(&s, &t).contains("added-"));
+    let screen = text(&s, &t);
+    assert!(screen.contains("added-0"), "{screen}");
 }
 
 #[test]

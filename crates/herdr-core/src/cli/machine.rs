@@ -1,13 +1,15 @@
 //! `hc machine …`: adding, listing, logging in to, updating other machines.
 
 use super::*;
-use crate::api::{MachineAddParams, MachineParams, MachineRenameParams};
+use crate::api::{
+    MachineAccessParams, MachineAddParams, MachineBlockParams, MachineParams, MachineRenameParams, MachineRmParams,
+};
 
 #[derive(Subcommand)]
 pub(super) enum MachineCmd {
     /// Add a machine you reach with ssh: hc machine add vps.
     Add(MachineAddParams),
-    /// List the machines added here.
+    /// List machines.
     Ls,
     /// Log in again (a password or code) after the machine says it needs one.
     /// On Windows: reconnect once its SSH keys work.
@@ -16,8 +18,23 @@ pub(super) enum MachineCmd {
     Update(MachineParams),
     /// Give a machine a new name here.
     Rename(MachineRenameParams),
-    /// Forget a machine (its terminals keep running there).
-    Rm(MachineParams),
+    /// Forget a machine.
+    Rm(MachineRmParams),
+    /// Update a network device's inbound/outbound scope, admin role, or expiry (admins only).
+    #[command(hide = true)]
+    Access(MachineAccessParams),
+    /// Block or unblock a network device locally on this core.
+    #[command(hide = true)]
+    Block(MachineBlockParams),
+}
+
+pub(super) fn linger_user(m: &Value) -> String {
+    let user = m["logout_linger_user"].as_str().unwrap_or("<user>");
+    if user.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c)) {
+        user.to_owned()
+    } else {
+        format!("'{}'", user.replace('\'', "'\\''"))
+    }
 }
 
 /// A person who can answer ssh's questions (a password, a code, a host key).
@@ -38,7 +55,8 @@ pub(super) fn machine(
     let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
     Ok(match action {
         MachineCmd::Add(p) => {
-            let target = p.via.as_ref().or(p.target.as_ref()).cloned().unwrap_or_default();
+            let target =
+                p.via.clone().or_else(|| p.target.clone().map(crate::machines::ssh_target)).unwrap_or_default();
             let reach = crate::machines::Reach { target: &target, via: p.via.is_some() };
             if at_terminal() {
                 crate::machines::login(paths, reach)?;
@@ -60,7 +78,13 @@ pub(super) fn machine(
                 }
                 other => other?,
             };
-            let human = format!("added {}: {} answers, hc {}", s(&m["name"]), s(&m["target"]), s(&m["version"]));
+            let mut human = format!("added {}: {} answers, hc {}", s(&m["name"]), s(&m["target"]), s(&m["version"]));
+            if m["keeps_running_after_logout"] == false {
+                human.push_str(&format!(
+                    "\nwarning: programs on {} stop when your last login there ends. To fix it, run this on {} once: sudo loginctl enable-linger -- {}",
+                    s(&m["name"]), s(&m["name"]), linger_user(&m)
+                ));
+            }
             Out { json: m, human }
         }
         MachineCmd::Ls => {
@@ -72,16 +96,45 @@ pub(super) fn machine(
                 .map(|m| {
                     let session = m["session"].as_str().map(|x| format!(" session {x}")).unwrap_or_default();
                     let state = line_state(m);
-                    format!(
-                        "{:<16} {state}  \x1b[2m{}{session} \u{b7} hc {}\x1b[22m",
-                        s(&m["name"]),
-                        s(&m["target"]),
-                        s(&m["version"])
-                    )
+                    let logout = if m["keeps_running_after_logout"] == false { "  ! stops at logout" } else { "" };
+                    let mut row = if m["network"] == true {
+                        let role = if m["admin"] == true { "admin" } else { "member" };
+                        let inbound = m["inbound"].as_str().unwrap_or("everyone");
+                        let outbound = m["outbound"].as_str().unwrap_or("everyone");
+                        let ver = m["version"].as_str().filter(|v| !v.is_empty()).map(|v| format!(" \u{b7} hc {v}")).unwrap_or_default();
+                        let exp = m["expires_at"]
+                            .as_u64()
+                            .map(|e| match format_remaining(e).as_str() {
+                                "expired" => " \u{b7} expired".into(),
+                                rem => format!(" \u{b7} ttl {rem}"),
+                            })
+                            .unwrap_or_default();
+                        format!(
+                            "{:<16} {state}{logout}  \x1b[2mnetwork ({role}, in: {inbound}, out: {outbound}{exp}){ver}\x1b[22m",
+                            s(&m["name"])
+                        )
+                    } else {
+                        format!(
+                            "{:<16} {state}{logout}  \x1b[2m{}{session} \u{b7} hc {}\x1b[22m",
+                            s(&m["name"]),
+                            s(&m["target"]),
+                            s(&m["version"])
+                        )
+                    };
+                    if let Some(member) = m["shadows_network"].as_str() {
+                        row.push_str(&format!(
+                            "\n  hides network member {member}; run `hc machine rm --ssh {}` to switch",
+                            s(&m["name"])
+                        ));
+                    }
+                    row
                 })
                 .collect();
-            let human =
-                if rows.is_empty() { "no machines yet: hc machine add <ssh-target>".into() } else { rows.join("\n") };
+            let human = if rows.is_empty() {
+                "no machines yet: hc machine add <ssh-target> or hc login".into()
+            } else {
+                rows.join("\n")
+            };
             Out { json: r, human }
         }
         MachineCmd::Login(p) => {
@@ -101,6 +154,11 @@ pub(super) fn machine(
                     "see `hc machine ls`",
                 ));
             };
+            if m["network"] == true {
+                let m = call("machine.connect", to(&p))?;
+                let human = format!("{}: {}", p.machine, line_state(&m));
+                return Ok(Out { json: m, human });
+            }
             crate::machines::login(paths, reach_of(m))?;
             let m = call("machine.connect", to(&p))?;
             let human = format!("logged in to {}: {}", p.machine, line_state(&m));
@@ -117,6 +175,9 @@ pub(super) fn machine(
                     "see `hc machine ls`",
                 ));
             };
+            if m["network"] == true {
+                return Err(RpcError::new("denied", "update this machine from a terminal there", "hc update"));
+            }
             let version = crate::machines::install(paths, reach_of(&m), m["session"].as_str())?;
             let human = format!("{} now runs {version}; its terminals kept running", p.machine);
             Out { json: json!({"machine": p.machine, "version": version}), human }
@@ -128,8 +189,58 @@ pub(super) fn machine(
         }
         MachineCmd::Rm(p) => {
             let r = call("machine.rm", to(&p))?;
-            let human = format!("forgot {}; its terminals keep running there", s(&r["removed"]));
+            let human = format!("removed {}; its terminals keep running there", s(&r["removed"]));
+            Out { json: r, human }
+        }
+        MachineCmd::Access(p) => {
+            let r = call("machine.access", to(&p))?;
+            let role = if r["admin"] == true { "admin" } else { "member" };
+            let exp = r["expires_at"].as_u64().map(|e| format!(", expires_at {e}")).unwrap_or_default();
+            let human = format!(
+                "{} updated (rev {}): {role}, in: {}, out: {}{exp}",
+                s(&r["name"]),
+                r["rev"],
+                s(&r["inbound"]),
+                s(&r["outbound"]),
+            );
+            Out { json: r, human }
+        }
+        MachineCmd::Block(p) => {
+            let r = call("machine.block", to(&p))?;
+            let human = if r["blocked"] == true {
+                format!("blocked {} locally", p.machine)
+            } else {
+                format!("unblocked {}", p.machine)
+            };
             Out { json: r, human }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logout_warning_is_human_only_and_requires_observed_false() {
+        let paths = Paths {
+            socket: "unused".into(),
+            holder_socket: "unused".into(),
+            state: "unused".into(),
+            config: "unused".into(),
+        };
+        for state in [json!(false), json!(true), Value::Null] {
+            let remote = json!({"name":"cloud", "target":"user@cloud", "version":"test",
+                "keeps_running_after_logout":state, "logout_linger_user":"-remote-user"});
+            let params = serde_json::from_value(json!({"via":"ssh user@cloud", "name":"cloud"})).unwrap();
+            let added = machine(&paths, MachineCmd::Add(params), |_, _| Ok(remote.clone())).unwrap();
+            assert_eq!(added.json, remote);
+            assert_eq!(added.human.contains("warning:"), state == false);
+            if state == false {
+                assert!(added.human.contains("sudo loginctl enable-linger -- -remote-user"));
+            }
+            let listed = machine(&paths, MachineCmd::Ls, |_, _| Ok(json!({"machines":[remote]}))).unwrap();
+            assert_eq!(listed.human.contains("stops at logout"), state == false);
+        }
+    }
 }

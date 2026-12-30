@@ -15,6 +15,7 @@ mod kept;
 pub mod keys;
 pub mod locale;
 pub mod machines;
+pub mod network;
 pub mod notes;
 pub mod paths;
 pub mod picker;
@@ -24,14 +25,23 @@ pub mod relay;
 pub mod releases;
 pub mod remote;
 mod restart;
+mod resume;
 pub mod rpc;
 pub mod runtime;
 pub mod server;
 pub mod status;
 pub mod stitch;
+mod stream;
 pub mod sweep;
 pub mod templates;
 pub mod terminals;
 pub mod viewers;
 pub mod wait;
 pub mod wire;
+
+/// The folder tests put their scratch data in: `HC_TEST_TMPDIR` if set, else
+/// /var/tmp, whose short path keeps socket paths under the macOS limit.
+#[cfg(test)]
+pub(crate) fn test_tmp() -> std::path::PathBuf {
+    std::env::var_os("HC_TEST_TMPDIR").map_or_else(|| "/var/tmp".into(), Into::into)
+}

@@ -34,9 +34,12 @@ pub const FOREGROUND_IS: u8 = 108;
 #[derive(Serialize, Deserialize)]
 pub struct Hello {
     pub version: u32,
+    /// Send whole tails with their offsets; older cores expect a handover suffix.
+    #[serde(default)]
+    pub tail_offsets: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Spawn {
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
@@ -81,6 +84,10 @@ pub struct Welcome {
     /// starts a new holder for new terminals and lets this one drain.
     #[serde(default)]
     pub build: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_session: Option<crate::platform::LoginSession>,
+    #[serde(default)]
+    pub draining: bool,
     /// How the previous core left: "none", "handover" or "crash".
     pub previous: String,
     pub terminals: Vec<HeldTerminal>,
@@ -94,6 +101,12 @@ pub struct HeldTerminal {
     pub cols: u16,
     pub rows: u16,
     pub exit: Option<Exit>,
+    /// Raw stream position of the first byte in this terminal's `TAIL` frame.
+    #[serde(default)]
+    pub raw_offset: u64,
+    /// Raw stream position up to which the handover snapshot covers output.
+    #[serde(default)]
+    pub saved_offset: u64,
 }
 
 #[derive(Serialize, Deserialize)]
