@@ -266,24 +266,33 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
     let mut asking: Option<Instant> = None;
     let mut sent = facts.clone();
     let (mut pending, mut carry) = (early, Vec::new());
+    let mut stdin_open = true;
     while !done.load(Ordering::SeqCst) {
         // A sequence cut off at the end of a read waits for its rest; nothing
         // more within 50 ms (tmux's escape-time) means it was a lone Esc after all.
         let wait = if carry.is_empty() { 100 } else { 50 };
         let mut input = std::mem::take(&mut carry);
         input.extend(std::mem::take(&mut pending));
-        match read_stdin(wait) {
+        let read = if stdin_open {
+            read_stdin(wait)
+        } else {
+            std::thread::sleep(Duration::from_millis(wait as u64));
+            Some(Vec::new())
+        };
+        match read {
             Some(chunk) if chunk.is_empty() => {}
             Some(chunk) => {
                 input.extend(chunk);
                 carry = input.split_off(incomplete_tail(&input));
             }
-            // A closed window, or the end of a piped observer's input: at EOF
-            // stdin stays readable, so waiting on it again would spin.
-            None => {
-                detached = true;
+            None if tty => {
+                detached = true; // the window closed
                 break;
             }
+            // A pipe's input has ended, but its output keeps coming (a
+            // recording). Stdin stays readable at EOF, so it isn't asked again:
+            // polling it would spin.
+            None => stdin_open = false,
         }
         if terminated() {
             detached = true;

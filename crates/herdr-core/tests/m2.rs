@@ -873,33 +873,41 @@ fn hc_attach_relays_both_ways_and_detaches_on_ctrl_backslash() {
     assert_eq!(size(&s, &inner), (90, 25));
 }
 
+/// A piped observer whose input ends keeps recording, without spinning on its
+/// closed input, and ends with the terminal.
 #[test]
-fn a_piped_observer_ends_when_its_input_does() {
+fn a_piped_observer_keeps_recording_after_its_input_ends() {
     let s = Session::new();
-    let t = run(&s, &["sh", "-c", "echo observed; sleep 60"]);
-    let mut observer = s
+    let t = run(&s, &["sh", "-c", "echo before-eof; exec sh"]);
+    let log = s.root.join("observed");
+    // Reaped below with wait4, which also gives its CPU time.
+    let pid = s
         .cmd()
-        .args(["--json", "attach", "--observe", &t])
+        .args(["attach", "--observe", &t])
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stdout(std::fs::File::create(&log).unwrap())
+        .stderr(std::process::Stdio::null())
         .spawn()
-        .unwrap();
+        .unwrap()
+        .id() as libc::pid_t;
+    let recorded = |marker: &str| std::fs::read_to_string(&log).unwrap_or_default().contains(marker);
+    wait_until("the observer records", || recorded("before-eof"));
+    std::thread::sleep(Duration::from_secs(1));
+    s.json(&["send", &t, "echo after-eof"]);
+    wait_until("the observer still records", || recorded("after-eof"));
+
+    s.json(&["kill", &t]);
     let start = Instant::now();
-    let status = loop {
-        if let Some(status) = observer.try_wait().unwrap() {
-            break status;
-        }
-        if start.elapsed() > Duration::from_secs(5) {
-            let _ = observer.kill();
-            let _ = observer.wait();
-            panic!("the observer kept running after its input ended");
+    let (mut status, mut usage) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
+    while unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) } == 0 {
+        if start.elapsed() > Duration::from_secs(10) {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("the observer kept running after its terminal ended");
         }
         std::thread::sleep(Duration::from_millis(20));
-    };
-    let mut err = String::new();
-    std::io::Read::read_to_string(&mut observer.stderr.take().unwrap(), &mut err).unwrap();
-    assert!(status.success(), "observer failed: {status}\n{err}");
-    assert!(err.contains(&format!("detached from {t}")), "{err}");
-    assert_eq!(get(&s, &t)["state"], "live", "observing must not end the terminal");
+    }
+    let cpu = |tv: libc::timeval| Duration::from_secs(tv.tv_sec as u64) + Duration::from_micros(tv.tv_usec as u64);
+    let used = cpu(usage.ru_utime) + cpu(usage.ru_stime);
+    // It lived over a second past its input's end: polling that closed input would use about as much CPU.
+    assert!(used < Duration::from_millis(500), "the observer used {used:?} of CPU");
 }
