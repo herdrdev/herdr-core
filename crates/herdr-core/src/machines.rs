@@ -218,7 +218,7 @@ pub fn login(paths: &crate::paths::Paths, to: Reach) -> Result<(), RpcError> {
     }
     paths.create_dirs().map_err(|e| RpcError::internal(e.to_string()))?;
     let mut cmd = ssh(paths, target, &["BatchMode=no", "ControlPersist=600"]);
-    cmd.env_remove("SSH_ASKPASS").env("SSH_ASKPASS_REQUIRE", "never").arg(target).arg("exit");
+    cmd.env_remove("SSH_ASKPASS").env("SSH_ASKPASS_REQUIRE", "never").arg(target).arg("exit 0");
     match cmd.status() {
         Ok(s) if s.success() => Ok(()),
         Ok(_) => Err(RpcError::new("needs_login", format!("logging in to {target} failed"), "ssh said why, above")),
@@ -448,7 +448,8 @@ fn platform(uname: &str) -> String {
     let os = match words.next() {
         Some("Linux") => "linux",
         Some("Darwin") => "macos",
-        Some(os) if os.starts_with("MINGW") || os.starts_with("MSYS") => "windows",
+        // GnuWin32-style coreutils say `windows32` whatever the CPU; install_windows ignores the arch.
+        Some(os) if os.starts_with("MINGW") || os.starts_with("MSYS") || os == "windows32" => "windows",
         other => other.unwrap_or("?"),
     };
     let arch = match words.next() {
@@ -676,6 +677,8 @@ mod tests {
         assert_eq!(platform("Linux x86_64"), "linux x86_64");
         assert_eq!(platform("MINGW64_NT-10.0 x86_64"), "windows x86_64");
         assert_eq!(platform("MSYS_NT-10.0 x86_64"), "windows x86_64");
+        // GnuWin32-style coreutils (Chocolatey's uname.exe) on 64-bit Windows.
+        assert_eq!(platform("windows32 i686-pc"), "windows i686-pc");
     }
 
     #[test]

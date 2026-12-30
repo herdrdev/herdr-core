@@ -252,8 +252,9 @@ fn procs_with(needle: &str) -> Vec<i32> {
 /// runs the remote command as that session's machine would (its own HOME and
 /// XDG dirs, `herdr-core` on PATH, nothing else from here); `nohc` is a
 /// machine without hc; anything else can't be reached. `otp-` targets need a
-/// login first (`<target> exit` asks for code 123456; ssh's master then lets
-/// later calls in); `noisy-` targets print a banner before anything. While
+/// login first (`<target> exit 0` asks for code 123456; ssh's master then lets
+/// later calls in); `noisy-` targets print a banner before anything; `rc-`
+/// targets end their shell startup with a non-zero status. While
 /// `<local root>/down` exists, nothing can be reached. HC_TEST_SSH_DELAY
 /// (seconds) makes every login take that long, like a real one.
 pub fn fake_ssh(local: &Session, hosts: &[(&str, &Session)]) -> (String, String) {
@@ -270,9 +271,10 @@ pub fn fake_ssh(local: &Session, hosts: &[(&str, &Session)]) -> (String, String)
     let script = format!(
         "#!/bin/sh\ntarget=$1; shift\nok={root}/otp-ok\nsleep ${{HC_TEST_SSH_DELAY:-0}}\n\
          [ -e {root}/down ] && {{ echo \"ssh: connect to host $target port 22: Connection refused\" >&2; exit 255; }}\ncase \"$target\" in otp-*)\n  \
-         if [ \"$*\" = exit ]; then printf 'Verification code: '; read c; [ \"$c\" = 123456 ] || exit 255; touch $ok; exit 0; fi\n  \
+         if [ \"$*\" = 'exit 0' ]; then printf 'Verification code: '; read c; [ \"$c\" = 123456 ] || exit 255; touch $ok; exit 0; fi\n  \
          [ -e $ok ] || {{ echo \"$target: Permission denied (keyboard-interactive).\" >&2; exit 255; }} ;;\nesac\n\
-         case \"$target\" in noisy-*) echo 'Welcome to rohan!' ;; esac\ncase \"$target\" in\n{cases}  *nohc*) exec env -i HOME=/nonexistent PATH=/usr/bin:/bin sh -c \"$*\" ;;\n  \
+         case \"$target\" in noisy-*) echo 'Welcome to rohan!' ;; esac\ncase \"$target\" in rc-*) set -- \"false; $*\" ;; esac\n\
+         case \"$target\" in\n{cases}  *nohc*) exec env -i HOME=/nonexistent PATH=/usr/bin:/bin sh -c \"$*\" ;;\n  \
          *) echo \"ssh: Could not resolve hostname $target: Name or service not known\" >&2; exit 255 ;;\nesac\n",
         root = local.root.display()
     );

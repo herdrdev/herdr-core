@@ -21,7 +21,23 @@ fn a_machine_is_added_renamed_kept_and_forgotten() {
     let machines = s.json(&["machine", "ls"])["machines"].clone();
     assert_eq!((machines[0]["name"].as_str(), machines.as_array().unwrap().len()), (Some("vps"), 1), "{machines}");
 
+    let route = format!("core:{}", peer.as_str().unwrap());
+    assert_eq!(machines[0]["route_id"], route);
+    let mut rpc = s.connect();
+    assert_eq!(rpc.call(1, "machine.connect", json!({"machine":route}))["result"]["name"], "vps");
+    let local = format!("core:{}", s.json(&["server", "status"])["core"]["id"].as_str().unwrap());
+    for (on, prefix) in [(&route, "vps/"), (&local, "")] {
+        let run = rpc.call(2, "terminal.run", json!({"on":on,"argv":["echo","ok"]}));
+        let address = run["result"]["address"].as_str().unwrap();
+        let terminal = format!("{on}/{}", address.strip_prefix(prefix).unwrap());
+        assert_eq!(rpc.call(3, "terminal.get", json!({"terminal":terminal}))["result"]["address"], address);
+        assert_eq!(
+            rpc.call(4, "terminal.list", json!({"on":on,"all":true}))["result"]["terminals"][0]["address"],
+            address
+        );
+    }
     s.json(&["machine", "rm", "vps"]);
+    assert_eq!(rpc.call(5, "terminal.list", json!({"on":route}))["error"]["data"]["kind"], "machine_unknown");
     assert_eq!(s.json(&["machine", "ls"])["machines"], json!([]));
 }
 
@@ -489,6 +505,17 @@ fn a_login_banner_does_not_get_in_the_way() {
     let mut s = Session::new();
     s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
     s.json(&["machine", "add", "noisy-rohan"]);
+}
+
+#[test]
+fn a_login_counts_when_the_shell_startup_there_ends_non_zero() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    let t = run(&s, &["sh", "-c", &format!("{BIN} machine add rc-rohan; echo added-$?; sleep 100")]);
+    wait_until("interactive add finished", || text(&s, &t).contains("added-"));
+    let screen = text(&s, &t);
+    assert!(screen.contains("added-0"), "{screen}");
 }
 
 #[test]

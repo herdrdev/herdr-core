@@ -27,6 +27,26 @@ fn streams_share_a_live_terminal_line() {
     b.json(&["join", invite["token"].as_str().unwrap(), "--name", "box-b"]);
     b.json(&["server", "status"]);
     wait_connected(&a, "box-b");
+    let mut rpc = a.connect();
+    let list = rpc.call(1, "machine.list", json!({}));
+    let row = &list["result"]["machines"][0];
+    let net = row["target"].as_str().unwrap();
+    assert_ne!(row["id"], net);
+    assert_eq!(row["route_id"], net);
+    let core = format!("core:{}", row["id"].as_str().unwrap());
+    for on in [net, &core] {
+        assert_eq!(exec_stdout(&a, on, &["echo", "ok"]).trim(), "ok");
+        assert_eq!(a.hc(&["stream", "--on", on, "echo", "ok"]).stdout, b"ok\n");
+    }
+    let write = rpc.call(2, "file.write", json!({"on":net,"path":"example","data":STANDARD.encode("old")}));
+    assert!(write["error"].is_null(), "{write}");
+    let edit = rpc.call(3, "file.edit", json!({"on":core,"path":"example","edits":[{"old":"old","new":"new"}]}));
+    assert!(edit["error"].is_null(), "{edit}");
+    assert_eq!(rpc.call(4, "file.read", json!({"on":net,"path":"example"}))["result"]["text"], "new");
+    assert_eq!(std::fs::read_to_string(b.root.join("example")).unwrap(), "new");
+    let set = rpc.call(5, "doc.set", json!({"on":net,"name":"example","value":42,"version":0}));
+    assert_eq!(set["result"]["version"], 1, "{set}");
+    assert_eq!(rpc.call(6, "doc.get", json!({"on":core,"name":"example"}))["result"]["value"], 42);
     assert_eq!(b.hc(&["stream", "--on", "box-a", "true"]).status.code(), Some(1));
     let mut plain = a.connect();
     let hello = plain.call(1, "hello", json!({}));
@@ -61,7 +81,19 @@ fn streams_share_a_live_terminal_line() {
         std::path::Path::new(String::from_utf8_lossy(&pwd.stdout).trim()).canonicalize().unwrap(),
         b.root.join("state").canonicalize().unwrap()
     );
-    let t = common::run(&a, &["--on", "box-b", "cat"]);
+    let t = common::run(&a, &["--on", net, "cat"]);
+    let local = t.strip_prefix("box-b/").unwrap();
+    for on in [net, &core] {
+        let terminal = format!("{on}/{local}");
+        assert_eq!(rpc.call(7, "terminal.get", json!({"terminal":terminal}))["result"]["address"], t);
+        assert_eq!(rpc.call(8, "terminal.list", json!({"on":on}))["result"]["terminals"][0]["address"], t);
+        wait_until("mirrored terminal", || {
+            let sub = a.connect().call(1, "events.subscribe", json!({"terminal":terminal}));
+            sub["result"]["terminals"][0]["address"] == t
+        });
+        let sub = a.connect().call(1, "events.subscribe", json!({"children_of":terminal}));
+        assert_eq!(sub["result"]["terminals"], json!([]), "{sub}");
+    }
     let mut viewer = common::framed::Viewer::attach(&a, &t, 80, 24, json!({}));
     let mut stalled = a.cmd().args(["stream", "--on", "box-b", "yes"]).stdout(Stdio::piped()).spawn().unwrap();
     stalled.stdout.as_mut().unwrap().read_exact(&mut [0; 1]).unwrap();

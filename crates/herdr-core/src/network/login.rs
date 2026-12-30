@@ -34,10 +34,10 @@ pub(crate) async fn login_hosted(
     paths: &Paths,
     cloud_url: &str,
     name: Option<String>,
-    on_code: impl FnOnce(&LoginStartResponse),
+    on_code: impl FnOnce(&LoginStartResponse, bool),
 ) -> io::Result<LoginResult> {
     let login = start_hosted(paths, cloud_url.to_string(), name, true).await?;
-    on_code(&login.start);
+    on_code(&login.start, login.is_reattach);
     let (result, _) = finish_hosted(login, paths, || Ok(())).await?;
     let _ = notify_core(paths);
     Ok(result)

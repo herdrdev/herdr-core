@@ -31,6 +31,7 @@ fn resize_drags_serialize_nothing_without_observers_and_only_latest_when_stalled
     };
     let leader = Arc::new(Conn::default());
     let request = |observe, resize_notifications| AttachRequest {
+        caller: None,
         observe,
         resize_notifications,
         size_control: false,

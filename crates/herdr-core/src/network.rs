@@ -518,7 +518,6 @@ impl Network {
             crate::remote::forget(core, &mut st, &id);
         }
 
-        let mut added = Vec::new();
         let outgoing: Vec<(EndpointId, bool)> = view
             .state
             .members
@@ -573,7 +572,7 @@ impl Network {
                     keeps_running_after_logout: None,
                     logout_linger_user: None,
                 });
-                added.push(expected_id);
+                crate::remote::keep_up_locked(core, &mut st, expected_id);
             }
         }
 
@@ -587,9 +586,6 @@ impl Network {
         crate::remote::forget_network_peers(core, &mut st, &inbound);
         drop(st);
         drop(view);
-        for id in added {
-            crate::remote::keep_up(core, id);
-        }
         core.changed.notify_waiters();
         self.link_changed.notify_waiters();
     }
