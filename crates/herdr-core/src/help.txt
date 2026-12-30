@@ -18,6 +18,7 @@ Terminals
 
 Talk to programs
   send <t> <text>             paste text and press enter
+  handoff new|to ...          hand work off to a new independent agent or a live terminal
   keys <t> <keys...>          press keys: enter, esc, up, ctrl+c
   interrupt <t>               press the stop key, report what happened
   wait <t>                    wait until it stops working (--output X: until it prints X,

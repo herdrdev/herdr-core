@@ -236,3 +236,50 @@ fn connect_counts_the_plain_lines_the_core_answers() {
         assert_eq!(plain_line(format!("{line}\n").as_bytes()), (answered, last), "{line}");
     }
 }
+
+#[test]
+fn handoff_cli_parses_new_and_to_and_rejects_conflicting_sources() {
+    let Cmd::Handoff { action: HandoffCmd::New(p) } = parsed(&[
+        "handoff",
+        "new",
+        "--name",
+        "next",
+        "--cwd",
+        "/tmp/app",
+        "--on",
+        "vps",
+        "--label",
+        "role=lead",
+        "--keep",
+        "--prompt",
+        "take over",
+        "claude",
+        "--model",
+        "sonnet",
+    ]) else {
+        panic!()
+    };
+    assert_eq!(p.name.as_deref(), Some("next"));
+    assert_eq!(p.cwd.as_deref(), Some("/tmp/app"));
+    assert_eq!(p.on.as_deref(), Some("vps"));
+    assert_eq!(p.labels, [crate::api::Label("role".into(), "lead".into())]);
+    assert!(p.keep);
+    assert_eq!(p.prompt.as_deref(), Some("take over"));
+    assert_eq!(p.argv, ["claude", "--model", "sonnet"]);
+
+    let Cmd::Handoff { action: HandoffCmd::To(p) } =
+        parsed(&["handoff", "to", "t7", "--file", "brief.md", "--force", "--if", "idle"])
+    else {
+        panic!()
+    };
+    assert_eq!(p.terminal, "t7");
+    assert_eq!(p.file.as_deref(), Some("brief.md"));
+    assert!(p.text.is_none());
+    assert!(p.force);
+    assert_eq!(p.only_if, Some(crate::api::IdleOrWorking::Idle));
+
+    assert!(Cli::try_parse_from(["hc", "handoff", "new", "--prompt", "a", "--file", "b", "claude"]).is_err());
+    assert!(Cli::try_parse_from(["hc", "handoff", "to", "t7", "a", "--file", "b"]).is_err());
+    assert!(Cli::try_parse_from(["hc", "handoff", "to", "t7"]).is_err());
+    assert!(Cli::try_parse_from(["hc", "handoff", "new", "--prompt", "a"]).is_err());
+}

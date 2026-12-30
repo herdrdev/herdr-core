@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::io::{IsTerminal, Read};
 
 mod file;
+mod handoff;
 mod machine;
 mod network;
 mod output;
@@ -21,6 +22,7 @@ mod server;
 mod streams;
 mod update;
 use file::*;
+use handoff::*;
 use machine::*;
 use network::*;
 use output::*;
@@ -62,6 +64,11 @@ enum Cmd {
     Keep(crate::api::KeepParams),
     /// Paste text into a terminal and press Enter (waits for a person's unfinished draft).
     Send(SendParams),
+    /// Hand work off to a new independent agent or a live terminal (one-way; does not wait).
+    Handoff {
+        #[command(subcommand)]
+        action: HandoffCmd,
+    },
     /// Wait for your children (--children any) or one terminal; a message to you also ends it.
     Wait(WaitParams),
     /// Press named keys (enter, esc, up, ctrl+c, alt+x, f5, a...).
@@ -213,6 +220,12 @@ pub fn main() -> i32 {
             Ok((p, trailing)) => (Some(Cmd::Run(p)), cli.json || trailing),
             Err(err) => return fail(&err, cli.json || piped),
         },
+        Some(Cmd::Handoff { action: HandoffCmd::New(p) }) => {
+            match Paths::from_env().and_then(|paths| handoff_flags_after_task(&paths, p)) {
+                Ok((p, trailing)) => (Some(Cmd::Handoff { action: HandoffCmd::New(p) }), cli.json || trailing),
+                Err(err) => return fail(&err, cli.json || piped),
+            }
+        }
         cmd => (cmd, cli.json),
     };
     let table = matches!(&cmd, Some(Cmd::Ls { table: true, .. }));
@@ -460,23 +473,9 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             if p.wait && !asked {
                 return ran(&r);
             }
-            let address = r["address"].as_str().unwrap_or("?");
-            let mut human = format!("{address} started");
-            if let Some(first) = r.get("first_message") {
-                match first["sent"].as_bool() {
-                    Some(true) => human.push_str("; first message sent"),
-                    _ => human
-                        .push_str(&format!("; first message NOT sent: {}", first["reason"].as_str().unwrap_or("?"))),
-                }
-            }
-            let mut json = short(&r);
-            for key in ["first_message", "wait", "output"] {
-                if let Some(v) = r.get(key) {
-                    json[key] = v.clone();
-                }
-            }
-            Out { json, human }
+            format_bg_run(&r)
         }
+        Cmd::Handoff { action } => handoff(action, call)?,
         Cmd::Ls { params, .. } => {
             let r = call("terminal.list", to(&params))?;
             let human = table(&r);
@@ -693,6 +692,25 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
     }))
 }
 
+/// Format a background `terminal.run` reply for both `hc run --bg` and `hc handoff new`.
+fn format_bg_run(r: &Value) -> Out {
+    let address = r["address"].as_str().unwrap_or("?");
+    let mut human = format!("{address} started");
+    if let Some(first) = r.get("first_message") {
+        match first["sent"].as_bool() {
+            Some(true) => human.push_str("; first message sent"),
+            _ => human.push_str(&format!("; first message NOT sent: {}", first["reason"].as_str().unwrap_or("?"))),
+        }
+    }
+    let mut json = short(r);
+    for key in ["first_message", "wait", "output"] {
+        if let Some(v) = r.get(key) {
+            json[key] = v.clone();
+        }
+    }
+    Out { json, human }
+}
+
 /// A request as the JSON the API takes.
 fn to(params: &impl serde::Serialize) -> Value {
     serde_json::to_value(params).unwrap_or_default()
@@ -877,6 +895,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("label", "terminal.label"),
     ("keep", "terminal.keep"),
     ("send", "terminal.send"),
+    ("handoff new", "terminal.run"),
+    ("handoff to", "terminal.send"),
     ("wait", "terminal.wait"),
     ("keys", "terminal.keys"),
     ("interrupt", "terminal.interrupt"),

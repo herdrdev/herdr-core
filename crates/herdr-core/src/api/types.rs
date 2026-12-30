@@ -377,6 +377,17 @@ pub struct RunParams {
     /// `wait_timeout`, else 180).
     #[arg(long, value_parser = cli_seconds)]
     pub timeout: Option<f64>,
+    /// Message pasted and submitted once the program is ready (any OSC 7501
+    /// agent, or a template with `ready: quiet`). With a template, appended
+    /// after its body and any task arguments.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Handoff launch: independent (no parent, stays alive when the caller
+    /// ends), tags any first message as a handoff without a reply hint.
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handoff: bool,
     /// Who is calling (`HC_TERMINAL_ID` inside a terminal).
     #[arg(skip)]
     pub caller: Option<String>,
@@ -592,6 +603,11 @@ pub struct SendParams {
     /// With wait: seconds before it checks in (default: config, else 180).
     #[arg(long, value_parser = cli_seconds)]
     pub timeout: Option<f64>,
+    /// One-way handoff: tag as a handoff without expecting a reply, and
+    /// release the target if it is currently the caller's child.
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handoff: bool,
     /// Who is sending (`HC_TERMINAL_ID`, else the calling process's parent), so a
     /// bare wait from the same caller waits for this send's turn.
     #[arg(skip)]
@@ -610,6 +626,10 @@ pub struct SendResult {
     /// With `wait`: how that turn ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait: Option<crate::wait::WaitResult>,
+    /// With `handoff`: true when the target was the caller's child and was
+    /// detached so it stays alive after the caller exits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub released: Option<bool>,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
@@ -976,7 +996,7 @@ pub struct MachineListResult {
 pub struct RunResult {
     #[serde(flatten)]
     pub terminal: Public,
-    /// Template runs: whether the first message went in.
+    /// Runs with a template or prompt: whether the first message went in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_message: Option<crate::templates::FirstMessage>,
     /// With `wait`: how the wait ended (exit, a status, or timeout: still running).

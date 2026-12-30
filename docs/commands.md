@@ -28,6 +28,7 @@ Terminals
 
 Talk to programs
   send <t> <text>             paste text and press enter
+  handoff new|to ...          hand work off to a new independent agent or a live terminal
   keys <t> <keys...>          press keys: enter, esc, up, ctrl+c
   interrupt <t>               press the stop key, report what happened
   wait <t>                    wait until it stops working (--output X: until it prints X,
@@ -244,6 +245,64 @@ Arguments:
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
+```
+
+## hc handoff
+
+```text
+Hand work off to a new independent agent or a live terminal (one-way; does not wait)
+
+Usage: hc handoff [OPTIONS] <COMMAND>
+
+Commands:
+  new   Start a new independent agent and hand work to it (no parent, does not wait)
+  to    Send a handoff brief to an already-running terminal (releases it if it is your child)
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc handoff new
+
+```text
+Start a new independent agent and hand work to it (no parent, does not wait)
+
+Usage: hc handoff new [OPTIONS] <ARGV>...
+
+Arguments:
+  <ARGV>...  Program and arguments, or a template name and its task
+
+Options:
+      --json             JSON output even in a terminal
+      --name <NAME>      Name, unique among live terminals: 1-32 of a-z 0-9 - _ 
+      --cwd <CWD>        Working directory (default: where hc runs; with --on, that machine's home)
+      --on <MACHINE>     Run it on another machine (see `hc machine ls`); its address is `machine/t7`
+      --label <K=V>      Labels, key=value (repeatable)
+      --keep             Recover a lost terminal in place using its OSC 7577 resume command, if available, or a shell
+      --prompt <PROMPT>  Handoff brief pasted and submitted once the agent is ready (any OSC 7501 agent, or appended to a template)
+      --file <PATH>      Read the handoff brief from a file (`-` for stdin)
+  -h, --help             Print help
+```
+
+## hc handoff to
+
+```text
+Send a handoff brief to an already-running terminal (releases it if it is your child)
+
+Usage: hc handoff to [OPTIONS] <TERMINAL> [TEXT]
+
+Arguments:
+  <TERMINAL>  The terminal: `t7`, a name, or `machine/t7`
+  [TEXT]      Handoff brief pasted and submitted with Enter
+
+Options:
+      --file <PATH>  Read the handoff brief from a file (`-` for stdin)
+      --json         JSON output even in a terminal
+      --force        Type even if the program is blocked (it may answer its dialog)
+      --if <STATUS>  Only type if the status is exactly this [possible values: idle, working]
+  -h, --help         Print help
 ```
 
 ## hc interrupt
@@ -527,6 +586,7 @@ Options:
       --keep               Recover a lost terminal in place using its OSC 7577 resume command, if available, or a shell
       --bg                 Start it and come back at once (a server, several workers)
       --timeout <TIMEOUT>  Seconds before a wait checks in, leaving it running (default: config `wait_timeout`, else 180)
+      --prompt <PROMPT>    Message pasted and submitted once the program is ready (any OSC 7501 agent, or a template with `ready: quiet`). With a template, appended after its body and any task arguments
   -h, --help               Print help
 ```
 

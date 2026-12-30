@@ -588,6 +588,14 @@ pub async fn forward_to(core: &Core, to: &To, method: &str, params: Value) -> Re
             let found = core.lock().peer_lines.get(id).map(|(_, l)| l.clone());
             let line = found
                 .ok_or_else(|| RpcError::new("unavailable", format!("{name} is not connected"), "try again later"))?;
+            if super::run::requires_handoff(method, &params) && !line.features.iter().any(|f| f == "handoff") {
+                let network = core.lock().peers.get(id).is_some_and(|p| p.network);
+                return Err(RpcError::new(
+                    "needs_update",
+                    format!("{name}'s hc is older and does not support handoffs"),
+                    crate::machines::update_hint(name, network),
+                ));
+            }
             let calls_me = core.lock().peers.get(id).map(|p| p.calls_me.clone()).unwrap_or_default();
             // Reverse calls have no incoming heartbeat monitor: leave room for
             // a walked-away draft, but still bound a stuck peer. Its config may

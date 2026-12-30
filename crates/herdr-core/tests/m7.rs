@@ -545,3 +545,361 @@ fn a_template_does_not_paste_into_a_blocked_startup_dialog() {
     assert_eq!(kids["ended"], true, "{kids}");
     assert_eq!(kids["children"][0]["status"], "blocked", "{kids}");
 }
+
+#[test]
+fn handoff_new_starts_an_independent_agent_with_a_handoff_message() {
+    let s = session();
+    let boss = s.json(&[
+        "run",
+        "--bg",
+        "--name",
+        "boss",
+        "sh",
+        "-c",
+        r#"printf '\033]7501;state=idle\033\\'; sleep 100"#,
+    ])["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_until("boss reported", || s.json(&["get", &boss])["reported"] == true);
+
+    // Direct command without a template, using --prompt: tagged as handoff with no reach hint.
+    let out = s
+        .cmd()
+        .env("HC_TERMINAL_ID", &boss)
+        .args([
+            "--json",
+            "handoff",
+            "new",
+            "--name",
+            "next",
+            "--prompt",
+            "Take over PR #42",
+            "sh",
+            "-c",
+            ECHO_AGENT.strip_prefix("sh -c ").unwrap().trim_matches('\''),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let next: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(next["parent"].is_null(), "handoff must have no parent: {next}");
+    assert_eq!(next["first_message"]["sent"], true, "{next}");
+    let next_addr = next["address"].as_str().unwrap().to_string();
+    let expected = format!("got:<hc from=\"{boss} boss\" type=\"handoff\">Take over PR #42</hc>");
+    wait_until("direct handoff message", || text(&s, &next_addr).contains(&expected));
+    assert!(!text(&s, &next_addr).contains("reach="), "{}", text(&s, &next_addr));
+
+    // Template + --file (and trailing flags after the template task).
+    template(&s, "reviewer", &format!("---\ndescription: r\ncommand: {ECHO_AGENT}\n---\nReview role.\n"));
+    let brief = s.root.join("brief.md");
+    std::fs::write(&brief, "Line one with $UNEXPANDED and `ticks`\nLine two").unwrap();
+    let out = s
+        .cmd()
+        .env("HC_TERMINAL_ID", &boss)
+        .args(["handoff", "new", "reviewer", "--file", brief.to_str().unwrap(), "--name", "rev", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let rev: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(rev["parent"].is_null(), "{rev}");
+    assert_eq!(rev["name"], "rev");
+    assert_eq!(rev["first_message"]["sent"], true, "{rev}");
+    wait_until("template handoff file", || {
+        let screen = text(&s, "rev");
+        screen.contains(&format!("got:<hc from=\"{boss} boss\" type=\"handoff\">Review role."))
+            && screen.contains("got:Line one with $UNEXPANDED and `ticks`")
+            && screen.contains("got:Line two</hc>")
+    });
+
+    // Killing the original agent must not end the handed-off agents.
+    s.json(&["kill", &boss]);
+    wait_until("boss killed", || get(&s, &boss)["state"] == "finished");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(get(&s, &next_addr)["state"], "live");
+    assert_eq!(get(&s, "rev")["state"], "live");
+
+    // A person outside any hc terminal sends plain text untouched.
+    let human = s.json(&[
+        "handoff",
+        "new",
+        "--prompt",
+        "from person",
+        "sh",
+        "-c",
+        ECHO_AGENT.strip_prefix("sh -c ").unwrap().trim_matches('\''),
+    ]);
+    let human_addr = human["address"].as_str().unwrap().to_string();
+    wait_until("plain handoff", || text(&s, &human_addr).contains("got:from person"));
+    assert!(!text(&s, &human_addr).contains("<hc"), "{}", text(&s, &human_addr));
+
+    // A program that never reports status honestly reports first_message.sent == false.
+    let mute =
+        s.json(&["handoff", "new", "--prompt", "hello", "sh", "-c", "stty -echo; read -r l; echo got:$l; sleep 100"]);
+    assert_eq!(mute["first_message"]["sent"], false, "{mute}");
+    assert!(mute["first_message"]["reason"].as_str().unwrap().contains("never reported"));
+    assert!(!text(&s, mute["address"].as_str().unwrap()).contains("got:"));
+}
+
+#[test]
+fn handoff_to_tags_the_message_and_releases_the_callers_child() {
+    let s = session();
+    let boss = s.json(&[
+        "run",
+        "--bg",
+        "--name",
+        "boss",
+        "sh",
+        "-c",
+        r#"printf '\033]7501;state=idle\033\\'; sleep 100"#,
+    ])["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let other_boss = s.json(&[
+        "run",
+        "--bg",
+        "--name",
+        "other",
+        "sh",
+        "-c",
+        r#"printf '\033]7501;state=idle\033\\'; sleep 100"#,
+    ])["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_until("bosses reported", || get(&s, &boss)["reported"] == true && get(&s, &other_boss)["reported"] == true);
+
+    // Default child (no --outlive-parent): dies with boss unless released by handoff.
+    let kid_cmd = r#"printf '\033]7501;state=blocked:kind=permission\033\\'; w unblock; printf '\033]7501;state=idle\033\\'; stty -echo; while read -r l; do printf '\033]7501;state=working\033\\'; echo "got:$l"; printf '\033]7501;state=done\033\\'; done"#;
+    let worker_out = s
+        .cmd()
+        .env("HC_TERMINAL_ID", &boss)
+        .args(["--json", "run", "--bg", "--name", "worker", "sh", "-c", &script(&s, kid_cmd)])
+        .output()
+        .unwrap();
+    let worker = serde_json::from_slice::<Value>(&worker_out.stdout).unwrap()["address"].as_str().unwrap().to_string();
+    let other_kid = s
+        .cmd()
+        .env("HC_TERMINAL_ID", &other_boss)
+        .args([
+            "--json",
+            "run",
+            "--bg",
+            "--name",
+            "otherkid",
+            "sh",
+            "-c",
+            ECHO_AGENT.strip_prefix("sh -c ").unwrap().trim_matches('\''),
+        ])
+        .output()
+        .unwrap();
+    let other_kid =
+        serde_json::from_slice::<Value>(&other_kid.stdout).unwrap()["address"].as_str().unwrap().to_string();
+    wait_until("kids reported", || {
+        get(&s, &worker)["status"]["state"] == "blocked" && get(&s, &other_kid)["reported"] == true
+    });
+
+    // Refused while blocked, without releasing parent.
+    let blocked_out =
+        s.cmd().env("HC_TERMINAL_ID", &boss).args(["handoff", "to", &worker, "take over"]).output().unwrap();
+    assert_eq!(blocked_out.status.code(), Some(9));
+    assert_eq!(get(&s, &worker)["parent"], boss.as_str());
+
+    touch(&s, "unblock");
+    wait_until("worker idle", || get(&s, &worker)["status"]["state"] == "idle");
+
+    let mut sub_children = s.connect();
+    sub_children.call(1, "events.subscribe", serde_json::json!({"children_of": boss}));
+    let mut sub_all = s.connect();
+    sub_all.call(1, "events.subscribe", serde_json::json!({}));
+
+    // Pipe brief via `--file -` from stdin.
+    let mut cmd = s.cmd();
+    cmd.env("HC_TERMINAL_ID", &boss)
+        .args(["--json", "handoff", "to", &worker, "--file", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child_proc = cmd.spawn().unwrap();
+    std::io::Write::write_all(child_proc.stdin.as_mut().unwrap(), b"Continue `$HOME`\nline two").unwrap();
+    drop(child_proc.stdin.take());
+    let out = child_proc.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let res: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(res["released"], true, "{res}");
+
+    let ev_child = next_event(&mut sub_children, |m| m["method"] == "event" && m["params"]["type"] == "parent");
+    assert_eq!(ev_child["params"]["terminal"], worker.as_str());
+    assert!(ev_child["params"]["data"]["parent"].is_null());
+    let ev_all = next_event(&mut sub_all, |m| m["method"] == "event" && m["params"]["type"] == "parent");
+    assert_eq!(ev_all["params"]["terminal"], worker.as_str());
+    assert!(ev_all["params"]["data"]["parent"].is_null());
+
+    assert!(get(&s, &worker)["parent"].is_null(), "{}", get(&s, &worker));
+    assert_eq!(get(&s, &worker)["die_with_parent"], false);
+    wait_until("handoff delivered", || {
+        let t = text(&s, &worker);
+        t.contains(&format!("got:<hc from=\"{boss} boss\" type=\"handoff\">Continue `$HOME`"))
+            && t.contains("got:line two</hc>")
+    });
+
+    // Handoff to someone else's child must NOT detach it from its owner.
+    let other_res =
+        s.cmd().env("HC_TERMINAL_ID", &boss).args(["--json", "handoff", "to", &other_kid, "check"]).output().unwrap();
+    let other_json: Value = serde_json::from_slice(&other_res.stdout).unwrap();
+    assert!(other_json.get("released").is_none(), "{other_json}");
+    assert_eq!(get(&s, &other_kid)["parent"], other_boss.as_str());
+
+    // Killing boss must NOT kill the handed-off worker.
+    s.json(&["kill", &boss]);
+    wait_until("boss dead", || get(&s, &boss)["state"] == "finished");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(get(&s, &worker)["state"], "live");
+
+    // Validation errors on handoff to: missing file, empty file, literal '-'.
+    let empty_file = s.root.join("empty.md");
+    std::fs::write(&empty_file, "   \n").unwrap();
+    for args in [
+        vec!["handoff", "to", &worker, "--file", "/nonexistent-handoff-file"],
+        vec!["handoff", "to", &worker, "--file", empty_file.to_str().unwrap()],
+        vec!["handoff", "to", &worker, "-"],
+    ] {
+        let (code, err) = s.err(&args);
+        assert_eq!((code, err["error"]["kind"].as_str()), (2, Some("usage")), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn handoff_works_across_a_remote_machine() {
+    let remote = named_core("box");
+    let mut s = session();
+    s.env.push(fake_ssh(&s, &[("box", &remote)]));
+    s.json(&["machine", "add", "box"]);
+    wait_until("connected", || s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
+
+    let boss = s.json(&[
+        "run",
+        "--bg",
+        "--name",
+        "boss",
+        "sh",
+        "-c",
+        r#"printf '\033]7501;state=idle\033\\'; sleep 100"#,
+    ])["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_until("boss ready", || get(&s, &boss)["reported"] == true);
+
+    // Default remote child under boss (would die with boss unless released on handoff).
+    let kid_out = s
+        .cmd()
+        .env("HC_TERMINAL_ID", &boss)
+        .args([
+            "--json",
+            "run",
+            "--bg",
+            "--on",
+            "box",
+            "--name",
+            "rkid",
+            "sh",
+            "-c",
+            ECHO_AGENT.strip_prefix("sh -c ").unwrap().trim_matches('\''),
+        ])
+        .output()
+        .unwrap();
+    assert!(kid_out.status.success(), "{}", String::from_utf8_lossy(&kid_out.stderr));
+    let rkid = serde_json::from_slice::<Value>(&kid_out.stdout).unwrap()["address"].as_str().unwrap().to_string();
+    wait_until("rkid ready", || get(&s, &rkid)["reported"] == true);
+
+    let to_out = s
+        .cmd()
+        .env("HC_TERMINAL_ID", &boss)
+        .args(["--json", "handoff", "to", &rkid, "remote takeover"])
+        .output()
+        .unwrap();
+    assert!(to_out.status.success(), "{}", String::from_utf8_lossy(&to_out.stderr));
+    let to_json: Value = serde_json::from_slice(&to_out.stdout).unwrap();
+    assert_eq!(to_json["released"], true, "{to_json}");
+    wait_until("remote mirror parent cleared", || get(&s, &rkid)["parent"].is_null());
+    wait_until("remote handoff received", || text(&s, &rkid).contains("type=\"handoff\">remote takeover</hc>"));
+
+    // Handoff new on the remote machine.
+    let new_out = s
+        .cmd()
+        .env("HC_TERMINAL_ID", &boss)
+        .args([
+            "--json",
+            "handoff",
+            "new",
+            "--on",
+            "box",
+            "--name",
+            "rnext",
+            "--prompt",
+            "fresh remote",
+            "sh",
+            "-c",
+            ECHO_AGENT.strip_prefix("sh -c ").unwrap().trim_matches('\''),
+        ])
+        .output()
+        .unwrap();
+    assert!(new_out.status.success(), "{}", String::from_utf8_lossy(&new_out.stderr));
+    let rnext: Value = serde_json::from_slice(&new_out.stdout).unwrap();
+    assert!(rnext["parent"].is_null(), "{rnext}");
+    assert_eq!(rnext["first_message"]["sent"], true, "{rnext}");
+    wait_until("remote new handoff received", || text(&s, "box/rnext").contains("type=\"handoff\">fresh remote</hc>"));
+
+    // Ending boss on local must leave both remote terminals alive.
+    s.json(&["kill", &boss]);
+    wait_until("boss ended", || get(&s, &boss)["state"] == "finished");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(get(&s, &rkid)["state"], "live");
+    assert_eq!(get(&s, "box/rnext")["state"], "live");
+}
+
+#[test]
+fn run_prompt_sends_opening_message_with_reach_without_a_template() {
+    let s = session();
+    let boss = s.json(&[
+        "run",
+        "--bg",
+        "--name",
+        "boss",
+        "sh",
+        "-c",
+        r#"printf '\033]7501;state=idle\033\\'; sleep 100"#,
+    ])["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_until("boss ready", || get(&s, &boss)["reported"] == true);
+
+    let out = s
+        .cmd()
+        .env("HC_TERMINAL_ID", &boss)
+        .args([
+            "--json",
+            "run",
+            "--bg",
+            "--name",
+            "helper",
+            "--prompt",
+            "Fix bug",
+            "sh",
+            "-c",
+            ECHO_AGENT.strip_prefix("sh -c ").unwrap().trim_matches('\''),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let helper: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(helper["parent"], boss.as_str());
+    assert_eq!(helper["first_message"]["sent"], true, "{helper}");
+    let expected = format!("got:<hc from=\"{boss} boss\" reach=\"hc send {boss} when done or stuck\">Fix bug</hc>");
+    wait_until("helper got reach prompt", || text(&s, "helper").contains(&expected));
+    let waited = wait_children(&s, &boss, "all", "5");
+    assert_eq!(waited["ended"], true, "{waited}");
+}

@@ -87,6 +87,11 @@ fn not_started(e: &RpcError) -> bool {
     }
 }
 
+pub(crate) fn requires_handoff(method: &str, params: &Value) -> bool {
+    (method == "terminal.run" && (params["handoff"] == true || !params["prompt"].is_null()))
+        || (method == "terminal.send" && params["handoff"] == true)
+}
+
 pub(super) async fn forward_once(core: &Core, m: &Machine, method: &str, mut params: Value) -> Result<Value, RpcError> {
     if method == "terminal.run" {
         // An older core ends a child with its parent only when asked to.
@@ -100,6 +105,13 @@ pub(super) async fn forward_once(core: &Core, m: &Machine, method: &str, mut par
         return Err(RpcError::new(
             "needs_update",
             format!("{}'s hc is older and can't pick its own shell", m.name),
+            crate::machines::update_hint(&m.name, m.is_network()),
+        ));
+    }
+    if requires_handoff(method, &params) && !line.features.iter().any(|f| f == "handoff") {
+        return Err(RpcError::new(
+            "needs_update",
+            format!("{}'s hc is older and does not support handoffs", m.name),
             crate::machines::update_hint(&m.name, m.is_network()),
         ));
     }
