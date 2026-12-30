@@ -620,7 +620,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 restart(&paths, fresh)?;
             }
             let stream = match action {
-                ServerCmd::Start | ServerCmd::Restart { fresh: true } => client::connect_or_start_explicit(&paths)?,
+                ServerCmd::Start | ServerCmd::Restart { .. } => client::connect_or_start_explicit(&paths)?,
                 ServerCmd::Status if !crate::platform::status_may_start_core() => client::require_existing(&paths)?,
                 _ => client::connect_or_start(&paths)?,
             };

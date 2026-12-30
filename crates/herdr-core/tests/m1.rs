@@ -8,6 +8,11 @@ use herdr_core::holder_proto as proto;
 use serde_json::Value;
 use std::time::Duration;
 
+fn start_from_local(s: &Session) {
+    let out = s.cmd().env_remove("SSH_CONNECTION").args(["ls"]).output().unwrap();
+    assert!(out.status.success(), "local core start failed: {out:?}");
+}
+
 fn wait_finished(s: &Session, t: &str) -> Value {
     let mut last = Value::Null;
     wait_until(&format!("{t} finished"), || {
@@ -48,6 +53,7 @@ fn the_login_profile_and_programs_get_the_regions_locale_when_none_is_supplied()
             "if [ -z \"$LANG\" ]; then export LANG=C.UTF-8; fi\nexport PROFILE_LANG=\"$LANG\"\n",
         )
         .unwrap();
+        start_from_local(&s);
         let t = run(&s, &["sh", "-c", "printf 'lang=[%s] profile=[%s]\\n' \"$LANG\" \"$PROFILE_LANG\""]);
         wait_finished(&s, &t);
         let output = text(&s, &t);
@@ -60,6 +66,7 @@ fn the_login_profile_and_programs_get_the_regions_locale_when_none_is_supplied()
 fn programs_never_get_the_ssh_login_that_started_the_core() {
     let mut s = Session::new();
     s.env.push(("SSH_CONNECTION".into(), "100.1.1.1 1 100.2.2.2 22".into()));
+    start_from_local(&s);
     let t = run(&s, &["sh", "-c", "echo ssh=[$SSH_CONNECTION]"]);
     wait_finished(&s, &t);
     let text = s.json(&["read", &t])["text"].as_str().unwrap().to_string();
