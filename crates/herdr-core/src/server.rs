@@ -460,12 +460,17 @@ async fn write_frames(
     loop {
         conn.wake.notified().await;
         core.prepare_repaints(&conn);
+        let mut sent = false;
         loop {
             let next = conn.outbox().next_frame();
             match next {
                 Some(frame) => write.write_all(&frame).await?,
                 None => break,
             }
+            sent = true;
+        }
+        if sent {
+            conn.wake.notify_one(); // images wait for an empty queue
         }
     }
 }

@@ -135,6 +135,10 @@ pub(super) fn key(sequence: &[u8]) -> Option<Key> {
     (!ids.is_empty()).then_some(Key(ids))
 }
 
+pub(super) fn more_follows(sequence: &[u8]) -> bool {
+    header(sequence).is_some_and(|header| header.split(|b| *b == b',').any(|field| field == b"m=1"))
+}
+
 pub(super) fn expects_answer(sequence: &[u8]) -> bool {
     let Some(header) = header(sequence) else {
         return false;

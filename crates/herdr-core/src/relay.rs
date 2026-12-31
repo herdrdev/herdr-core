@@ -47,6 +47,8 @@ pub struct Relay {
     query: u64,
     queries: Vec<(graphics::Key, std::sync::Arc<graphics::Query>)>,
     unanswered: Vec<u64>,
+    /// The output so far ends in an image chunk that another follows.
+    uploading: bool,
 }
 
 enum Seq {
@@ -55,6 +57,11 @@ enum Seq {
 }
 
 impl Relay {
+    /// Whether a command of the core's own can go to viewers here, not inside one of the program's.
+    pub(crate) fn between_commands(&self, screen: &Screen) -> bool {
+        !self.uploading && screen.continuation().is_some_and(|partial| partial.is_empty())
+    }
+
     /// Before a viewer attaches, leave mode 2048 reports to the viewer.
     pub fn take_responses(screen: &mut Screen) -> Vec<u8> {
         without_resize_reports(&screen.take_responses())
@@ -147,6 +154,7 @@ impl Relay {
             let image = self.graphics.push(b);
             if self.held.is_empty() {
                 if b == ESC {
+                    self.uploading &= run == i || self.apc.is_some();
                     pass(screen, &mut out, &input[run..i]);
                     self.held.push(b);
                 }
@@ -154,6 +162,7 @@ impl Relay {
             }
             self.held.push(b);
             if let Seq::Done { maybe_query } = self.judge() {
+                self.uploading &= self.apc.is_some() || self.held == b"\x1b_";
                 let seq = std::mem::take(&mut self.held);
                 if maybe_query {
                     let before = screen.pending_responses();
@@ -179,6 +188,7 @@ impl Relay {
                     if seq == b"\x1b\\"
                         && let Some(keep) = self.apc.take()
                     {
+                        self.uploading = image.as_deref().is_some_and(graphics::more_follows);
                         if screen.pending_responses() > keep
                             && let Some(image) = image.filter(|s| graphics::expects_answer(s))
                             && let Some(key) = graphics::key(&image)
@@ -200,6 +210,7 @@ impl Relay {
             }
         }
         if self.held.is_empty() {
+            self.uploading &= run == input.len() || self.apc.is_some();
             pass(screen, &mut out, &input[run..]);
         }
         out
@@ -556,6 +567,25 @@ mod tests {
             assert!(now.is_empty(), "{command:?}: DA1 must wait");
             assert!(wait.is_some(), "{command:?}: placement starts a wait");
             assert_eq!(relay.answered(&viewer.feed(b"\x1b_Gi=31;ENOENT: image not found\x1b\\")), b"\x1b[?62;22c");
+        }
+    }
+
+    #[test]
+    fn nothing_of_ours_goes_between_the_chunks_of_a_programs_image() {
+        let mut screen = Screen::new(80, 24, 1 << 20);
+        let mut relay = Relay::default();
+        for (output, between) in [
+            (b"text".as_slice(), true),
+            (b"\x1b_Gi=1,f=24,s=2,v=1,m=1;AA", false),
+            (b"AA\x1b\\", false),
+            (b"\x1b_Gm=0;AAAA\x1b\\", true),
+            (b"\xf0\x9f", false),
+            (b"\x98\x80", true),
+            (b"\x1b_Gi=1,f=24,s=2,v=1,m=1;AAAA\x1b\\", false),
+            (b"^C", true), // given up: more text, not another chunk
+        ] {
+            relay.feed(&mut screen, output);
+            assert_eq!(relay.between_commands(&screen), between, "{:?}", String::from_utf8_lossy(output));
         }
     }
 

@@ -86,6 +86,21 @@ ignore unknown local frame kinds, so sending kind 6 without negotiation loses in
 Relays preserve the tag and close a previously capable stream if support is lost
 on reconnect; attach again to negotiate the fallback.
 
+### Kitty images
+
+After the first paint, a viewer gets the kitty images the program sent earlier:
+one at a time, newest first, and only when no other output waits for it, so
+text never waits for more than one. They keep their IDs and carry `q=2`: a
+viewer must not answer them. A PNG goes as the file the program sent, other
+formats as raw pixels, and a PNG named by path (`t=f`) as that path, which only
+a viewer that can read the file shows. Placeholder images (`U=1`) always come,
+images placed at the cursor if they are in view.
+
+The core keeps up to 10 MB of images per screen, the newest. It does not keep
+images sent through a temporary file or shared memory (`t=t`, `t=s`), animation
+frames of a PNG, or anything over a core restart. An image sent by number (`I=`)
+comes with the ID the core gave it, without the number.
+
 ### Ordered size control
 
 A viewer can request `size_control: true` on `terminal.attach` when
@@ -136,14 +151,17 @@ When that grid changes, pending output is superseded by RESIZE followed by an
 authoritative paint (starting with CAN to cancel any unfinished sequence).
 Size/paint pairs share stream ordering and wait for DATA credit; RESIZE itself
 does not consume credit. Intermediate unsent grids are coalesced, and a paint is
-serialized only when the observer has credit. The attach reply precedes stream
+serialized only when the observer has credit. The paint leaves the observer the
+images it has; those placed at the cursor are placed again, without their data. The attach reply precedes stream
 frames, including on core-to-core relays and reconnects.
 Without this opt-in, existing event-driven observers keep their previous output
 behavior: no additional resize paints or RESIZE frames.
 
 Flow control: a stream starts with 256 KiB of credit. The viewer sends
 CREDIT for the bytes it has written out. A viewer that falls more than
-4 MiB behind gets a fresh repaint instead of the backlog. A stalled stream
+4 MiB behind gets a fresh repaint instead of the backlog, then its images again
+as after the first paint. An image the core sends this way arrives whole and
+does not count as falling behind. A stalled stream
 never blocks channel 0 or other streams.
 
 A viewer detaches by sending CLOSE. The core discards queued output and
