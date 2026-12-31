@@ -14,4 +14,5 @@ for arg do
         *) set -- "$@" "$arg" ;;
     esac
 done
-exec zig cc -target "$target" "$@"
+# Zig cc enables UBSan in debug builds, which fails to link standalone musl test binaries.
+exec zig cc -target "$target" -fno-sanitize=undefined "$@"
