@@ -254,7 +254,7 @@ fn procs_with(needle: &str) -> Vec<i32> {
 /// `herdr-core` cannot answer a probe or shadow the binary that a test installs.
 const FAKE_TOOLS: &[&str] = &[
     "sh", "uname", "id", "mkdir", "mktemp", "rm", "head", "wc", "tar", "readlink", "chmod", "mv", "ln", "awk", "cat",
-    "echo", "printf", "seq", "sleep", "tr", "true",
+    "echo", "printf", "seq", "sleep", "tr", "true", "touch", "python3",
 ];
 
 fn fake_tools(root: &Path) -> PathBuf {
