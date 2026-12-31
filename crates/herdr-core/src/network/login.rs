@@ -1,11 +1,13 @@
-use super::chain::{self, ChainEntry, Op, RelayEndpoint, clock, fingerprint, hex_decode_32, hex_encode};
+use super::chain::{
+    self, ChainEntry, Identity, LoginClaim, Op, RelayEndpoint, clock, hex_decode_32, hex_encode, random_bytes,
+    sha256_hex,
+};
 use super::client::{ClientError, HttpClient, LoginPollResponse, LoginStartRequest, LoginStartResponse};
 use super::net::{self, error};
 use super::store::{self, CachedTicket, LocalNetwork, NetworkMode, PendingClaim, PendingLogin};
 use super::supervisor::notify_core;
-use super::{DEFAULT_PUBLIC_RELAYS, random_bytes, removed_error};
+use super::{DEFAULT_PUBLIC_RELAYS, removed_error};
 use crate::paths::Paths;
-use iroh::SecretKey;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -34,10 +36,10 @@ pub(crate) async fn login_hosted(
     paths: &Paths,
     cloud_url: &str,
     name: Option<String>,
-    on_code: impl FnOnce(&LoginStartResponse, bool),
+    on_code: impl FnOnce(&LoginStartResponse, &str, bool),
 ) -> io::Result<LoginResult> {
     let login = start_hosted(paths, cloud_url.to_string(), name, true).await?;
-    on_code(&login.start, login.is_reattach);
+    on_code(&login.start, &login.fingerprint(), login.is_reattach);
     let (result, _) = finish_hosted(login, paths, || Ok(())).await?;
     let _ = notify_core(paths);
     Ok(result)
@@ -47,13 +49,20 @@ pub(super) struct HostedLogin {
     pub(super) start: LoginStartResponse,
     deadline: tokio::time::Instant,
     client: HttpClient,
-    key: SecretKey,
+    identity: Identity,
     expected_net_id: [u8; 32],
     genesis: Option<ChainEntry>,
     is_reattach: bool,
     binding_secret: String,
     pub(super) cloud_url: String,
     name: Option<String>,
+}
+
+impl HostedLogin {
+    /// Computed here, so comparing it with the browser also catches a cloud that swapped the keys.
+    pub(super) fn fingerprint(&self) -> String {
+        self.identity.public().pair_id().fingerprint()
+    }
 }
 
 pub(super) async fn start_hosted(
@@ -69,7 +78,7 @@ pub(super) async fn start_hosted(
 
     let pending_login_path = store::pending_login_path(paths);
     // Hold network.lock only while reading/preparing initial state — never across the browser poll.
-    let (key, expected_net_id, genesis_for_start, is_reattach) = {
+    let (identity, expected_net_id, genesis_for_start, is_reattach) = {
         let _lock = store::lock_now(paths)?;
         let existing = store::load_network(paths)?;
         let now = clock();
@@ -90,14 +99,14 @@ pub(super) async fn start_hosted(
             }
             // Existing hosted network re-attach (founding OR invited admin): send `genesis: None`
             // and `network_id: Some(hex)` so invited admins don't fail cloud's `genesis.signer == key` check.
-            (live.secret_key(), live.network_id, None, true)
+            (live.identity.clone(), live.network_id, None, true)
         } else if let Some(pending) =
             store::load_optional::<PendingLogin>(&pending_login_path)?.filter(|p| p.cloud_url == cloud_url)
         {
             let net_id = pending.genesis.network_id;
-            (SecretKey::from_bytes(&pending.key), net_id, Some(pending.genesis), false)
+            (pending.identity, net_id, Some(pending.genesis), false)
         } else {
-            let key = SecretKey::generate();
+            let identity = Identity::generate();
             let relays = DEFAULT_PUBLIC_RELAYS
                 .iter()
                 .map(|url| RelayEndpoint { url: (*url).into(), qad_port: None, ca_sha256: None })
@@ -105,21 +114,21 @@ pub(super) async fn start_hosted(
             let op = Op::Genesis {
                 version: 1,
                 created_at: now,
-                founding_admin: key.public(),
+                founding_admin: identity.key(),
+                founding_pq_key: identity.public().pq_key.clone(),
                 relays,
-                recovery_pubkey: None,
                 salt: random_bytes::<32>(),
             };
-            let genesis = ChainEntry::sign_genesis(&op, &key)?;
+            let genesis = ChainEntry::sign_genesis(&op, &identity)?;
             let net_id = genesis.network_id;
             let pending = PendingLogin {
-                key: key.to_bytes(),
+                identity: identity.clone(),
                 cloud_url: cloud_url.to_string(),
                 genesis: genesis.clone(),
                 created_at: now,
             };
             store::save_secret_json(paths, &pending_login_path, &pending)?;
-            (key, net_id, Some(genesis), false)
+            (identity, net_id, Some(genesis), false)
         }
     };
 
@@ -127,23 +136,23 @@ pub(super) async fn start_hosted(
     let challenge = client.login_challenge().await?;
 
     let binding_secret = hex_encode(&random_bytes::<32>());
-    let binding_hash = super::client::sha256_hex(binding_secret.as_bytes());
+    let binding_hash = sha256_hex(binding_secret.as_bytes());
     let hostname = crate::platform::hostname();
     let session = crate::paths::session_name().unwrap_or_else(|_| "default".into());
     let display_name = name.clone().unwrap_or_default();
     let expected_net_hex = hex_encode(&expected_net_id);
 
-    let signature = super::client::sign_login_v2(
-        &key,
-        &challenge,
-        &hostname,
-        &session,
-        &display_name,
-        &binding_hash,
-        &expected_net_hex,
-    );
+    let claim = LoginClaim {
+        challenge: &challenge,
+        hostname: &hostname,
+        session: &session,
+        name: &display_name,
+        binding_hash: &binding_hash,
+        network_id: &expected_net_hex,
+    };
+    let signature = claim.sign(&identity);
     let start_req = LoginStartRequest {
-        key: key.public().to_string(),
+        device: identity.public().clone(),
         challenge,
         signature,
         hostname,
@@ -161,7 +170,7 @@ pub(super) async fn start_hosted(
         start,
         deadline,
         client,
-        key,
+        identity,
         expected_net_id,
         genesis: genesis_for_start,
         is_reattach,
@@ -180,7 +189,7 @@ pub(super) async fn finish_hosted<G>(
         start,
         deadline,
         client,
-        key,
+        identity,
         expected_net_id,
         genesis,
         is_reattach,
@@ -224,7 +233,7 @@ pub(super) async fn finish_hosted<G>(
             "cloud approved a different network_id than local enrollment",
         ));
     }
-    let mut entries = super::join::fetch_full_chain(&client, &key, approved_net_id).await?;
+    let mut entries = super::join::fetch_full_chain(&client, &identity, approved_net_id).await?;
     if entries.is_empty()
         && let Some(genesis) = genesis
         && approved_net_id == genesis.network_id
@@ -235,17 +244,21 @@ pub(super) async fn finish_hosted<G>(
     if state.network_id != approved_net_id {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "cloud chain network_id mismatch"));
     }
-    let own_pub = key.public();
+    let own_pub = identity.key();
     if !state.is_live_member(own_pub, clock()) {
         return Err(removed_error());
     }
+    if state.identity(own_pub).as_ref() != Some(identity.public()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "cloud chain has another key for this device"));
+    }
+    let fingerprint = identity.public().pair_id().fingerprint();
 
     // Re-acquire lock and re-read fresh network.json so entries appended while polling are preserved.
     let _lock = store::acquire_lock(paths).await?;
     let _guard = before_save()?;
     let fresh_existing = store::load_network(paths)?;
     let mut local = match fresh_existing {
-        Some(mut prev) if prev.network_id == approved_net_id && prev.key == key.to_bytes() => {
+        Some(mut prev) if prev.network_id == approved_net_id && prev.identity == identity => {
             if entries.len() > prev.entries.len() {
                 prev.entries = entries;
             }
@@ -262,7 +275,7 @@ pub(super) async fn finish_hosted<G>(
         }
         _ => {
             let mut local = LocalNetwork::new(
-                key.to_bytes(),
+                identity,
                 approved_net_id,
                 NetworkMode::Hosted { cloud_url: cloud_url.to_string(), relays: relays.clone() },
                 entries,
@@ -284,7 +297,7 @@ pub(super) async fn finish_hosted<G>(
         LoginResult {
             network_id: approved_net_hex,
             own_key: own_pub.to_string(),
-            fingerprint: fingerprint(own_pub),
+            fingerprint,
             relays,
             ticket_exp: exp,
             admin: state.is_live_admin(own_pub, clock()),
@@ -309,7 +322,7 @@ pub(crate) async fn create_self_hosted_network(
     paths.create_dirs()?;
 
     let pending_claim_path = store::pending_claim_path(paths);
-    let (key, genesis) = {
+    let (identity, genesis) = {
         let _lock = store::lock_now(paths)?;
         let now = clock();
         if let Some(existing) = store::load_network(paths)?
@@ -321,23 +334,22 @@ pub(crate) async fn create_self_hosted_network(
         if let Some(pending) = store::load_optional::<PendingClaim>(&pending_claim_path)?
             .filter(|p| p.mirror_url == relay_url && p.ca_sha256 == ca_sha256)
         {
-            (SecretKey::from_bytes(&pending.key), pending.genesis)
+            (pending.identity, pending.genesis)
         } else {
-            let key = SecretKey::generate();
-            let own_pub = key.public();
+            let identity = Identity::generate();
             let relay_ep = RelayEndpoint { url: relay_url.to_string(), qad_port, ca_sha256: ca_sha256.clone() };
             let op = Op::Genesis {
                 version: 1,
                 created_at: now,
-                founding_admin: own_pub,
+                founding_admin: identity.key(),
+                founding_pq_key: identity.public().pq_key.clone(),
                 relays: vec![relay_ep],
-                recovery_pubkey: None,
                 salt: random_bytes::<32>(),
             };
-            let genesis = ChainEntry::sign_genesis(&op, &key)?;
+            let genesis = ChainEntry::sign_genesis(&op, &identity)?;
             if claim_token.is_some() {
                 let pending = PendingClaim {
-                    key: key.to_bytes(),
+                    identity: identity.clone(),
                     mirror_url: relay_url.to_string(),
                     ca_sha256: ca_sha256.clone(),
                     genesis: genesis.clone(),
@@ -345,11 +357,12 @@ pub(crate) async fn create_self_hosted_network(
                 };
                 store::save_secret_json(paths, &pending_claim_path, &pending)?;
             }
-            (key, genesis)
+            (identity, genesis)
         }
     };
 
-    let own_pub = key.public();
+    let own_pub = identity.key();
+    let fingerprint = identity.public().pair_id().fingerprint();
     let net_id = genesis.network_id;
 
     let claimed = if let Some(token) = &claim_token {
@@ -358,7 +371,7 @@ pub(crate) async fn create_self_hosted_network(
             Ok(_) => true,
             Err(err @ ClientError::Conflict(_)) => {
                 // On retry after a post-claim crash/timeout, check whether our exact genesis landed.
-                match client.chain_page(&key, net_id, 0, 1).await {
+                match client.chain_page(&identity, net_id, 0, 1).await {
                     Ok(page) if page.entries.first().is_some_and(|e| e.entry_hash() == genesis.entry_hash()) => true,
                     _ => return Err(err.into()),
                 }
@@ -377,7 +390,7 @@ pub(crate) async fn create_self_hosted_network(
     }
 
     let mut local = LocalNetwork::new(
-        key.to_bytes(),
+        identity,
         net_id,
         NetworkMode::SelfHosted { mirror_url: relay_url.to_string(), ca_sha256 },
         vec![genesis],
@@ -397,7 +410,7 @@ pub(crate) async fn create_self_hosted_network(
     Ok(NetworkNewResult {
         network_id: hex_encode(&net_id),
         own_key: own_pub.to_string(),
-        fingerprint: fingerprint(own_pub),
+        fingerprint,
         relay_url: relay_url.to_string(),
         claimed,
     })

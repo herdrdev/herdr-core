@@ -53,7 +53,7 @@ pub(super) struct InviteArgs {
 
 #[derive(clap::Args)]
 pub(super) struct JoinArgs {
-    /// Invitation code (`herdr-invite/2:...`). Omit to read from stdin or a prompt.
+    /// Invitation code (`herdr-invite/1:...`). Omit to read from stdin or a prompt.
     pub code: Option<String>,
     /// Name for this device in the network.
     #[arg(long)]
@@ -183,7 +183,7 @@ pub(super) fn login(paths: &Paths, args: LoginArgs) -> Result<Out, RpcError> {
         Some(url) => url,
         None => crate::config::load(&paths.config)?.cloud_url(),
     };
-    let res = block_on(crate::network::login_hosted(paths, &cloud_url, args.name, |start, is_reattach| {
+    let res = block_on(crate::network::login_hosted(paths, &cloud_url, args.name, |start, fp, is_reattach| {
         if is_reattach {
             let _ = writeln!(
                 std::io::stderr(),
@@ -194,7 +194,7 @@ pub(super) fn login(paths: &Paths, args: LoginArgs) -> Result<Out, RpcError> {
         let _ = writeln!(std::io::stderr(), "Open this URL in your browser to approve this device:");
         let _ = writeln!(std::io::stderr(), "  {}", start.url);
         let _ = writeln!(std::io::stderr(), "Code:        {}", start.user_code);
-        let _ = writeln!(std::io::stderr(), "Fingerprint: {}", start.fingerprint);
+        let _ = writeln!(std::io::stderr(), "Fingerprint: {fp}");
         let _ = writeln!(std::io::stderr(), "Waiting for approval...");
     }))?
     .map_err(io_err)?;
@@ -361,9 +361,10 @@ pub(super) fn network(
                     to(&NetworkLoginStartParams { name: args.name, cloud_url: args.cloud }),
                 )?;
                 let human = format!(
-                    "Open {} in your browser.\nCode: {}",
+                    "Open {} in your browser.\nCode:        {}\nFingerprint: {}",
                     result["url"].as_str().unwrap_or_default(),
-                    result["user_code"].as_str().unwrap_or_default()
+                    result["user_code"].as_str().unwrap_or_default(),
+                    result["fingerprint"].as_str().unwrap_or_default()
                 );
                 Ok(Out { json: result, human })
             }

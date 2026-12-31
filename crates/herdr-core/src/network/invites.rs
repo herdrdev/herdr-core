@@ -1,5 +1,5 @@
 use super::Network;
-use super::chain::{self, Scope};
+use super::chain::{self, PublicIdentity, Scope};
 use super::sync::{INVITE_TTL_SECS, denied, hash_token};
 use iroh::EndpointId;
 use schemars::JsonSchema;
@@ -40,7 +40,8 @@ pub(crate) struct PendingInvite {
     pub outbound: Scope,
     pub expires_at_policy: Option<u64>,
     pub invite_expires_at: u64,
-    pub reserved_by: Option<EndpointId>,
+    /// Both keys, so nobody holding only one of them can take over a started join.
+    pub reserved_by: Option<PublicIdentity>,
     pub joined_by: Option<EndpointId>,
     pub hidden: bool,
     pub requested_by: Option<EndpointId>,
@@ -110,11 +111,11 @@ impl Network {
         if invites.len() >= MAX_PENDING_INVITES {
             return Err(io::Error::other(format!("too many pending invites (limit {MAX_PENDING_INVITES})")));
         }
-        let mut id = chain::hex_encode(&super::random_bytes::<4>());
+        let mut id = chain::hex_encode(&chain::random_bytes::<4>());
         while invites.contains_key(&id) {
-            id = chain::hex_encode(&super::random_bytes::<4>());
+            id = chain::hex_encode(&chain::random_bytes::<4>());
         }
-        let join_token = chain::hex_encode(&super::random_bytes::<32>());
+        let join_token = chain::hex_encode(&chain::random_bytes::<32>());
         let invite_expires_at = now.saturating_add(req.ttl_secs.unwrap_or(INVITE_TTL_SECS).clamp(1, INVITE_TTL_SECS));
         let stored = PendingInvite {
             id: id.clone(),

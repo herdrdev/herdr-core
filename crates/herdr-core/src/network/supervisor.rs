@@ -1,13 +1,14 @@
-use super::chain::{self, NetworkState, RelayEndpoint, clock, hex_encode};
+use super::chain::{self, Identity, NetworkState, RelayEndpoint, clock, hex_encode, random_bytes};
 use super::client::{ClientError, HeadPoll, HttpClient};
 use super::join::fetch_full_chain;
 use super::net::{self, NET_SYNC_ALPN, RelayConfigSpec, SHARED_CORE_ALPN, error};
 use super::store::{self, CachedTicket, LocalNetwork, NetworkMode, Ports};
 use super::sync::CHAIN_PAGE_LIMIT;
-use super::{Network, SyncState, View, mirror_client_for, random_bytes, relay_endpoints_for, removed_error};
+use super::verified::VerifiedConn;
+use super::{Network, SyncState, View, mirror_client_for, relay_endpoints_for, removed_error};
 use crate::paths::Paths;
 use crate::runtime::Core;
-use iroh::{EndpointId, SecretKey, Watcher};
+use iroh::{EndpointId, Watcher};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -189,22 +190,22 @@ async fn wait_after_error(
 }
 
 fn is_permanently_removed(state: &NetworkState, me: EndpointId) -> bool {
-    state.revoked.contains(&me) || !state.members.contains_key(&me)
+    state.revoked.contains_key(&me) || !state.members.contains_key(&me)
 }
 
 async fn poll_mirror_for_recovery(
     paths: &Paths,
     local: &mut LocalNetwork,
     current_state: &NetworkState,
-    key: &SecretKey,
+    identity: &Identity,
 ) -> Option<NetworkState> {
     let client = mirror_client_for(&local.mode).ok()?;
     let mut state = current_state.clone();
     let mut added = false;
 
-    for _ in 0..(chain::MAX_CHAIN_ENTRIES / CHAIN_PAGE_LIMIT + 2) {
+    loop {
         let since = state.rev.saturating_add(1);
-        let page = client.chain_page(key, local.network_id, since, CHAIN_PAGE_LIMIT).await.ok()?;
+        let page = client.chain_page(identity, local.network_id, since, CHAIN_PAGE_LIMIT).await.ok()?;
         if page.entries.is_empty() {
             break;
         }
@@ -213,7 +214,7 @@ async fn poll_mirror_for_recovery(
                 continue;
             }
             let applied = state.apply_with_meta(&entry).ok()?;
-            store::record_removed_keys(&mut local.seen_removed, &state, &applied.state, key.public());
+            store::record_removed_keys(&mut local.seen_removed, &state, &applied.state, identity.key());
             state = applied.state;
             local.entries.push(entry);
             added = true;
@@ -253,8 +254,8 @@ async fn run(
     changes: &mut tokio::sync::watch::Receiver<()>,
     retry_backoff: &mut Duration,
 ) -> Result<RunOutcome, RunError> {
-    let key = local.secret_key();
-    let me = key.public();
+    let identity = local.identity.clone();
+    let me = identity.key();
     let mut state = local.replay().map_err(RunError::Permanent)?;
 
     if let Some(proof) = &local.equivocation {
@@ -263,8 +264,7 @@ async fn run(
             && let Ok(state_at_prev) = chain::NetworkState::replay(prefix)
         {
             for revoked_key in chain::revoked_union(&state_at_prev, proof) {
-                state.members.remove(&revoked_key);
-                state.revoked.insert(revoked_key);
+                state.revoke(revoked_key);
                 if revoked_key != me {
                     local.seen_removed.insert(revoked_key);
                 }
@@ -286,7 +286,7 @@ async fn run(
         if is_permanently_removed(&state, me) {
             return Err(RunError::Permanent(removed_error()));
         }
-        if let Some(recovered) = poll_mirror_for_recovery(&core.paths, &mut local, &state, &key).await {
+        if let Some(recovered) = poll_mirror_for_recovery(&core.paths, &mut local, &state, &identity).await {
             state = recovered;
         }
         if !state.is_live_member(me, clock()) {
@@ -307,9 +307,8 @@ async fn run(
         let member_exp = state.members.get(&me).and_then(|m| m.policy.expires_at);
         if needs_startup_ticket(&local, member_exp, now) {
             let client = HttpClient::cloud(&cloud_url).map_err(|e| RunError::Permanent(io::Error::from(e)))?;
-            let net_hex = hex_encode(&local.network_id);
             let device_name = local.self_name.as_deref().unwrap_or(&core.info.name);
-            match client.fetch_member_ticket(&key, &net_hex, device_name).await {
+            match client.fetch_member_ticket(&identity, local.network_id, device_name).await {
                 Ok(resp) => {
                     let mut candidate = local.clone();
                     candidate.ticket = Some(CachedTicket { token: resp.ticket, exp: resp.exp });
@@ -350,11 +349,13 @@ async fn run(
         .map(|addr| net::free_port(saved_ports.apply(addr)))
         .collect();
     let alpns = &[SHARED_CORE_ALPN, NET_SYNC_ALPN];
-    let endpoint = match net::endpoint(key.clone(), alpns, &relay_specs, &binds).await {
+    let endpoint = match net::endpoint(identity.endpoint_key().clone(), alpns, &relay_specs, &binds).await {
         Ok(ep) => ep,
         Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
             let fallback = net::binds(loopback_only, 0, 0);
-            net::endpoint(key.clone(), alpns, &relay_specs, &fallback).await.map_err(startup_error)?
+            net::endpoint(identity.endpoint_key().clone(), alpns, &relay_specs, &fallback)
+                .await
+                .map_err(startup_error)?
         }
         Err(err) => return Err(startup_error(err)),
     };
@@ -375,7 +376,7 @@ async fn run(
     let invites = core.network_enrollment.invites_for(local.network_id, me);
     let network = Arc::new(Network {
         network_id: local.network_id,
-        secret_key: key,
+        identity,
         endpoint,
         view: Mutex::new(View {
             local,
@@ -520,7 +521,7 @@ fn set_sync_state(network: &Network, next: SyncState) {
 
 async fn accept_loop(network: Arc<Network>, core: Arc<Core>, max_handshakes: usize) {
     enum Admitted {
-        Shared(iroh::endpoint::Connection),
+        Shared(VerifiedConn),
         Sync(iroh::endpoint::Connection),
     }
 
@@ -550,7 +551,7 @@ async fn accept_loop(network: Arc<Network>, core: Arc<Core>, max_handshakes: usi
                     let result = tokio::time::timeout(INCOMING_HANDSHAKE_TIMEOUT, incoming).await.ok()?;
                     let conn = result.inspect_err(net::log_incoming_kx_mismatch).ok()?;
                     if conn.alpn() == SHARED_CORE_ALPN {
-                        network.share(&core, &conn, false).await.unwrap_or(false).then_some(Admitted::Shared(conn))
+                        network.share(&core, &conn, false).await.ok().flatten().map(Admitted::Shared)
                     } else if conn.alpn() == NET_SYNC_ALPN {
                         Some(Admitted::Sync(conn))
                     } else {
@@ -818,7 +819,6 @@ async fn poll_mirror_once(
     last_etag: &mut Option<String>,
 ) -> Result<PollOutcome, RunError> {
     let me = network.own_key();
-    let net_hex = network.id_hex();
     let (mode, local_rev, local_head_hex, prev_relays, client) = {
         let view = network.lock_view();
         let client = match network.mirror_client(&view) {
@@ -834,7 +834,7 @@ async fn poll_mirror_once(
 
     match mode {
         NetworkMode::Hosted { .. } => {
-            let head = match client.hosted_head(&net_hex, last_etag.as_deref()).await {
+            let head = match client.hosted_head(network.network_id, last_etag.as_deref()).await {
                 Ok(head) => head,
                 Err(ClientError::NotLiveMember(msg) | ClientError::Cut(msg)) => {
                     eprintln!("core: hosted head poll denied: {msg}");
@@ -864,7 +864,7 @@ async fn poll_mirror_once(
                         }
                     } else if head_hash != local_head_hex {
                         // Head hash diverged at <= local_rev: fetch from rev 0 to verify equivocation.
-                        match fetch_full_chain(&client, &network.secret_key, network.network_id).await {
+                        match fetch_full_chain(&client, &network.identity, network.network_id).await {
                             Ok(entries) => {
                                 if let Err(err) = network.apply_committed_entries(core, entries).await {
                                     eprintln!("core: hosted chain conflict: {err}");
@@ -1067,7 +1067,7 @@ async fn ticket_refresh_cycle(
             }
         };
 
-        match client.fetch_member_ticket(&network.secret_key, &network.id_hex(), &device_name).await {
+        match client.fetch_member_ticket(&network.identity, network.network_id, &device_name).await {
             Ok(resp) => {
                 if resp.exp <= exp && exp > clock() {
                     // Cloud returned a ticket capped at or before our current expiry; avoid reload churn.

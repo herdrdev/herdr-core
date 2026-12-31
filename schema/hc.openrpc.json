@@ -942,6 +942,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "fingerprint": {
+            "description": "This device's own fingerprint, to compare with the one the browser shows.",
+            "type": "string"
+          },
           "url": {
             "type": "string"
           },
@@ -952,6 +956,7 @@
         "required": [
           "url",
           "user_code",
+          "fingerprint",
           "expires_in_secs"
         ],
         "type": "object"

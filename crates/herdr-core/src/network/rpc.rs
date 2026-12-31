@@ -1,4 +1,4 @@
-use super::chain::{self, clock, fingerprint, hex_encode};
+use super::chain::{self, Identity, clock, hex_encode, random_bytes};
 use super::client;
 use super::net;
 use super::store::{self, LocalNetwork, NetworkMode};
@@ -8,13 +8,13 @@ use super::{
     Network, NetworkAccessResult, NetworkBlockResult, NetworkBlockedMember, NetworkInviteCancelResult,
     NetworkInviteCreateParams, NetworkInviteResult, NetworkLeaveResult, NetworkRelaysResult, NetworkRevokeResult,
     NetworkShadowedMember, NetworkStatusResult, SyncState, View, format_scope, is_network_machine, member_views,
-    parse_scope, random_bytes, relay_endpoints_for,
+    parse_scope, relay_endpoints_for,
 };
 use crate::machines::Machine;
 use crate::paths::{Paths, read_state};
 use crate::rpc::RpcError;
 use crate::runtime::Core;
-use iroh::{EndpointId, SecretKey};
+use iroh::EndpointId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
@@ -45,41 +45,21 @@ impl Drop for PendingInviteGuard<'_> {
     }
 }
 
-/// Put the admin's currently active home relay(s) first while preserving full endpoint metadata.
-fn prioritize_active_relays(
-    mut relays: Vec<chain::RelayEndpoint>,
-    active_urls: &[iroh::RelayUrl],
-) -> Vec<chain::RelayEndpoint> {
-    if active_urls.is_empty() {
-        return relays;
-    }
-    let mut prioritized = Vec::with_capacity(relays.len());
-    for active in active_urls {
-        if let Some(pos) = relays.iter().position(|ep| net::relay_url(&ep.url).ok().as_ref() == Some(active)) {
-            prioritized.push(relays.remove(pos));
-        }
-    }
-    prioritized.extend(relays);
-    prioritized
-}
-
 async fn replay_entries_to_mirror(
     client: &client::HttpClient,
-    key: &SecretKey,
-    network_id: [u8; 32],
-    net_hex: &str,
+    identity: &Identity,
     entries: &[chain::ChainEntry],
     after_rev: u64,
 ) -> Result<(), RpcError> {
     for entry in entries.iter().filter(|e| e.rev > after_rev) {
-        let prev_hex = chain::hex_encode(&entry.prev_hash);
         let entry_hex = chain::hex_encode(&entry.entry_hash());
-        match client.append(key, net_hex, &prev_hex, entry).await {
+        match client.append(identity, entry).await {
             Ok(client::AppendOutcome::Committed { .. }) => {}
             Ok(client::AppendOutcome::Conflict { head_rev, head_hash, .. })
                 if head_rev == entry.rev && head_hash == entry_hex => {}
             Ok(client::AppendOutcome::Conflict { head_rev, .. }) if head_rev > entry.rev => {
-                let page = client.chain_page(key, network_id, entry.rev, 1).await.map_err(client_rpc_error)?;
+                let page =
+                    client.chain_page(identity, entry.network_id, entry.rev, 1).await.map_err(client_rpc_error)?;
                 let matches =
                     page.entries.first().is_some_and(|e| e.rev == entry.rev && e.entry_hash() == entry.entry_hash());
                 if !matches {
@@ -105,14 +85,13 @@ async fn replay_entries_to_mirror(
 
 async fn probe_matching_genesis_head(
     client: &client::HttpClient,
-    key: &SecretKey,
-    network_id: [u8; 32],
+    identity: &Identity,
     entries: &[chain::ChainEntry],
 ) -> Result<Option<u64>, client::ClientError> {
     let Some(genesis) = entries.first() else {
         return Ok(None);
     };
-    let page = client.chain_page(key, network_id, 0, 1).await?;
+    let page = client.chain_page(identity, genesis.network_id, 0, 1).await?;
     if !page.entries.first().is_some_and(|e| e.rev == 0 && e.entry_hash() == genesis.entry_hash()) {
         return Ok(None);
     }
@@ -122,7 +101,7 @@ async fn probe_matching_genesis_head(
     let Some(local_at_head) = entries.iter().find(|e| e.rev == page.head_rev) else {
         return Ok(None);
     };
-    let head_page = client.chain_page(key, network_id, page.head_rev, 1).await?;
+    let head_page = client.chain_page(identity, genesis.network_id, page.head_rev, 1).await?;
     let head_matches = head_page
         .entries
         .first()
@@ -193,11 +172,16 @@ impl Network {
         p: NetworkInviteCreateParams,
         requested_by: Option<EndpointId>,
     ) -> Result<NetworkInviteResult, RpcError> {
-        let me = self.endpoint.id();
-        let active_relays: Vec<iroh::RelayUrl> = self.endpoint.addr().relay_urls().cloned().collect();
-        let (now, inbound, outbound, member_expires_at, admin, os_warning, mode, relays, mirror) = {
+        let (now, inbound, outbound, member_expires_at, admin, os_warning, mode, mirror) = {
             let view = self.lock_view();
             let now = self.require_live_admin(&view, "create invites", "")?;
+            if self.relay_migrating.load(Ordering::Acquire) {
+                return Err(RpcError::new(
+                    "unavailable",
+                    "the network is moving to another relay",
+                    "try again shortly",
+                ));
+            }
             let inbound = match &p.inbound {
                 Some(raw) => parse_scope(raw, &view.local, &view.state)?,
                 None => chain::Scope::Everyone,
@@ -228,13 +212,17 @@ impl Network {
             let os_warning = reaches_admin.then(|| {
                 "warning: this non-admin device can reach an admin machine; if they share an OS user account, shell access there can read that machine's admin key".to_string()
             });
-            let relays = if matches!(view.local.mode, store::NetworkMode::SelfHosted { .. }) {
-                prioritize_active_relays(self.relay_endpoints(&view), &active_relays)
-            } else {
-                Vec::new()
+            let mode = match &view.local.mode {
+                store::NetworkMode::Hosted { cloud_url, .. } => {
+                    chain::InviteMode::Hosted { cloud_url: cloud_url.clone() }
+                }
+                // The first relay is also the mirror that holds the invite's bootstrap secret.
+                store::NetworkMode::SelfHosted { .. } => {
+                    chain::InviteMode::SelfHosted { relay: view.state.relays[0].clone() }
+                }
             };
-            let mirror = self.mirror_client(&view).map_err(|e| RpcError::internal(e.to_string()))?;
-            (now, inbound, outbound, member_expires_at, admin, os_warning, view.local.mode.clone(), relays, mirror)
+            let mirror = client::HttpClient::for_invite(&mode).map_err(|e| RpcError::internal(e.to_string()))?;
+            (now, inbound, outbound, member_expires_at, admin, os_warning, mode, mirror)
         };
 
         let pending = self
@@ -250,52 +238,26 @@ impl Network {
             .map_err(append_rpc_error)?;
         let mut guard = PendingInviteGuard { net: self, id: Some(pending.id.clone()) };
 
-        let net_hex = self.id_hex();
         let mut expires_at = pending.invite_expires_at;
-        let mut invite = chain::Invite {
-            v: 2,
-            network_id: net_hex.clone(),
-            mode: chain::InviteMode::Hosted,
-            cloud_url: None,
-            relays: Vec::new(),
-            admin_key: me,
-            admin_hints: Vec::new(),
-            join_token: pending.join_token,
-            bootstrap_secret: None,
-            admin_bootstrap: None,
-        };
-
-        match mode {
-            store::NetworkMode::Hosted { cloud_url, .. } => {
-                let bootstrap_secret = chain::hex_encode(&random_bytes::<32>());
-                let secret_hash = client::sha256_hex(bootstrap_secret.as_bytes());
-                let cloud_exp = mirror
-                    .register_bootstrap(&self.secret_key, &net_hex, &secret_hash)
-                    .await
-                    .map_err(client_rpc_error)?;
-                if cloud_exp > now && cloud_exp < expires_at {
-                    expires_at = cloud_exp;
-                    if let Some(slot) = self.invites.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&pending.id) {
-                        slot.invite_expires_at = expires_at;
-                    }
-                }
-                invite.cloud_url = Some(cloud_url);
-                invite.bootstrap_secret = Some(bootstrap_secret);
-            }
-            store::NetworkMode::SelfHosted { .. } => {
-                let ticket = chain::AdminBootstrapTicket::sign(
-                    self.network_id,
-                    &self.secret_key,
-                    expires_at,
-                    random_bytes::<16>(),
-                )
-                .encode()
-                .map_err(|err| RpcError::internal(err.to_string()))?;
-                invite.mode = chain::InviteMode::SelfHosted;
-                invite.relays = relays.into_iter().take(1).collect();
-                invite.admin_bootstrap = Some(ticket);
+        let bootstrap_secret = hex_encode(&random_bytes::<32>());
+        let mirror_exp = mirror
+            .register_bootstrap(&self.identity, self.network_id, &bootstrap_secret)
+            .await
+            .map_err(client_rpc_error)?;
+        if mirror_exp > now && mirror_exp < expires_at {
+            expires_at = mirror_exp;
+            if let Some(slot) = self.invites.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&pending.id) {
+                slot.invite_expires_at = expires_at;
             }
         }
+        let invite = chain::Invite {
+            network_id: self.network_id,
+            mode,
+            admin_key: self.identity.key(),
+            admin_pair_id: self.identity.public().pair_id(),
+            join_token: pending.join_token,
+            bootstrap_secret,
+        };
 
         let token = invite.encode().map_err(|err| RpcError::internal(err.to_string()))?;
         guard.id = None;
@@ -497,7 +459,6 @@ impl Network {
         }
         let _guard = MigrationGuard(&self.relay_migrating);
 
-        let net_hex = self.id_hex();
         let migration_client = if url_changed || claim_token.is_some() {
             let genesis =
                 current_entries.first().ok_or_else(|| RpcError::internal("stored network missing genesis"))?;
@@ -514,14 +475,7 @@ impl Network {
                 match new_client.self_hosted_claim(token, genesis).await {
                     Ok(_) => 0,
                     Err(err @ client::ClientError::Conflict(_)) => {
-                        match probe_matching_genesis_head(
-                            &new_client,
-                            &self.secret_key,
-                            self.network_id,
-                            &current_entries,
-                        )
-                        .await
-                        {
+                        match probe_matching_genesis_head(&new_client, &self.identity, &current_entries).await {
                             Ok(Some(head_rev)) => head_rev,
                             _ => return Err(client_rpc_error(err)),
                         }
@@ -529,9 +483,7 @@ impl Network {
                     Err(err) => return Err(client_rpc_error(err)),
                 }
             } else {
-                match probe_matching_genesis_head(&new_client, &self.secret_key, self.network_id, &current_entries)
-                    .await
-                {
+                match probe_matching_genesis_head(&new_client, &self.identity, &current_entries).await {
                     Ok(Some(head_rev)) => head_rev,
                     Err(client::ClientError::Transport(msg)) => {
                         return Err(RpcError::new(
@@ -548,15 +500,7 @@ impl Network {
                 }
             };
 
-            replay_entries_to_mirror(
-                &new_client,
-                &self.secret_key,
-                self.network_id,
-                &net_hex,
-                &current_entries,
-                remote_head_rev,
-            )
-            .await?;
+            replay_entries_to_mirror(&new_client, &self.identity, &current_entries, remote_head_rev).await?;
             let seeded_rev = current_entries.last().map(|e| e.rev).unwrap_or(0).max(remote_head_rev);
             Some((new_client, seeded_rev))
         } else {
@@ -569,26 +513,11 @@ impl Network {
         let mut sync_err = None;
         if let Some((new_client, seeded_rev)) = migration_client {
             let all_entries = self.lock_view().local.entries.clone();
-            if let Err(first_err) = replay_entries_to_mirror(
-                &new_client,
-                &self.secret_key,
-                self.network_id,
-                &net_hex,
-                &all_entries,
-                seeded_rev,
-            )
-            .await
+            if let Err(first_err) =
+                replay_entries_to_mirror(&new_client, &self.identity, &all_entries, seeded_rev).await
             {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                if let Err(err) = replay_entries_to_mirror(
-                    &new_client,
-                    &self.secret_key,
-                    self.network_id,
-                    &net_hex,
-                    &all_entries,
-                    seeded_rev,
-                )
-                .await
+                if let Err(err) = replay_entries_to_mirror(&new_client, &self.identity, &all_entries, seeded_rev).await
                 {
                     eprintln!(
                         "core: warning: failed to append committed SetRelays entry to new mirror: {} (retry: {})",
@@ -802,7 +731,7 @@ fn status_with(
             relays,
             own_key: Some(own.to_string()),
             own_name: local.self_name.clone().or_else(|| local.names.get(&own).cloned()),
-            fingerprint: Some(fingerprint(own)),
+            fingerprint: Some(local.identity.public().pair_id().fingerprint()),
             admin: state.is_some_and(|s| s.is_live_admin(own, now)),
             sync_state: Some(sync.as_str().into()),
             sync_error,
@@ -885,23 +814,4 @@ pub(crate) async fn leave(core: &Arc<Core>) -> Result<NetworkLeaveResult, RpcErr
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     Ok(result)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prioritize_active_relays_places_home_relay_first() {
-        let relays = vec![
-            chain::RelayEndpoint { url: "https://relay-eu1.herdr.dev".into(), qad_port: None, ca_sha256: None },
-            chain::RelayEndpoint { url: "https://relay-us1.herdr.dev".into(), qad_port: Some(7842), ca_sha256: None },
-        ];
-        let active = vec![net::relay_url("https://relay-us1.herdr.dev/").unwrap()];
-        let ordered = prioritize_active_relays(relays, &active);
-        assert_eq!(ordered.len(), 2);
-        assert_eq!(ordered[0].url, "https://relay-us1.herdr.dev");
-        assert_eq!(ordered[0].qad_port, Some(7842));
-        assert_eq!(ordered[1].url, "https://relay-eu1.herdr.dev");
-    }
 }

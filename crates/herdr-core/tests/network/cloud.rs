@@ -1,11 +1,10 @@
-use super::{
-    API_AUTH_DOMAIN, BOOTSTRAP_POP_DOMAIN, TICKET_DOMAIN, bytes_resp, empty_resp, err_resp, json_resp,
-    parse_chain_query, random_hex, serve_relay_conn, sha256_hex,
-};
+use super::api::{ApiRequest, Vouchers, chain_page, conflict};
+use super::{TICKET_DOMAIN, bytes_resp, empty_resp, err_resp, json_resp, random_hex, serve_relay_conn, sha256_hex};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use herdr_core::network::chain::{self, ChainEntry, NetworkState, clock, hex_decode_32, hex_decode_64, hex_encode};
-use http_body_util::BodyExt;
+use herdr_core::network::chain::{
+    ChainEntry, HybridSignature, LoginClaim, NetworkState, clock, hex_decode_32, hex_encode,
+};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode, header};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -19,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
@@ -148,8 +146,9 @@ struct CloudState {
     ticket_signer: SecretKey,
     networks: BTreeMap<[u8; 32], (Vec<ChainEntry>, NetworkState)>,
     pending_logins: BTreeMap<String, PendingDeviceLogin>,
-    vouchers: BTreeMap<String, [u8; 32]>,
+    vouchers: Vouchers,
     observed_requests: Vec<String>,
+    nonces: BTreeSet<String>,
     first_login_ttl: u64,
     refresh_ticket_ttl: u64,
     ticket_refresh_calls: usize,
@@ -185,8 +184,9 @@ impl MockCloud {
             ticket_signer,
             networks: BTreeMap::new(),
             pending_logins: BTreeMap::new(),
-            vouchers: BTreeMap::new(),
+            vouchers: Vouchers::default(),
             observed_requests: Vec::new(),
+            nonces: BTreeSet::new(),
             first_login_ttl: 3600,
             refresh_ticket_ttl: 3600,
             ticket_refresh_calls: 0,
@@ -268,48 +268,43 @@ impl MockCloud {
 }
 
 async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>) -> Response<BytesBody> {
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let query = req.uri().query().unwrap_or_default().to_string();
-    let (parts, body_stream) = req.into_parts();
-    let body = body_stream.collect().await.map(|b| b.to_bytes().to_vec()).unwrap_or_default();
-    let headers = parts.headers;
-
-    {
-        let mut st = state.lock().unwrap();
-        st.observed_requests.push(format!("{method} {path}?{query} {}", String::from_utf8_lossy(&body)));
-    }
-
-    let check_auth = || -> Result<EndpointId, String> {
-        let hdr = |name: &str| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| format!("missing {name}"))
-        };
-        let key = EndpointId::from_str(hdr("x-herdr-key")?).map_err(|_| "bad x-herdr-key")?;
-        let sig = Signature::from_bytes(&hex_decode_64(hdr("x-herdr-sig")?).map_err(|_| "bad x-herdr-sig")?);
-        let pq = if query.is_empty() { path.clone() } else { format!("{path}?{query}") };
-        let msg = format!(
-            "{API_AUTH_DOMAIN}{} {pq}\n{}\n{}\n{}",
-            method.as_str(),
-            sha256_hex(&body),
-            hdr("x-herdr-ts")?,
-            hdr("x-herdr-nonce")?
-        );
-        key.verify(msg.as_bytes(), &sig).map_err(|_| "invalid cloud signature")?;
-        Ok(key)
+    let req = ApiRequest::read(req).await;
+    state.lock().unwrap().observed_requests.push(format!(
+        "{} {}?{} {}",
+        req.method,
+        req.path,
+        req.query,
+        String::from_utf8_lossy(&req.body)
+    ));
+    let caller_in = |net_id: [u8; 32]| {
+        let mut guard = state.lock().unwrap();
+        let st = &mut *guard;
+        let (_, net_state) =
+            st.networks.get(&net_id).ok_or_else(|| (StatusCode::NOT_FOUND, "unknown network".to_string()))?;
+        req.caller(&mut st.nonces, |key| net_state.identity(key))
     };
 
-    match (&method, path.as_str()) {
+    match (&req.method, req.path.as_str()) {
         (&Method::POST, "/api/v1/login/challenge") => {
             json_resp(StatusCode::OK, &json!({ "challenge": random_hex::<16>() }))
         }
         (&Method::POST, "/api/v1/login/start") => {
-            let v: Value = serde_json::from_slice(&body).unwrap();
-            let key = EndpointId::from_str(v["key"].as_str().unwrap_or_default()).unwrap();
+            let v = req.json();
+            let device = req.device();
+            let key = device.key;
+            let field = |name: &str| v[name].as_str().unwrap_or_default();
+            let claim = LoginClaim {
+                challenge: field("challenge"),
+                hostname: field("hostname"),
+                session: field("session"),
+                name: field("name"),
+                binding_hash: field("binding"),
+                network_id: field("network_id"),
+            };
+            let signature: HybridSignature = serde_json::from_value(v["signature"].clone()).unwrap();
+            if claim.verify(&device, &signature).is_err() {
+                return err_resp(StatusCode::UNAUTHORIZED, "invalid login signature");
+            }
             let genesis: Option<ChainEntry> = match v.get("genesis") {
                 Some(g) if !g.is_null() => Some(serde_json::from_value(g.clone()).unwrap()),
                 _ => None,
@@ -344,12 +339,12 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
                 StatusCode::OK,
                 &json!({
                     "user_code": "TEST-1234", "device_code": device_code, "url": "http://127.0.0.1/approve",
-                    "fingerprint": chain::fingerprint(key), "interval": 1, "expires_in": 60,
+                    "interval": 1, "expires_in": 60,
                 }),
             )
         }
         (&Method::POST, "/api/v1/login/poll") => {
-            let v: Value = serde_json::from_slice(&body).unwrap();
+            let v = req.json();
             let mut st = state.lock().unwrap();
             if st.login_conflict {
                 return err_resp(StatusCode::CONFLICT, "account already has a network");
@@ -388,12 +383,12 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
             )
         }
         (&Method::POST, "/api/v1/bootstrap/register") => {
-            let caller = match check_auth() {
-                Ok(k) => k,
-                Err(e) => return err_resp(StatusCode::UNAUTHORIZED, &e),
-            };
-            let v: Value = serde_json::from_slice(&body).unwrap();
+            let v = req.json();
             let net_id = hex_decode_32(v["network_id"].as_str().unwrap_or_default()).unwrap();
+            let caller = match caller_in(net_id) {
+                Ok(caller) => caller,
+                Err((status, why)) => return err_resp(status, &why),
+            };
             let mut st = state.lock().unwrap();
             let Some((_, net_state)) = st.networks.get(&net_id) else {
                 return err_resp(StatusCode::NOT_FOUND, "unknown network");
@@ -401,36 +396,33 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
             if !net_state.is_live_admin(caller, clock()) {
                 return err_resp(StatusCode::FORBIDDEN, "caller is not a live network admin");
             }
-            st.vouchers.insert(v["secret_hash"].as_str().unwrap().into(), net_id);
-            json_resp(StatusCode::OK, &json!({ "expires_at": (clock() + 600) * 1000 }))
+            let expires_at = st.vouchers.register(net_id, v["secret_hash"].as_str().unwrap());
+            json_resp(StatusCode::OK, &json!({ "expires_at": expires_at * 1000 }))
         }
         (&Method::POST, "/api/v1/bootstrap/ticket") => {
-            let v: Value = serde_json::from_slice(&body).unwrap();
-            let secret = v["bootstrap_secret"].as_str().unwrap_or_default();
-            let secret_hash = sha256_hex(secret.as_bytes());
-            let pubkey = EndpointId::from_str(v["pubkey"].as_str().unwrap_or_default()).unwrap();
-            let pop_sig =
-                Signature::from_bytes(&hex_decode_64(v["pop_signature"].as_str().unwrap_or_default()).unwrap());
-            if pubkey.verify(format!("{BOOTSTRAP_POP_DOMAIN}{secret_hash}\n{pubkey}").as_bytes(), &pop_sig).is_err() {
-                return err_resp(StatusCode::UNAUTHORIZED, "invalid bootstrap pop signature");
-            }
+            let device = req.device();
             let mut st = state.lock().unwrap();
-            let Some(net_id) = st.vouchers.remove(&secret_hash) else {
+            if let Err((status, why)) = req.caller(&mut st.nonces, |_| Some(device.clone())) {
+                return err_resp(status, &why);
+            }
+            let v = req.json();
+            let Some((net_id, expires_at)) = st.vouchers.redeem(v["bootstrap_secret"].as_str().unwrap(), &device)
+            else {
                 return err_resp(StatusCode::NOT_FOUND, "invalid or already used bootstrap voucher");
             };
-            let (ticket, exp) = sign_relay_ticket(&st.ticket_signer, pubkey, net_id, 300);
+            let (ticket, exp) = sign_relay_ticket(&st.ticket_signer, device.key, net_id, expires_at - clock());
             json_resp(
                 StatusCode::OK,
                 &json!({ "network_id": hex_encode(&net_id), "relays": st.relays.clone(), "ticket": ticket, "exp": exp }),
             )
         }
         (&Method::POST, "/api/v1/ticket") => {
-            let caller = match check_auth() {
-                Ok(k) => k,
-                Err(e) => return err_resp(StatusCode::UNAUTHORIZED, &e),
-            };
-            let v: Value = serde_json::from_slice(&body).unwrap();
+            let v = req.json();
             let net_id = hex_decode_32(v["network_id"].as_str().unwrap_or_default()).unwrap();
+            let caller = match caller_in(net_id) {
+                Ok(caller) => caller,
+                Err((status, why)) => return err_resp(status, &why),
+            };
             let mut st = state.lock().unwrap();
             st.ticket_refresh_calls += 1;
             if st.cut_relay {
@@ -474,7 +466,8 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
                     let rev = net_state.rev + st.synthetic_head_rev_bump;
                     let head_hash = hex_encode(&net_state.head_hash);
                     let etag = format!("\"{head_hash}-{rev}\"");
-                    if headers
+                    if req
+                        .headers
                         .get(header::IF_NONE_MATCH)
                         .and_then(|v| v.to_str().ok())
                         .is_some_and(|v| v.trim() == etag)
@@ -488,9 +481,9 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
                     )
                 }
                 (&Method::GET, "chain") => {
-                    let caller = match check_auth() {
-                        Ok(k) => k,
-                        Err(e) => return err_resp(StatusCode::UNAUTHORIZED, &e),
+                    let caller = match caller_in(net_id) {
+                        Ok(caller) => caller,
+                        Err((status, why)) => return err_resp(status, &why),
                     };
                     let st = state.lock().unwrap();
                     if st.force_403_not_live {
@@ -502,24 +495,17 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
                     let Some((entries, net_state)) = st.networks.get(&net_id) else {
                         return err_resp(StatusCode::NOT_FOUND, "unknown network");
                     };
-                    if !net_state.members.contains_key(&caller) && !net_state.revoked.contains(&caller) {
+                    if !net_state.members.contains_key(&caller) && !net_state.revoked.contains_key(&caller) {
                         return err_resp(StatusCode::FORBIDDEN, "caller is not a live network member");
                     }
-                    let (since, limit) = parse_chain_query(&query);
-                    let slice: Vec<ChainEntry> =
-                        entries.iter().filter(|e| e.rev >= since).take(limit).cloned().collect();
-                    let has_more = slice.last().is_some_and(|last| last.rev < net_state.rev);
-                    json_resp(
-                        StatusCode::OK,
-                        &json!({ "entries": slice, "has_more": has_more, "head_rev": net_state.rev }),
-                    )
+                    chain_page(entries, &req.query)
                 }
                 (&Method::POST, "append") => {
-                    let caller = match check_auth() {
-                        Ok(k) => k,
-                        Err(e) => return err_resp(StatusCode::UNAUTHORIZED, &e),
+                    let caller = match caller_in(net_id) {
+                        Ok(caller) => caller,
+                        Err((status, why)) => return err_resp(status, &why),
                     };
-                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let v = req.json();
                     let expected_prev = v["expected_prev_hash"].as_str().unwrap_or_default();
                     let entry: ChainEntry = serde_json::from_value(v["entry"].clone()).unwrap();
                     let mut st = state.lock().unwrap();
@@ -530,15 +516,12 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
                         return err_resp(StatusCode::FORBIDDEN, "caller is not a live network admin");
                     }
                     if hex_encode(&net_state.head_hash) != expected_prev {
-                        return json_resp(
-                            StatusCode::CONFLICT,
-                            &json!({ "head_rev": net_state.rev, "head_hash": hex_encode(&net_state.head_hash), "missing": entries, "has_more": false }),
-                        );
+                        return conflict(entries, net_state);
                     }
-                    match net_state.apply_entry(&entry) {
+                    match net_state.apply_on_server(&entry) {
                         Ok(next) => {
                             entries.push(entry);
-                            *net_state = next;
+                            *net_state = next.state;
                             json_resp(
                                 StatusCode::OK,
                                 &json!({ "rev": net_state.rev, "head_hash": hex_encode(&net_state.head_hash) }),

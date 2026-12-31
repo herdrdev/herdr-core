@@ -1,35 +1,34 @@
-use super::chain::{
-    self, ChainEntry, EquivocationProof, MAX_CHAIN_BYTES, MAX_CHAIN_ENTRIES, NetworkState, Op, RelayEndpoint,
-};
+use super::chain::{self, ChainEntry, EquivocationProof, NetworkState, Op, PublicIdentity, Purpose, RelayEndpoint};
 use super::client::{AppendOutcome, ClientError, HttpClient};
 pub use super::invites::PendingInviteSummary;
 pub(crate) use super::invites::{InviteRequest, PendingInvite};
-use super::net::{self, NET_SYNC_ALPN};
+use super::net;
 use super::store;
+use super::verified::{Handshake, VerifiedConn, WeakVerifiedConn};
 use super::{Network, SyncState, View};
 use crate::api::CoreInfo;
 use crate::runtime::Core;
-use iroh::endpoint::{Connection, WeakConnectionHandle};
-use iroh::{EndpointAddr, EndpointId, Signature};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use iroh::endpoint::Connection;
+use iroh::{EndpointAddr, EndpointId};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use wire::{
+    MAX_JOIN_FRAME, MAX_SYNC_FRAME, PUSH_TIMEOUT, SyncMsg, connect_sync, exchange_frame, first_page, read_frame,
+    send_push, write_frame,
+};
 
-pub(super) const MAX_SYNC_FRAME: usize = 4 * 1024 * 1024 + 64 * 1024;
-pub(super) const MAX_JOIN_FRAME: usize = 16 * 1024;
+pub(super) mod wire;
+
 pub(super) const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const INVITE_TTL_SECS: u64 = 600;
 pub(super) const CHAIN_PAGE_LIMIT: usize = 256;
 
 const MAX_CAS_RETRIES: usize = 5;
 const MAX_HINTS: usize = 32;
-const PUSH_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_BACKGROUND_PUSHES: usize = 32;
 const MAX_SYNC_CONNS_PER_PEER: usize = 4;
 
@@ -53,70 +52,6 @@ pub(super) fn hash_token(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(super) enum SyncMsg {
-    Hello {
-        network_id: [u8; 32],
-        rev: u64,
-        head_hash: [u8; 32],
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        core_info: Option<CoreInfo>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        hints: Vec<SocketAddr>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        home_relay: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        entries: Vec<ChainEntry>,
-    },
-    PushEntries {
-        network_id: [u8; 32],
-        entries: Vec<ChainEntry>,
-    },
-    JoinRequest {
-        join_token: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        core_info: Option<CoreInfo>,
-        join_pop_sig: Signature,
-    },
-    JoinResponse {
-        entries: Vec<ChainEntry>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        names: BTreeMap<EndpointId, String>,
-    },
-    Ack {
-        rev: u64,
-    },
-    Error {
-        message: String,
-    },
-}
-
-pub(super) async fn write_frame<T: Serialize, W: AsyncWrite + Unpin>(tx: &mut W, msg: &T) -> io::Result<()> {
-    let bytes = serde_json::to_vec(msg).map_err(|e| bad_data(format!("encode sync frame: {e}")))?;
-    if bytes.len() > MAX_SYNC_FRAME {
-        return Err(bad_data("sync frame exceeds maximum size"));
-    }
-    tx.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-    tx.write_all(&bytes).await
-}
-
-pub(super) async fn read_frame<T: DeserializeOwned, R: AsyncRead + Unpin>(rx: &mut R, max_len: usize) -> io::Result<T> {
-    let mut header = [0u8; 4];
-    rx.read_exact(&mut header).await?;
-    let len = u32::from_be_bytes(header) as usize;
-    if len == 0 || len > max_len {
-        return Err(bad_data(format!("sync frame length {len} outside 1..={max_len}")));
-    }
-    let mut buf = vec![0u8; len];
-    rx.read_exact(&mut buf).await?;
-    serde_json::from_slice(&buf).map_err(|e| bad_data(format!("invalid sync JSON: {e}")))
-}
-
 enum ApplyOutcome {
     Unchanged,
     Applied {
@@ -126,7 +61,7 @@ enum ApplyOutcome {
         own_removed: bool,
     },
     Equivocated {
-        proof: EquivocationProof,
+        proof: Box<EquivocationProof>,
         union_revoked: BTreeSet<EndpointId>,
     },
     Gap,
@@ -152,7 +87,6 @@ fn apply_entries_pure(
     let mut scratch_state = current_state.clone();
     let mut seen_removed = existing_seen.clone();
     let mut new_entries = Vec::new();
-    let mut total_bytes: usize = scratch_entries.iter().map(|e| e.payload.len()).sum();
 
     for entry in incoming {
         if entry.rev <= scratch_state.rev {
@@ -168,18 +102,14 @@ fn apply_entries_pure(
             let proof = chain::verify_equivocation(&prev_state, local_entry, &entry)
                 .map_err(|_| bad_data("conflicting entry failed verification"))?;
             let mut union_revoked = chain::revoked_union(&prev_state, &proof);
-            union_revoked.extend(scratch_state.revoked.iter().copied());
-            return Ok(ApplyOutcome::Equivocated { proof, union_revoked });
+            union_revoked.extend(scratch_state.revoked.keys().copied());
+            return Ok(ApplyOutcome::Equivocated { proof: Box::new(proof), union_revoked });
         }
         if equivocated.is_some() {
             return Err(bad_data("network is quarantined due to equivocation"));
         }
         if entry.rev > scratch_state.rev.saturating_add(1) {
             return Ok(ApplyOutcome::Gap);
-        }
-        total_bytes = total_bytes.saturating_add(entry.payload.len());
-        if scratch_entries.len() >= MAX_CHAIN_ENTRIES || total_bytes > MAX_CHAIN_BYTES {
-            return Err(bad_data("chain exceeds maximum size"));
         }
         let applied = scratch_state.apply_with_meta(&entry)?;
         store::record_removed_keys(&mut seen_removed, &scratch_state, &applied.state, me);
@@ -195,15 +125,15 @@ fn apply_entries_pure(
     Ok(ApplyOutcome::Applied { new_entries, next_state: scratch_state, seen_removed, own_removed })
 }
 
-fn prune_sync_conns(conns: &mut Vec<WeakConnectionHandle>) {
+fn prune_sync_conns(conns: &mut Vec<WeakVerifiedConn>) {
     conns.retain(|w| w.upgrade().is_some_and(|c| c.close_reason().is_none()));
 }
 
-fn live_client_sync(conns: &[WeakConnectionHandle]) -> Option<Connection> {
+fn live_client_sync(conns: &[WeakVerifiedConn]) -> Option<VerifiedConn> {
     conns.iter().filter_map(|w| w.upgrade()).find(|c| c.close_reason().is_none() && c.side().is_client())
 }
 
-fn track_sync_conn(view: &mut View, peer: EndpointId, conn: &Connection, replace_client: bool) -> bool {
+fn track_sync_conn(view: &mut View, peer: EndpointId, conn: &VerifiedConn, replace_client: bool) -> bool {
     let slot = view.sync_conns.entry(peer).or_default();
     prune_sync_conns(slot);
     if replace_client {
@@ -224,7 +154,7 @@ fn track_sync_conn(view: &mut View, peer: EndpointId, conn: &Connection, replace
     } else if slot.len() >= MAX_SYNC_CONNS_PER_PEER {
         return false;
     }
-    slot.push(conn.weak_handle());
+    slot.push(conn.downgrade());
     true
 }
 
@@ -285,7 +215,7 @@ impl Network {
         if view.local.blocked.contains(&remote) {
             return Err("this device is blocked".into());
         }
-        if view.state.revoked.contains(&remote) || view.local.seen_removed.contains(&remote) {
+        if view.state.revoked.contains_key(&remote) || view.local.seen_removed.contains(&remote) {
             return Err("this device key was revoked".into());
         }
         Ok(view.state.is_live_member(remote, now))
@@ -430,18 +360,8 @@ impl Network {
         } else {
             return Vec::new();
         };
-        let budget = MAX_SYNC_FRAME / 2;
-        let mut total = 0usize;
-        let mut out = Vec::new();
-        for entry in view.local.entries.iter().filter(|e| e.rev >= start_rev) {
-            let size = serde_json::to_vec(entry).map_or(usize::MAX, |b| b.len() + 2);
-            if total.saturating_add(size) > budget {
-                break;
-            }
-            total += size;
-            out.push(entry.clone());
-        }
-        out
+        let missing = view.local.entries.get(start_rev as usize..).unwrap_or_default();
+        first_page(missing).to_vec()
     }
 
     pub(super) async fn append_op(&self, core: &Arc<Core>, op: Op) -> io::Result<ChainEntry> {
@@ -450,10 +370,8 @@ impl Network {
     }
 
     pub(super) async fn append_op_locked(&self, core: &Arc<Core>, op: Op) -> io::Result<ChainEntry> {
-        let net_hex = chain::hex_encode(&self.network_id);
-
         for _ in 0..=MAX_CAS_RETRIES {
-            let (client, entry, expected_prev) = {
+            let (client, entry) = {
                 let view = self.lock_view();
                 if view.local.equivocation.is_some() {
                     return Err(denied("network is quarantined due to equivocation"));
@@ -461,14 +379,12 @@ impl Network {
                 if !view.state.is_live_admin(self.endpoint.id(), chain::clock()) {
                     return Err(denied("this device is not a live network admin"));
                 }
-                let next_rev = view.state.rev.checked_add(1).ok_or_else(|| bad_data("chain rev overflow"))?;
-                let entry =
-                    ChainEntry::sign_next(self.network_id, next_rev, view.state.head_hash, &op, &self.secret_key)?;
+                let entry = ChainEntry::sign_next(&view.state, &op, &self.identity)?;
                 view.state.apply_entry(&entry)?;
-                (self.mirror_client(&view)?, entry, chain::hex_encode(&view.state.head_hash))
+                (self.mirror_client(&view)?, entry)
             };
 
-            match client.append(&self.secret_key, &net_hex, &expected_prev, &entry).await {
+            match client.append(&self.identity, &entry).await {
                 Ok(AppendOutcome::Committed { rev, head_hash }) => {
                     if rev != entry.rev || head_hash != chain::hex_encode(&entry.entry_hash()) {
                         return Err(bad_data("mirror returned unexpected committed head"));
@@ -516,8 +432,9 @@ impl Network {
     pub(super) async fn pull_chain_pages(&self, client: &HttpClient, core: &Arc<Core>) -> io::Result<bool> {
         let mut since = self.lock_view().state.rev.saturating_add(1);
         let mut restarted_from_zero = false;
-        for _ in 0..(MAX_CHAIN_ENTRIES / CHAIN_PAGE_LIMIT + 4) {
-            let page = match client.chain_page(&self.secret_key, self.network_id, since, CHAIN_PAGE_LIMIT).await {
+        // Ends because every page moves `since` forward and applying stops at the chain size limit.
+        loop {
+            let page = match client.chain_page(&self.identity, self.network_id, since, CHAIN_PAGE_LIMIT).await {
                 Ok(page) => page,
                 Err(ClientError::NotLiveMember(msg) | ClientError::Cut(msg)) => {
                     super::supervisor::mirror_refused(self, core);
@@ -590,7 +507,7 @@ impl Network {
                 }
                 ApplyOutcome::Equivocated { proof, union_revoked } => {
                     view.local.seen_removed.extend(union_revoked);
-                    view.local.equivocation.get_or_insert(proof);
+                    view.local.equivocation.get_or_insert(*proof);
                     self.set_sync(SyncState::Equivocated);
                     self.reconcile(core, view);
                     Some(Err(bad_data("network equivocation detected: chain quarantined")))
@@ -619,47 +536,62 @@ impl Network {
         result
     }
 
-    pub(super) async fn handle_sync_conn(self: Arc<Self>, core: Arc<Core>, conn: Connection) {
+    /// Proves identities both ways on a member's sync connection, or hands a joining device over to
+    /// the join flow.
+    async fn admit_sync_conn(&self, core: &Arc<Core>, conn: Connection) -> io::Result<Option<VerifiedConn>> {
         let (me, remote) = (self.endpoint.id(), conn.remote_id());
-        if remote == me {
-            conn.close(1u32.into(), b"self sync");
-            return;
-        }
-        enum Admit {
-            Sync,
-            PreauthJoin,
-            Deny(&'static [u8]),
-        }
-        let stable_id = conn.stable_id();
-        let admit = {
-            let mut view = self.lock_view();
-            if view.can_sync_peer(me, remote) {
-                if track_sync_conn(&mut view, remote, &conn, false) {
-                    Admit::Sync
-                } else {
-                    Admit::Deny(b"too many sync connections")
-                }
-            } else if self.check_join_admissible(&view, remote, chain::clock()).is_ok() {
-                Admit::PreauthJoin
-            } else {
-                Admit::Deny(b"network access denied")
+        let can_join = {
+            let view = self.lock_view();
+            let can_join = self.check_join_admissible(&view, remote, chain::clock()).is_ok();
+            let can_join = can_join && self.has_active_invites();
+            // Strangers are refused before anything they send is read.
+            if remote == me || !(can_join || view.can_sync_peer(me, remote)) {
+                return Err(denied("network access denied"));
             }
+            can_join
         };
-        match admit {
-            Admit::Deny(reason) => {
-                conn.close(2u32.into(), reason);
-                return;
+        let opening = tokio::time::timeout(SYNC_TIMEOUT, async {
+            let (tx, mut rx) = conn.accept_bi().await.map_err(net::error)?;
+            Ok::<_, io::Error>((tx, read_frame(&mut rx, MAX_JOIN_FRAME).await?, rx))
+        });
+        let (mut tx, msg, rx) = opening.await.map_err(|_| timeout_err("sync opening timed out"))??;
+        let proof = match msg {
+            SyncMsg::Auth { proof } => proof,
+            SyncMsg::JoinHello { identity } if can_join => {
+                self.handle_join_conn(core, &conn, identity, tx, rx).await;
+                return Ok(None);
             }
-            Admit::PreauthJoin => {
-                if self.has_active_invites() {
-                    self.handle_preauth_join_conn(&core, &conn, remote).await;
-                } else {
-                    conn.close(2u32.into(), b"network access denied");
-                }
-                return;
-            }
-            Admit::Sync => {}
+            _ => return Err(bad_data("unexpected sync opening")),
+        };
+        let peer = {
+            let view = self.lock_view();
+            view.state.identity(remote).filter(|_| view.can_sync_peer(me, remote))
+        };
+        let peer = peer.ok_or_else(|| denied("network access denied"))?;
+        let handshake = Handshake::new(&conn, me, self.network_id, Purpose::Sync)?;
+        let verified = handshake.verify(&peer, &proof)?;
+        let reply = SyncMsg::Auth { proof: handshake.prove(&self.identity) };
+        tokio::time::timeout(SYNC_TIMEOUT, write_frame(&mut tx, &reply))
+            .await
+            .map_err(|_| timeout_err("sync opening timed out"))??;
+        tx.finish().map_err(net::error)?;
+        let mut view = self.lock_view();
+        if !view.can_sync_peer(me, remote) {
+            return Err(denied("network access denied"));
         }
+        if !track_sync_conn(&mut view, remote, &verified, false) {
+            return Err(denied("too many sync connections"));
+        }
+        Ok(Some(verified))
+    }
+
+    pub(super) async fn handle_sync_conn(self: Arc<Self>, core: Arc<Core>, conn: Connection) {
+        let conn = match self.admit_sync_conn(&core, conn.clone()).await {
+            Ok(Some(conn)) => conn,
+            Ok(None) => return,
+            Err(err) => return conn.close(2u32.into(), err.to_string().as_bytes()),
+        };
+        let (remote, stable_id) = (conn.remote_id(), conn.stable_id());
 
         loop {
             let changed = self.link_changed.notified();
@@ -708,12 +640,6 @@ impl Network {
                     }
                 }
                 SyncMsg::PushEntries { .. } => SyncMsg::Error { message: "network_id mismatch".into() },
-                SyncMsg::JoinRequest { join_token, name, core_info, join_pop_sig } => {
-                    match self.handle_join_request(&core, remote, join_token, name, core_info, join_pop_sig).await {
-                        Ok(resp) => resp,
-                        Err(message) => SyncMsg::Error { message },
-                    }
-                }
                 _ => SyncMsg::Error { message: "unexpected sync message".into() },
             };
             let _ = tokio::time::timeout(SYNC_TIMEOUT, write_frame(&mut tx, &reply)).await;
@@ -798,20 +724,20 @@ impl Network {
         if peer_key == me {
             return;
         }
-        let existing_conn = {
+        let (existing_conn, peer) = {
             let view = self.lock_view();
-            if !view.can_sync_peer(me, peer_key) {
+            let Some(peer) = view.state.identity(peer_key).filter(|_| view.can_sync_peer(me, peer_key)) else {
                 return;
-            }
-            view.sync_conns.get(&peer_key).and_then(|c| live_client_sync(c))
+            };
+            (view.sync_conns.get(&peer_key).and_then(|c| live_client_sync(c)), peer)
         };
 
         let conn = match existing_conn {
             Some(conn) => conn,
             None => {
                 let dial = self
-                    .connect_with_fallback(peer_key, allow_fallback, SYNC_TIMEOUT, |addr| async move {
-                        self.endpoint.connect(addr, NET_SYNC_ALPN).await.map_err(io::Error::other)
+                    .connect_with_fallback(peer_key, allow_fallback, SYNC_TIMEOUT, |addr| {
+                        connect_sync(&self.endpoint, &self.identity, self.network_id, &peer, addr)
                     })
                     .await;
                 match dial {
@@ -871,6 +797,8 @@ impl Network {
             let mut active = BTreeMap::new();
             let mut dial = BTreeMap::new();
             let mut bg = Vec::new();
+            // A removed member still has an identity here, so it can prove itself and learn it was removed.
+            let with_identity = |addr: EndpointAddr| Some((view.state.identity(addr.id)?, addr));
             for (&p, conns) in &view.sync_conns {
                 if view.can_sync_peer(me, p)
                     && let Some(c) = live_client_sync(conns)
@@ -880,7 +808,7 @@ impl Network {
             }
             for (&p, s) in &view.shared {
                 if !active.contains_key(&p) && s.is_live() && view.can_sync_peer(me, p) {
-                    dial.insert(p, self.peer_endpoint_addr(&view, p, false).0);
+                    dial.extend(with_identity(self.peer_endpoint_addr(&view, p, false).0).map(|to| (p, to)));
                 }
             }
             if let Some((target, addr, was_live)) = extra_target
@@ -888,9 +816,9 @@ impl Network {
                 && !dial.contains_key(&target)
             {
                 if was_live {
-                    dial.insert(target, addr);
+                    dial.extend(with_identity(addr).map(|to| (target, to)));
                 } else if !view.state.members.contains_key(&target) && bg.len() < MAX_BACKGROUND_PUSHES {
-                    bg.push(addr);
+                    bg.extend(with_identity(addr));
                 }
             }
             for &p in view.state.members.keys() {
@@ -900,7 +828,7 @@ impl Network {
                     && view.can_sync_peer(me, p)
                     && bg.len() < MAX_BACKGROUND_PUSHES
                 {
-                    bg.push(self.peer_endpoint_addr(&view, p, false).0);
+                    bg.extend(with_identity(self.peer_endpoint_addr(&view, p, false).0));
                 }
             }
             (active, dial, bg)
@@ -914,158 +842,26 @@ impl Network {
                 let _ = send_push(&conn, &msg).await;
             });
         }
-        for (_, addr) in dial_targets {
-            let (ep, msg) = (self.endpoint.clone(), msg.clone());
-            tasks.spawn(async move {
-                let _ = dial_and_push(ep, addr, &msg).await;
-            });
+        let dial_and_push = |(peer, addr): (PublicIdentity, EndpointAddr)| {
+            let (endpoint, identity, msg) = (self.endpoint.clone(), self.identity.clone(), msg.clone());
+            let network_id = self.network_id;
+            async move {
+                let connect = connect_sync(&endpoint, &identity, network_id, &peer, addr);
+                if let Ok(Ok(conn)) = tokio::time::timeout(PUSH_TIMEOUT, connect).await {
+                    let _ = send_push(&conn, &msg).await;
+                    conn.close(0u32.into(), b"push complete");
+                }
+            }
+        };
+        for target in dial_targets.into_values() {
+            tasks.spawn(dial_and_push(target));
         }
-        for addr in background_targets {
-            let (ep, msg) = (self.endpoint.clone(), msg.clone());
-            tokio::spawn(async move {
-                let _ = dial_and_push(ep, addr, &msg).await;
-            });
+        for target in background_targets {
+            tokio::spawn(dial_and_push(target));
         }
         while tasks.join_next().await.is_some() {}
     }
 }
 
-async fn exchange_frame(conn: &Connection, msg: &SyncMsg, limit: Duration, max_resp: usize) -> io::Result<SyncMsg> {
-    tokio::time::timeout(limit, async {
-        let (mut tx, mut rx) = conn.open_bi().await.map_err(net::error)?;
-        write_frame(&mut tx, msg).await?;
-        tx.finish().map_err(net::error)?;
-        read_frame::<SyncMsg, _>(&mut rx, max_resp).await
-    })
-    .await
-    .map_err(|_| timeout_err("sync frame timed out"))?
-}
-
-async fn send_push(conn: &Connection, msg: &SyncMsg) -> io::Result<()> {
-    exchange_frame(conn, msg, PUSH_TIMEOUT, MAX_JOIN_FRAME).await.map(|_| ())
-}
-
-async fn dial_and_push(endpoint: iroh::Endpoint, addr: EndpointAddr, msg: &SyncMsg) -> io::Result<()> {
-    let conn = tokio::time::timeout(PUSH_TIMEOUT, endpoint.connect(addr, NET_SYNC_ALPN))
-        .await
-        .map_err(|_| timeout_err("push dial timed out"))?
-        .map_err(io::Error::other)?;
-    let res = send_push(&conn, msg).await;
-    conn.close(0u32.into(), b"push complete");
-    res
-}
-
 #[cfg(test)]
-mod tests {
-    use super::chain::Scope;
-    use super::*;
-    use iroh::SecretKey;
-
-    fn make_genesis(founder: &SecretKey) -> (ChainEntry, NetworkState) {
-        let op = Op::Genesis {
-            version: 1,
-            created_at: 1_700_000_000,
-            founding_admin: founder.public(),
-            relays: vec![RelayEndpoint { url: "https://relay.example".into(), qad_port: None, ca_sha256: None }],
-            recovery_pubkey: None,
-            salt: [4u8; 32],
-        };
-        let entry = ChainEntry::sign_genesis(&op, founder).unwrap();
-        (entry.clone(), NetworkState::from_genesis(&entry).unwrap())
-    }
-
-    fn make_add(s: &NetworkState, admin: &SecretKey, member: &SecretKey, is_admin: bool) -> ChainEntry {
-        let op = Op::AddMember {
-            key: member.public(),
-            core_id: None,
-            admin: is_admin,
-            inbound: Scope::Everyone,
-            outbound: Scope::Everyone,
-            expires_at: None,
-            pop_signature: chain::sign_join_pop(s.network_id, member),
-        };
-        ChainEntry::sign_next(s.network_id, s.rev + 1, s.head_hash, &op, admin).unwrap()
-    }
-
-    #[tokio::test]
-    async fn framed_read_write_roundtrip_and_enforces_size_bounds() {
-        let (mut a, mut b) = tokio::io::duplex(4096);
-        write_frame(&mut a, &SyncMsg::Ack { rev: 42 }).await.unwrap();
-        assert!(matches!(read_frame::<SyncMsg, _>(&mut b, MAX_JOIN_FRAME).await.unwrap(), SyncMsg::Ack { rev: 42 }));
-        for bad_len in [MAX_JOIN_FRAME + 1, 0] {
-            let (mut c, mut d) = tokio::io::duplex(64);
-            c.write_all(&(bad_len as u32).to_be_bytes()).await.unwrap();
-            assert_eq!(
-                read_frame::<SyncMsg, _>(&mut d, MAX_JOIN_FRAME).await.err().unwrap().kind(),
-                io::ErrorKind::InvalidData
-            );
-        }
-    }
-
-    #[test]
-    fn apply_entries_pure_detects_equivocation_and_ignores_forgeries() {
-        let (founder, admin2, peer_a, peer_b) =
-            (SecretKey::generate(), SecretKey::generate(), SecretKey::generate(), SecretKey::generate());
-        let (e0, s0) = make_genesis(&founder);
-        let e1 = make_add(&s0, &founder, &admin2, true);
-        let s1 = s0.apply_entry(&e1).unwrap();
-        let e2 = make_add(&s1, &founder, &peer_a, false);
-        let s2 = s1.apply_entry(&e2).unwrap();
-        let e3 = make_add(&s2, &founder, &peer_b, false);
-        let s3 = s2.apply_entry(&e3).unwrap();
-
-        let sign_revoke = |signer: &SecretKey, target: EndpointId| {
-            ChainEntry::sign_next(s3.network_id, 4, s3.head_hash, &Op::RevokeMember { target }, signer).unwrap()
-        };
-        let branch_a = sign_revoke(&founder, peer_a.public());
-        let branch_b = sign_revoke(&admin2, peer_b.public());
-        let entries = vec![e0, e1, e2, e3, branch_a.clone()];
-        let s4 = s3.apply_entry(&branch_a).unwrap();
-        let seen = BTreeSet::from([peer_a.public()]);
-
-        assert!(matches!(
-            apply_entries_pure(&entries, &s4, &seen, founder.public(), None, vec![branch_a]).unwrap(),
-            ApplyOutcome::Unchanged
-        ));
-        assert!(
-            apply_entries_pure(
-                &entries,
-                &s4,
-                &seen,
-                founder.public(),
-                None,
-                vec![sign_revoke(&peer_a, peer_b.public())]
-            )
-            .is_err()
-        );
-
-        match apply_entries_pure(&entries, &s4, &seen, founder.public(), None, vec![branch_b]).unwrap() {
-            ApplyOutcome::Equivocated { proof, union_revoked } => {
-                assert_eq!((proof.a.rev, proof.b.rev), (4, 4));
-                assert!(union_revoked.contains(&peer_a.public()) && union_revoked.contains(&peer_b.public()));
-            }
-            _ => panic!("expected Equivocated outcome"),
-        }
-    }
-
-    #[test]
-    fn select_peer_relays_targets_saved_or_own_home_and_rejects_untrusted() {
-        let eu = net::relay_url("https://relay-eu1.herdr.dev").unwrap();
-        let us = net::relay_url("https://relay-us1.herdr.dev").unwrap();
-        let urls = vec![eu.clone(), us.clone()];
-
-        // Known allowlisted peer home relay is targeted exclusively.
-        assert_eq!(select_peer_relays(&urls, Some(us.as_str()), Some(&eu), false), (vec![us.clone()], true));
-        // Untrusted / removed saved relay falls back to our own home relay.
-        assert_eq!(select_peer_relays(&urls, Some("https://evil.example"), Some(&eu), false), (vec![eu.clone()], true));
-        // First contact without a saved relay targets our own home relay first.
-        assert_eq!(select_peer_relays(&urls, None, Some(&eu), false), (vec![eu.clone()], true));
-        // Explicit fallback returns the full allowlisted relay list.
-        assert_eq!(select_peer_relays(&urls, Some(us.as_str()), Some(&eu), true), (urls.clone(), false));
-        // Single-relay networks never mark a dial as targeted (no fallback needed).
-        assert_eq!(
-            select_peer_relays(std::slice::from_ref(&eu), Some(eu.as_str()), Some(&eu), false),
-            (vec![eu], false)
-        );
-    }
-}
+mod tests;

@@ -13,7 +13,9 @@ fn app_login_returns_a_code_before_approval_and_enrolls_the_core() {
     let cloud = MockCloud::start(&rt.handle(), relay.url.clone(), signer);
     let session = Session::new();
     let start = session.json(&["network", "login", "start", "--cloud", &cloud.url, "--name", "dev-vps"]);
-    assert_eq!(start, json!({"url":"http://127.0.0.1/approve", "user_code":"TEST-1234", "expires_in_secs":60}));
+    let fingerprint = &start["fingerprint"];
+    let expected = json!({"url":"http://127.0.0.1/approve", "user_code":"TEST-1234", "fingerprint":fingerprint, "expires_in_secs":60});
+    assert_eq!(start, expected);
     assert!(!cloud.saw_substring("/api/v1/login/poll"));
     assert_eq!(session.json(&["network", "status"])["joined"], false);
     let approved = session.json(&["network", "login", "wait"]);
@@ -22,6 +24,7 @@ fn app_login_returns_a_code_before_approval_and_enrolls_the_core() {
     let status = session.json(&["network", "status"]);
     assert_eq!(status["joined"], true);
     assert_eq!(status["network_id"], approved["network_id"]);
+    assert_eq!(&status["fingerprint"], fingerprint);
     assert_eq!(status["own_name"], "dev-vps");
     let (_, err) = session.err(&["--json", "network", "login", "start", "--cloud", &cloud.url]);
     assert_eq!(err["error"]["kind"], "conflict", "{err}");

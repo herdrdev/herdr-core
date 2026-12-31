@@ -1,6 +1,6 @@
-use super::chain::{ChainEntry, EquivocationProof, NetworkState, VERSION_MISMATCH, valid_member_name};
+use super::chain::{ChainEntry, EquivocationProof, Identity, NetworkState, VERSION_MISMATCH, valid_member_name};
 use crate::paths::{Paths, read_state, write_atomic, write_secret, write_secret_nosync};
-use iroh::{EndpointId, SecretKey};
+use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -36,7 +36,7 @@ pub struct CachedTicket {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingJoin {
-    pub key: [u8; 32],
+    pub identity: Identity,
     pub network_id: [u8; 32],
     pub admin_key: EndpointId,
     pub invite_hash: String,
@@ -49,7 +49,7 @@ pub struct PendingJoin {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingLogin {
-    pub key: [u8; 32],
+    pub identity: Identity,
     pub cloud_url: String,
     pub genesis: ChainEntry,
     pub created_at: u64,
@@ -57,7 +57,7 @@ pub struct PendingLogin {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingClaim {
-    pub key: [u8; 32],
+    pub identity: Identity,
     pub mirror_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_sha256: Option<String>,
@@ -68,7 +68,7 @@ pub struct PendingClaim {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalNetwork {
     pub version: u8,
-    pub key: [u8; 32],
+    pub identity: Identity,
     pub network_id: [u8; 32],
     pub mode: NetworkMode,
     pub entries: Vec<ChainEntry>,
@@ -91,10 +91,10 @@ pub struct LocalNetwork {
 }
 
 impl LocalNetwork {
-    pub fn new(key: [u8; 32], network_id: [u8; 32], mode: NetworkMode, entries: Vec<ChainEntry>) -> Self {
+    pub fn new(identity: Identity, network_id: [u8; 32], mode: NetworkMode, entries: Vec<ChainEntry>) -> Self {
         Self {
             version: LOCAL_NETWORK_VERSION,
-            key,
+            identity,
             network_id,
             mode,
             entries,
@@ -123,18 +123,17 @@ impl LocalNetwork {
         })
     }
 
-    pub fn secret_key(&self) -> SecretKey {
-        SecretKey::from_bytes(&self.key)
-    }
-
     pub fn public_key(&self) -> EndpointId {
-        self.secret_key().public()
+        self.identity.key()
     }
 
     pub fn replay(&self) -> io::Result<NetworkState> {
         let state = NetworkState::replay(&self.entries)?;
         if state.network_id != self.network_id {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "stored network_id does not match chain genesis"));
+        }
+        if state.identity(self.public_key()).as_ref() != Some(self.identity.public()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "stored identity does not match the chain"));
         }
         Ok(state)
     }
@@ -353,14 +352,14 @@ pub fn save_network(paths: &Paths, data: &LocalNetwork) -> io::Result<()> {
 }
 
 /// Atomically updates `network.json` under the state lock only if the on-disk enrollment still
-/// matches `data.network_id` and `data.key`. Prevents background tasks from resurrecting a left
+/// matches `data.network_id` and `data.identity`. Prevents background tasks from resurrecting a left
 /// enrollment or overwriting a replaced one.
 pub fn save_matching_network(paths: &Paths, data: &LocalNetwork) -> io::Result<bool> {
     let _lock = acquire_lock_blocking(paths)?;
     let Some(current) = load_network(paths)? else {
         return Ok(false);
     };
-    if current.network_id != data.network_id || current.key != data.key {
+    if current.network_id != data.network_id || current.identity != data.identity {
         return Ok(false);
     }
     save_network(paths, data)?;
@@ -409,7 +408,7 @@ pub fn record_removed_keys(
             seen.insert(key);
         }
     }
-    for &key in &next_state.revoked {
+    for &key in next_state.revoked.keys() {
         if key != self_key {
             seen.insert(key);
         }
@@ -418,7 +417,8 @@ pub fn record_removed_keys(
 
 #[cfg(test)]
 mod tests {
-    use super::super::chain::{Op, RelayEndpoint, Scope, sign_join_pop};
+    use super::super::chain::{Identity, Op};
+    use super::super::testing::{Chain, add_op};
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -451,50 +451,23 @@ mod tests {
         }
     }
 
-    fn make_local(founder: &SecretKey) -> (LocalNetwork, NetworkState) {
-        let genesis = ChainEntry::sign_genesis(
-            &Op::Genesis {
-                version: 1,
-                created_at: 1_700_000_000,
-                founding_admin: founder.public(),
-                relays: vec![RelayEndpoint {
-                    url: "https://relay-eu1.herdr.dev".into(),
-                    qad_port: None,
-                    ca_sha256: None,
-                }],
-                recovery_pubkey: None,
-                salt: [5u8; 32],
-            },
-            founder,
-        )
-        .unwrap();
-        let state = NetworkState::from_genesis(&genesis).unwrap();
-        let local = LocalNetwork {
-            version: LOCAL_NETWORK_VERSION,
-            key: founder.to_bytes(),
-            network_id: state.network_id,
+    fn make_local(chain: &Chain, founder: &Identity) -> LocalNetwork {
+        LocalNetwork {
             mode: NetworkMode::Hosted {
-                cloud_url: "https://cloud.herdr.dev".into(),
-                relays: vec!["https://relay-eu1.herdr.dev".into()],
+                cloud_url: "https://cloud.example".into(),
+                relays: vec!["https://relay.example".into()],
             },
-            entries: vec![genesis],
-            seen_removed: BTreeSet::new(),
-            blocked: BTreeSet::new(),
-            hidden: BTreeSet::new(),
-            names: BTreeMap::new(),
             ticket: Some(CachedTicket { token: "tok.sig".into(), exp: 1_700_086_400 }),
-            relay_cut: false,
-            equivocation: None,
             self_name: Some("laptop".into()),
-        };
-        (local, state)
+            ..chain.local(founder)
+        }
     }
 
     #[test]
     fn store_roundtrip_pending_files_hints_and_ports() {
         let tmp = TempPaths::new("roundtrip");
-        let founder = SecretKey::generate();
-        let (local, _) = make_local(&founder);
+        let founder = Identity::generate();
+        let local = make_local(&Chain::new(&founder), &founder);
 
         assert_eq!(load_network(&tmp.paths).unwrap(), None);
         save_network(&tmp.paths, &local).unwrap();
@@ -504,9 +477,9 @@ mod tests {
         assert!(!delete_network(&tmp.paths).unwrap());
 
         let pending_join = PendingJoin {
-            key: SecretKey::generate().to_bytes(),
+            identity: Identity::generate(),
             network_id: local.network_id,
-            admin_key: founder.public(),
+            admin_key: founder.key(),
             invite_hash: "aa".repeat(32),
             bootstrap_ticket: Some(CachedTicket { token: "boot".into(), exp: 999 }),
             relays: vec!["https://relay-eu1.herdr.dev".into(), "https://relay-us1.herdr.dev".into()],
@@ -518,7 +491,7 @@ mod tests {
         assert!(remove_if_exists(&join_path).unwrap());
 
         let pending_login = PendingLogin {
-            key: founder.to_bytes(),
+            identity: founder.clone(),
             cloud_url: "https://cloud.herdr.dev".into(),
             genesis: local.entries[0].clone(),
             created_at: 100,
@@ -529,7 +502,7 @@ mod tests {
         assert!(remove_if_exists(&login_path).unwrap());
 
         let pending_claim = PendingClaim {
-            key: founder.to_bytes(),
+            identity: founder.clone(),
             mirror_url: "https://relay.example:8443".into(),
             ca_sha256: Some("bb".repeat(32)),
             genesis: local.entries[0].clone(),
@@ -540,7 +513,7 @@ mod tests {
         assert_eq!(load_optional::<PendingClaim>(&claim_path).unwrap(), Some(pending_claim));
         assert!(remove_if_exists(&claim_path).unwrap());
 
-        let hints = Hints::from([(founder.public(), vec!["10.0.0.2:41234".parse().unwrap()])]);
+        let hints = Hints::from([(founder.key(), vec!["10.0.0.2:41234".parse().unwrap()])]);
         save_hints(&tmp.paths, &hints).unwrap();
         assert_eq!(load_hints(&tmp.paths), hints);
 
@@ -563,89 +536,63 @@ mod tests {
 
     #[test]
     fn spoof_proof_first_seen_names_collisions_and_resolution() {
-        let founder = SecretKey::generate();
-        let peer_a = SecretKey::generate();
-        let peer_b = SecretKey::generate();
-        let (mut local, s0) = make_local(&founder);
-
-        let add = |state: &NetworkState, peer: &SecretKey| {
-            let entry = ChainEntry::sign_next(
-                state.network_id,
-                state.rev + 1,
-                state.head_hash,
-                &Op::AddMember {
-                    key: peer.public(),
-                    core_id: None,
-                    admin: false,
-                    inbound: Scope::Everyone,
-                    outbound: Scope::Everyone,
-                    expires_at: None,
-                    pop_signature: sign_join_pop(state.network_id, peer),
-                },
-                &founder,
-            )
-            .unwrap();
-            state.apply_entry(&entry).unwrap()
-        };
-        let s1 = add(&s0, &peer_a);
-        let s2 = add(&s1, &peer_b);
+        let founder = Identity::generate();
+        let peer_a = Identity::generate();
+        let peer_b = Identity::generate();
+        let mut chain = Chain::new(&founder);
+        let mut local = make_local(&chain, &founder);
+        chain.push(&founder, &add_op(peer_a.public(), false)).push(&founder, &add_op(peer_b.public(), false));
+        let s2 = chain.state.clone();
 
         // Invalid names (uppercase or terminal-id) are rejected.
-        assert!(!local.record_first_seen_name(peer_a.public(), "BadName"));
-        assert!(!local.record_first_seen_name(peer_a.public(), "t7"));
+        assert!(!local.record_first_seen_name(peer_a.key(), "BadName"));
+        assert!(!local.record_first_seen_name(peer_a.key(), "t7"));
 
         // First-seen binds once; subsequent gossip cannot rename the key.
-        assert!(local.record_first_seen_name(peer_a.public(), "dev"));
-        assert!(!local.record_first_seen_name(peer_a.public(), "renamed"));
-        assert_eq!(local.names.get(&peer_a.public()).map(String::as_str), Some("dev"));
-        assert_eq!(local.display_name_for(&s2, peer_a.public()), "dev");
+        assert!(local.record_first_seen_name(peer_a.key(), "dev"));
+        assert!(!local.record_first_seen_name(peer_a.key(), "renamed"));
+        assert_eq!(local.names.get(&peer_a.key()).map(String::as_str), Some("dev"));
+        assert_eq!(local.display_name_for(&s2, peer_a.key()), "dev");
 
         // Unnamed peer falls back to 8-hex key prefix.
-        assert_eq!(local.display_name_for(&s2, peer_b.public()), peer_b.public().to_string()[..8]);
+        assert_eq!(local.display_name_for(&s2, peer_b.key()), peer_b.key().to_string()[..8]);
 
         // Collision disambiguates both live members with `name~<4hex>`.
-        assert!(local.record_first_seen_name(peer_b.public(), "dev"));
-        let a_disp = local.display_name_for(&s2, peer_a.public());
-        let b_disp = local.display_name_for(&s2, peer_b.public());
-        assert_eq!(a_disp, format!("dev~{}", &peer_a.public().to_string()[..4]));
-        assert_eq!(b_disp, format!("dev~{}", &peer_b.public().to_string()[..4]));
+        assert!(local.record_first_seen_name(peer_b.key(), "dev"));
+        let a_disp = local.display_name_for(&s2, peer_a.key());
+        let b_disp = local.display_name_for(&s2, peer_b.key());
+        assert_eq!(a_disp, format!("dev~{}", &peer_a.key().to_string()[..4]));
+        assert_eq!(b_disp, format!("dev~{}", &peer_b.key().to_string()[..4]));
 
         // Ambiguous name returns error listing matching short keys.
         let err = local.resolve_member(&s2, "dev").unwrap_err();
-        assert!(err.contains(&peer_a.public().to_string()[..8]), "{err}");
-        assert!(err.contains(&peer_b.public().to_string()[..8]), "{err}");
+        assert!(err.contains(&peer_a.key().to_string()[..8]), "{err}");
+        assert!(err.contains(&peer_b.key().to_string()[..8]), "{err}");
 
         // Disambiguated `name~<4hex>`, unique name, exact 64-hex key, and hex prefix all resolve.
-        assert_eq!(local.resolve_member(&s2, &a_disp).unwrap(), peer_a.public());
-        assert_eq!(local.resolve_member(&s2, &b_disp).unwrap(), peer_b.public());
-        assert!(local.record_first_seen_name(founder.public(), "laptop"));
-        assert_eq!(local.resolve_member(&s2, "laptop").unwrap(), founder.public());
-        assert_eq!(local.resolve_member(&s2, &founder.public().to_string()).unwrap(), founder.public());
-        assert_eq!(local.resolve_member(&s2, &peer_a.public().to_string()[..8]).unwrap(), peer_a.public());
+        assert_eq!(local.resolve_member(&s2, &a_disp).unwrap(), peer_a.key());
+        assert_eq!(local.resolve_member(&s2, &b_disp).unwrap(), peer_b.key());
+        assert!(local.record_first_seen_name(founder.key(), "laptop"));
+        assert_eq!(local.resolve_member(&s2, "laptop").unwrap(), founder.key());
+        assert_eq!(local.resolve_member(&s2, &founder.key().to_string()).unwrap(), founder.key());
+        assert_eq!(local.resolve_member(&s2, &peer_a.key().to_string()[..8]).unwrap(), peer_a.key());
 
         // Revoking peer_b records it in seen_removed and clears the name collision.
-        let revoke_b = ChainEntry::sign_next(
-            s2.network_id,
-            s2.rev + 1,
-            s2.head_hash,
-            &Op::RevokeMember { target: peer_b.public() },
-            &founder,
-        )
-        .unwrap();
-        let s3 = s2.apply_entry(&revoke_b).unwrap();
-        record_removed_keys(&mut local.seen_removed, &s2, &s3, founder.public());
-        assert!(local.seen_removed.contains(&peer_b.public()));
-        assert_eq!(local.display_name_for(&s3, peer_a.public()), "dev");
-        assert_eq!(local.resolve_member(&s3, "dev").unwrap(), peer_a.public());
+        chain.push(&founder, &Op::RevokeMember { target: peer_b.key() });
+        let s3 = chain.state;
+        record_removed_keys(&mut local.seen_removed, &s2, &s3, founder.key());
+        assert!(local.seen_removed.contains(&peer_b.key()));
+        assert_eq!(local.display_name_for(&s3, peer_a.key()), "dev");
+        assert_eq!(local.resolve_member(&s3, "dev").unwrap(), peer_a.key());
     }
 
     #[test]
     fn save_matching_network_guards_against_leave_resurrection_and_replacement() {
         let tmp = TempPaths::new("matching");
-        let founder_a = SecretKey::generate();
-        let founder_b = SecretKey::generate();
-        let (mut local_a, _) = make_local(&founder_a);
-        let (local_b, _) = make_local(&founder_b);
+        let founder_a = Identity::generate();
+        let founder_b = Identity::generate();
+        let mut local_a = make_local(&Chain::new(&founder_a), &founder_a);
+        let local_b = make_local(&Chain::new(&founder_b), &founder_b);
 
         // Missing file (left enrollment): must return Ok(false) and not recreate network.json.
         assert!(!save_matching_network(&tmp.paths, &local_a).unwrap());
@@ -664,58 +611,39 @@ mod tests {
 
         // Same network_id but different key: also rejected.
         let mut wrong_key = local_b.clone();
-        wrong_key.key = founder_a.to_bytes();
+        wrong_key.identity = founder_a;
         assert!(!save_matching_network(&tmp.paths, &wrong_key).unwrap());
         assert_eq!(load_network(&tmp.paths).unwrap(), Some(local_b));
     }
 
     #[test]
     fn resolve_member_precedence_prevents_hex_prefix_shadowing_exact_name() {
-        let founder = SecretKey::from_bytes(&[1; 32]);
-        let peer_a = SecretKey::from_bytes(&[2; 32]);
-        let peer_b = SecretKey::from_bytes(&[3; 32]);
-        let (mut local, s0) = make_local(&founder);
-
-        let add = |state: &NetworkState, peer: &SecretKey| {
-            let entry = ChainEntry::sign_next(
-                state.network_id,
-                state.rev + 1,
-                state.head_hash,
-                &Op::AddMember {
-                    key: peer.public(),
-                    core_id: None,
-                    admin: false,
-                    inbound: Scope::Everyone,
-                    outbound: Scope::Everyone,
-                    expires_at: None,
-                    pop_signature: sign_join_pop(state.network_id, peer),
-                },
-                &founder,
-            )
-            .unwrap();
-            state.apply_entry(&entry).unwrap()
-        };
-        let s1 = add(&s0, &peer_a);
-        let s2 = add(&s1, &peer_b);
+        let founder = Identity::from_seeds(&[1; 32], &[1; 32]);
+        let peer_a = Identity::from_seeds(&[2; 32], &[2; 32]);
+        let peer_b = Identity::from_seeds(&[3; 32], &[3; 32]);
+        let mut chain = Chain::new(&founder);
+        let mut local = make_local(&chain, &founder);
+        chain.push(&founder, &add_op(peer_a.public(), false)).push(&founder, &add_op(peer_b.public(), false));
+        let s2 = chain.state.clone();
 
         // Name peer_b with the exact 4-hex prefix of peer_a's key.
-        let a_prefix4 = peer_a.public().to_string()[..4].to_string();
-        assert!(local.record_first_seen_name(peer_b.public(), &a_prefix4));
+        let a_prefix4 = peer_a.key().to_string()[..4].to_string();
+        assert!(local.record_first_seen_name(peer_b.key(), &a_prefix4));
 
         // Exact name wins cleanly over hex prefix of peer_a.
-        assert_eq!(local.resolve_member(&s2, &a_prefix4).unwrap(), peer_b.public());
+        assert_eq!(local.resolve_member(&s2, &a_prefix4).unwrap(), peer_b.key());
         // Full 64-hex key still resolves peer_a directly.
-        assert_eq!(local.resolve_member(&s2, &peer_a.public().to_string()).unwrap(), peer_a.public());
+        assert_eq!(local.resolve_member(&s2, &peer_a.key().to_string()).unwrap(), peer_a.key());
         // Longer unique hex prefix still resolves peer_a directly.
-        assert_eq!(local.resolve_member(&s2, &peer_a.public().to_string()[..6]).unwrap(), peer_a.public());
+        assert_eq!(local.resolve_member(&s2, &peer_a.key().to_string()[..6]).unwrap(), peer_a.key());
         // Disambiguated `name~<4hex>` resolves peer_b directly.
-        let b_disambig = format!("{a_prefix4}~{}", &peer_b.public().to_string()[..4]);
-        assert_eq!(local.resolve_member(&s2, &b_disambig).unwrap(), peer_b.public());
+        let b_disambig = format!("{a_prefix4}~{}", &peer_b.key().to_string()[..4]);
+        assert_eq!(local.resolve_member(&s2, &b_disambig).unwrap(), peer_b.key());
         // <4-char hex prefix is never matched as a key prefix.
-        assert!(local.resolve_member(&s2, &peer_a.public().to_string()[..3]).is_err());
+        assert!(local.resolve_member(&s2, &peer_a.key().to_string()[..3]).is_err());
 
         // Ambiguous exact name refuses even though it also matches peer_a's hex prefix.
-        assert!(local.record_first_seen_name(founder.public(), &a_prefix4));
+        assert!(local.record_first_seen_name(founder.key(), &a_prefix4));
         assert!(local.resolve_member(&s2, &a_prefix4).unwrap_err().contains("ambiguous member"));
     }
 }

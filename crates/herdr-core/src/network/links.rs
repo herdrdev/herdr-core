@@ -1,8 +1,9 @@
-use super::chain::{self, NetworkState};
+use super::chain::{self, HybridSignature, NetworkState, Purpose};
 use super::net::{self, SHARED_CORE_ALPN, error};
+use super::verified::{Handshake, VerifiedConn, WeakVerifiedConn};
 use super::{Network, View};
 use crate::runtime::Core;
-use iroh::endpoint::{Connection, WeakConnectionHandle};
+use iroh::endpoint::Connection;
 use iroh::{EndpointAddr, EndpointId};
 use std::collections::BTreeSet;
 use std::io;
@@ -82,7 +83,7 @@ pub(super) fn pair_policy(
 }
 
 pub(super) struct Line {
-    conn: WeakConnectionHandle,
+    conn: WeakVerifiedConn,
     outgoing: bool,
     policy: PairPolicy,
     ended: Weak<watch::Sender<bool>>,
@@ -90,7 +91,7 @@ pub(super) struct Line {
 
 pub(super) struct Shared {
     id: u64,
-    conn: WeakConnectionHandle,
+    conn: WeakVerifiedConn,
     instance: [u8; 32],
     policy: PairPolicy,
 }
@@ -103,7 +104,7 @@ impl Shared {
 
 #[derive(Clone)]
 pub(crate) struct Peer {
-    pub(crate) conn: Connection,
+    pub(crate) conn: VerifiedConn,
     pub(crate) session: Option<String>,
     network: Arc<Network>,
     outgoing: bool,
@@ -217,19 +218,19 @@ pub(super) async fn closed_future(
     .await;
 }
 
-fn shared_entry(view: &View, key: EndpointId) -> Option<(u64, Connection)> {
+fn shared_entry(view: &View, key: EndpointId) -> Option<(u64, VerifiedConn)> {
     let entry = view.shared.get(&key)?;
     Some((entry.id, entry.conn.upgrade().filter(|conn| conn.close_reason().is_none())?))
 }
 
-fn shared_conn(view: &View, key: EndpointId) -> Option<Connection> {
+fn shared_conn(view: &View, key: EndpointId) -> Option<VerifiedConn> {
     shared_entry(view, key).map(|(_, conn)| conn)
 }
 
-fn insert_shared(view: &mut View, me: EndpointId, key: EndpointId, conn: &Connection, instance: [u8; 32]) {
+fn insert_shared(view: &mut View, me: EndpointId, key: EndpointId, conn: &VerifiedConn, instance: [u8; 32]) {
     view.next_shared_id += 1;
     let policy = pair_policy(&view.state, &view.local.blocked, &view.local.seen_removed, me, key);
-    view.shared.insert(key, Shared { id: view.next_shared_id, conn: conn.weak_handle(), instance, policy });
+    view.shared.insert(key, Shared { id: view.next_shared_id, conn: conn.downgrade(), instance, policy });
 }
 
 impl View {
@@ -363,7 +364,7 @@ impl Network {
         }
     }
 
-    pub(super) fn keep(self: &Arc<Self>, conn: Connection, outgoing: bool) -> io::Result<Peer> {
+    pub(super) fn keep(self: &Arc<Self>, conn: VerifiedConn, outgoing: bool) -> io::Result<Peer> {
         let mut view = self.lock_view();
         let (me, key) = (self.endpoint.id(), conn.remote_id());
         if !view.trusts(me, key, outgoing) {
@@ -372,7 +373,7 @@ impl Network {
         let policy = pair_policy(&view.state, &view.local.blocked, &view.local.seen_removed, me, key);
         let ended = Arc::new(watch::channel(false).0);
         view.lines.retain(|line| line.ended.strong_count() != 0);
-        view.lines.push(Line { conn: conn.weak_handle(), outgoing, policy, ended: Arc::downgrade(&ended) });
+        view.lines.push(Line { conn: conn.downgrade(), outgoing, policy, ended: Arc::downgrade(&ended) });
         Ok(Peer {
             session: None,
             conn,
@@ -384,24 +385,33 @@ impl Network {
         })
     }
 
-    pub(super) async fn share(&self, core: &Core, conn: &Connection, outgoing: bool) -> io::Result<bool> {
+    /// Returns `None` when the peer already has a better connection to this core.
+    pub(super) async fn share(
+        &self,
+        core: &Core,
+        conn: &Connection,
+        outgoing: bool,
+    ) -> io::Result<Option<VerifiedConn>> {
         let denied = |msg: String| io::Error::new(io::ErrorKind::PermissionDenied, msg);
         let (me, key) = (self.endpoint.id(), conn.remote_id());
         if !self.lock_view().trusts(me, key, outgoing) {
             conn.close(2u32.into(), b"network access ended");
             return Err(denied("network access denied".into()));
         }
-        let instance = match tokio::time::timeout(Duration::from_secs(5), self.exchange_instance(conn, outgoing)).await
-        {
-            Ok(Ok(instance)) => instance,
-            _ => {
-                if let Some(reason) = close_reason_text(conn) {
-                    return Err(denied(reason));
+        let (conn, instance) =
+            match tokio::time::timeout(Duration::from_secs(5), self.exchange_instance(conn, outgoing)).await {
+                Ok(Ok(verified)) => verified,
+                _ => {
+                    if let Some(reason) = close_reason_text(conn) {
+                        return Err(denied(reason));
+                    }
+                    conn.close(1u32.into(), b"network shared connection handshake failed");
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "network shared connection handshake failed",
+                    ));
                 }
-                conn.close(1u32.into(), b"network shared connection handshake failed");
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "network shared connection handshake failed"));
-            }
-        };
+            };
         let mut view = self.lock_view();
         if !view.trusts(me, key, outgoing) {
             conn.close(2u32.into(), b"network access ended");
@@ -433,26 +443,38 @@ impl Network {
             // Both sides use the same tie-break if simultaneous dials cross.
             if view.shared[&key].instance == instance && previous.side() != conn.side() && (me < key) != outgoing {
                 conn.close(0u32.into(), b"network peer already connected");
-                return Ok(false);
+                return Ok(None);
             }
             previous.close(0u32.into(), b"network peer connected on its other line");
         }
-        insert_shared(&mut view, me, key, conn, instance);
+        insert_shared(&mut view, me, key, &conn, instance);
         self.link_changed.notify_waiters();
-        net::log_paths(conn.clone(), key);
-        Ok(true)
+        net::log_paths(Connection::clone(&conn), key);
+        Ok(Some(conn))
     }
 
-    async fn exchange_instance(&self, conn: &Connection, outgoing: bool) -> io::Result<[u8; 32]> {
+    /// Each side sends its instance and identity proof, the dialer first.
+    async fn exchange_instance(&self, conn: &Connection, outgoing: bool) -> io::Result<(VerifiedConn, [u8; 32])> {
+        let key = conn.remote_id();
+        let peer = self.lock_view().state.identity(key).ok_or_else(|| error("unknown network peer"))?;
+        let handshake = Handshake::new(conn, self.endpoint.id(), self.network_id, Purpose::SharedCore)?;
+        let hello = [self.instance.as_slice(), &handshake.prove(&self.identity).to_bytes()].concat();
         let (mut tx, mut rx) = if outgoing { conn.open_bi().await } else { conn.accept_bi().await }.map_err(error)?;
-        tx.write_all(&self.instance).await.map_err(error)?;
-        tx.finish().map_err(error)?;
-        let mut instance = [0; 32];
+        if outgoing {
+            tx.write_all(&hello).await.map_err(error)?;
+        }
+        let (mut instance, mut proof) = ([0; 32], [0; HybridSignature::LEN]);
         rx.read_exact(&mut instance).await.map_err(error)?;
-        Ok(instance)
+        rx.read_exact(&mut proof).await.map_err(error)?;
+        let conn = handshake.verify(&peer, &HybridSignature::from_bytes(&proof))?;
+        if !outgoing {
+            tx.write_all(&hello).await.map_err(error)?;
+        }
+        tx.finish().map_err(error)?;
+        Ok((conn, instance))
     }
 
-    pub(super) async fn wait_for_shared_conn(&self, key: EndpointId, skip_id: Option<u64>) -> io::Result<Connection> {
+    pub(super) async fn wait_for_shared_conn(&self, key: EndpointId, skip_id: Option<u64>) -> io::Result<VerifiedConn> {
         let me = self.endpoint.id();
         loop {
             let changed = self.link_changed.notified();
@@ -518,7 +540,7 @@ impl Network {
         self: &Arc<Self>,
         core: &Arc<Core>,
         address: EndpointAddr,
-    ) -> io::Result<Connection> {
+    ) -> io::Result<VerifiedConn> {
         let (me, key) = (self.endpoint.id(), address.id);
         let prefer_until = tokio::time::Instant::now() + Duration::from_millis(500);
         loop {
@@ -545,7 +567,7 @@ impl Network {
                 res = self.wait_for_shared_conn(key, None) => return res,
                 res = self.endpoint.connect(address.clone(), SHARED_CORE_ALPN) => res.map_err(io::Error::other)?,
             };
-            if self.share(core, &conn, true).await? {
+            if let Some(conn) = self.share(core, &conn, true).await? {
                 tokio::spawn(self.clone().serve_shared(core.clone(), conn.clone()));
                 if self.lock_view().can_sync_peer(me, key) {
                     let (net, c) = (self.clone(), core.clone());

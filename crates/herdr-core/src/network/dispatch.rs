@@ -1,7 +1,7 @@
 //! Each shared connection admits independent headers, control lines and data streams.
-use super::{Network, Peer};
+use super::{Network, Peer, verified::VerifiedConn};
 use crate::{api::CoreInfo, runtime::Core, server, stream};
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::endpoint::{RecvStream, SendStream};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::io::BufReader;
@@ -77,7 +77,7 @@ impl Header {
 }
 
 impl Network {
-    pub(super) async fn serve_shared(self: Arc<Self>, core: Arc<Core>, conn: Connection) {
+    pub(super) async fn serve_shared(self: Arc<Self>, core: Arc<Core>, conn: VerifiedConn) {
         let mut headers = JoinSet::<Option<Header>>::new();
         let mut tasks = JoinSet::new();
         let controls = Arc::new(Semaphore::new(2));

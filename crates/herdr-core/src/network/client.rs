@@ -1,15 +1,16 @@
-use super::chain::{ChainEntry, clock, hex_decode_32, hex_encode};
+use super::chain::{
+    ApiAuth, ChainEntry, HybridSignature, Identity, InviteMode, PublicIdentity, bootstrap_secret_hash, clock,
+    hex_decode_32, hex_encode, random_bytes,
+};
 use super::net;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
-use iroh::SecretKey;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
@@ -18,10 +19,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-
-const API_AUTH_DOMAIN: &str = "herdr-api/1\0";
-const BOOTSTRAP_POP_DOMAIN: &str = "herdr-api/1 bootstrap\0";
-const MIRROR_AUTH_DOMAIN: &[u8] = b"herdr-mirror/1 auth\0";
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
@@ -64,71 +61,20 @@ impl From<ClientError> for io::Error {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CloudAuthHeaders {
-    pub key: String,
-    pub ts: String,
-    pub nonce: String,
-    pub sig: String,
-}
-
 fn transport(msg: impl Into<String>) -> ClientError {
     ClientError::Transport(msg.into())
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    hex_encode(&Sha256::digest(bytes))
-}
-
-pub(crate) fn fresh_nonce() -> String {
-    let mut raw = [0u8; 24];
-    aws_lc_rs::rand::fill(&mut raw).expect("system CSPRNG");
-    URL_SAFE_NO_PAD.encode(raw)
-}
-
-pub(crate) fn sign_cloud_request(key: &SecretKey, action: &str, body: &[u8], ts: u64, nonce: &str) -> CloudAuthHeaders {
-    let body_hash = sha256_hex(body);
-    let msg = format!("{API_AUTH_DOMAIN}{action}\n{body_hash}\n{ts}\n{nonce}");
-    let sig = hex_encode(&key.sign(msg.as_bytes()).to_bytes());
-    CloudAuthHeaders { key: hex_encode(key.public().as_bytes()), ts: ts.to_string(), nonce: nonce.to_string(), sig }
-}
-
-pub(crate) fn sign_bootstrap_pop(key: &SecretKey, bootstrap_secret: &str) -> String {
-    // Cloud hashes the UTF-8 bytes of bootstrap_secret (not hex-decoded).
-    let secret_hash = sha256_hex(bootstrap_secret.as_bytes());
-    let msg = format!("{BOOTSTRAP_POP_DOMAIN}{secret_hash}\n{}", key.public());
-    hex_encode(&key.sign(msg.as_bytes()).to_bytes())
-}
-
-pub(crate) fn sign_login_v2(
-    key: &SecretKey,
-    challenge: &str,
-    hostname: &str,
-    session: &str,
-    name: &str,
-    binding_hash: &str,
-    network_id: &str,
-) -> String {
-    let pubkey = key.public();
-    let msg = format!(
-        "herdr-cloud login v2\n{challenge}\n{pubkey}\n{hostname}\n{session}\n{name}\n{binding_hash}\n{network_id}"
-    );
-    hex_encode(&key.sign(msg.as_bytes()).to_bytes())
-}
-
-pub(crate) fn sign_self_hosted_auth(key: &SecretKey, network_id: [u8; 32], challenge: &str) -> String {
-    let mut msg = Vec::with_capacity(MIRROR_AUTH_DOMAIN.len() + 32 + challenge.len());
-    msg.extend_from_slice(MIRROR_AUTH_DOMAIN);
-    msg.extend_from_slice(&network_id);
-    msg.extend_from_slice(challenge.as_bytes());
-    URL_SAFE_NO_PAD.encode(key.sign(&msg).to_bytes())
+fn fresh_nonce() -> String {
+    URL_SAFE_NO_PAD.encode(random_bytes::<24>())
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct LoginStartRequest {
-    pub key: String,
+    #[serde(flatten)]
+    pub device: PublicIdentity,
     pub challenge: String,
-    pub signature: String,
+    pub signature: HybridSignature,
     pub hostname: String,
     pub session: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -145,7 +91,6 @@ pub(crate) struct LoginStartResponse {
     pub user_code: String,
     pub device_code: String,
     pub url: String,
-    pub fingerprint: String,
     pub interval: u64,
     pub expires_in: u64,
 }
@@ -272,7 +217,8 @@ pub(crate) struct HttpClient {
     base: BaseUrl,
     tls: Option<Arc<rustls::ClientConfig>>,
     timeout: Duration,
-    hosted: bool,
+    /// Cloud and self-hosted mirrors serve the same signed API under different roots.
+    api_root: &'static str,
 }
 
 struct RawResponse {
@@ -284,7 +230,7 @@ struct RawResponse {
 
 impl HttpClient {
     pub(crate) fn cloud(base_url: &str) -> Result<Self, ClientError> {
-        Self::from_base(BaseUrl::parse(base_url)?, BTreeMap::new(), net::cloud_provider(), true)
+        Self::from_base(BaseUrl::parse(base_url)?, BTreeMap::new(), net::cloud_provider(), "/api/v1")
     }
 
     pub(crate) fn relay(base_url: &str, ca_sha256: Option<[u8; 32]>) -> Result<Self, ClientError> {
@@ -293,14 +239,25 @@ impl HttpClient {
         if let Some(pin) = ca_sha256 {
             pins.insert(net::normalize_pin_host(&base.connect_host), pin);
         }
-        Self::from_base(base, pins, net::pq_provider(), false)
+        Self::from_base(base, pins, net::pq_provider(), "/v1")
+    }
+
+    /// Where an invite keeps its bootstrap secret, for the admin who makes it and the device using it.
+    pub(crate) fn for_invite(mode: &InviteMode) -> io::Result<Self> {
+        match mode {
+            InviteMode::Hosted { cloud_url } => Ok(Self::cloud(cloud_url)?),
+            InviteMode::SelfHosted { relay } => {
+                let pin = relay.ca_sha256.as_deref().map(hex_decode_32).transpose()?;
+                Ok(Self::relay(&relay.url, pin)?)
+            }
+        }
     }
 
     fn from_base(
         base: BaseUrl,
         pins: BTreeMap<String, [u8; 32]>,
         provider: Arc<rustls::crypto::CryptoProvider>,
-        hosted: bool,
+        api_root: &'static str,
     ) -> Result<Self, ClientError> {
         let tls = if base.https {
             let mut cfg = net::tls_client_config(pins, provider).map_err(|e| transport(e.to_string()))?;
@@ -309,7 +266,7 @@ impl HttpClient {
         } else {
             None
         };
-        Ok(Self { base, tls, timeout: DEFAULT_TIMEOUT, hosted })
+        Ok(Self { base, tls, timeout: DEFAULT_TIMEOUT, api_root })
     }
 
     async fn send(
@@ -373,22 +330,17 @@ impl HttpClient {
         format!("{} {}", method.as_str(), self.base.join_path(path_and_query))
     }
 
-    async fn send_signed_cloud(
+    async fn send_signed(
         &self,
-        key: &SecretKey,
+        identity: &Identity,
         method: Method,
         path_and_query: &str,
         body: Vec<u8>,
         max_body: usize,
     ) -> Result<RawResponse, ClientError> {
         let action = self.signed_action(&method, path_and_query);
-        let auth = sign_cloud_request(key, &action, &body, clock(), &fresh_nonce());
-        let headers = [
-            ("x-herdr-key", auth.key.as_str()),
-            ("x-herdr-ts", auth.ts.as_str()),
-            ("x-herdr-nonce", auth.nonce.as_str()),
-            ("x-herdr-sig", auth.sig.as_str()),
-        ];
+        let auth = ApiAuth::sign(identity, &action, &body, clock(), fresh_nonce()).headers();
+        let headers = auth.each_ref().map(|(name, value)| (*name, value.as_str()));
         self.send(method, path_and_query, &headers, body, max_body).await
     }
 
@@ -421,7 +373,7 @@ impl HttpClient {
 
     pub(crate) async fn hosted_head(
         &self,
-        network_id_hex: &str,
+        network_id: [u8; 32],
         if_none_match: Option<&str>,
     ) -> Result<HeadPoll, ClientError> {
         #[derive(Deserialize)]
@@ -429,8 +381,7 @@ impl HttpClient {
             rev: u64,
             head_hash: String,
         }
-        validate_hex64(network_id_hex, "network_id")?;
-        let path = format!("/api/v1/net/{network_id_hex}/head");
+        let path = format!("/api/v1/net/{}/head", hex_encode(&network_id));
         let headers = if_none_match.map(|etag| vec![("if-none-match", etag)]).unwrap_or_default();
         let res = self.send(Method::GET, &path, &headers, Vec::new(), MAX_RESPONSE_BYTES).await?;
         if res.status == StatusCode::NOT_MODIFIED {
@@ -445,106 +396,69 @@ impl HttpClient {
         Ok(HeadPoll::Changed { rev: parsed.rev, head_hash: parsed.head_hash, etag })
     }
 
+    // --- Signed endpoints, on the cloud and on self-hosted mirrors --------------
+
     pub(crate) async fn chain_page(
         &self,
-        key: &SecretKey,
+        identity: &Identity,
         network_id: [u8; 32],
         since: u64,
         limit: usize,
     ) -> Result<ChainPage, ClientError> {
-        if self.hosted {
-            self.hosted_chain_page(key, &hex_encode(&network_id), since, limit).await
-        } else {
-            self.self_hosted_chain_page(key, network_id, since, limit).await
-        }
-    }
-
-    pub(crate) async fn append(
-        &self,
-        key: &SecretKey,
-        network_id_hex: &str,
-        expected_prev_hash: &str,
-        entry: &ChainEntry,
-    ) -> Result<AppendOutcome, ClientError> {
-        if self.hosted {
-            self.hosted_append(key, network_id_hex, expected_prev_hash, entry).await
-        } else {
-            self.self_hosted_append(network_id_hex, expected_prev_hash, entry).await
-        }
-    }
-
-    async fn hosted_chain_page(
-        &self,
-        key: &SecretKey,
-        network_id_hex: &str,
-        since: u64,
-        limit: usize,
-    ) -> Result<ChainPage, ClientError> {
-        validate_hex64(network_id_hex, "network_id")?;
-        let path = format!("/api/v1/net/{network_id_hex}/chain?since={since}&limit={limit}");
-        let res = self.send_signed_cloud(key, Method::GET, &path, Vec::new(), MAX_CHAIN_RESPONSE_BYTES).await?;
+        let path = format!("{}/net/{}/chain?since={since}&limit={limit}", self.api_root, hex_encode(&network_id));
+        let res = self.send_signed(identity, Method::GET, &path, Vec::new(), MAX_CHAIN_RESPONSE_BYTES).await?;
         decode_ok(res)
     }
 
-    async fn hosted_append(
-        &self,
-        key: &SecretKey,
-        network_id_hex: &str,
-        expected_prev_hash: &str,
-        entry: &ChainEntry,
-    ) -> Result<AppendOutcome, ClientError> {
-        validate_hex64(network_id_hex, "network_id")?;
-        validate_hex64(expected_prev_hash, "expected_prev_hash")?;
-        let path = format!("/api/v1/net/{network_id_hex}/append");
-        let body = serialize_json(&json!({ "expected_prev_hash": expected_prev_hash, "entry": entry }))?;
-        let res = self.send_signed_cloud(key, Method::POST, &path, body, MAX_CHAIN_RESPONSE_BYTES).await?;
+    pub(crate) async fn append(&self, identity: &Identity, entry: &ChainEntry) -> Result<AppendOutcome, ClientError> {
+        let path = format!("{}/net/{}/append", self.api_root, hex_encode(&entry.network_id));
+        let body = serialize_json(&json!({ "expected_prev_hash": hex_encode(&entry.prev_hash), "entry": entry }))?;
+        let res = self.send_signed(identity, Method::POST, &path, body, MAX_CHAIN_RESPONSE_BYTES).await?;
         decode_append_outcome(res)
     }
 
+    /// Registers the hash of an invite's bootstrap secret, so whoever holds the secret can reach the relay.
     pub(crate) async fn register_bootstrap(
         &self,
-        key: &SecretKey,
-        network_id_hex: &str,
-        secret_hash: &str,
+        identity: &Identity,
+        network_id: [u8; 32],
+        bootstrap_secret: &str,
     ) -> Result<u64, ClientError> {
         #[derive(Deserialize)]
         struct Resp {
             expires_at: u64,
         }
-        validate_hex64(network_id_hex, "network_id")?;
-        validate_hex64(secret_hash, "secret_hash")?;
-        let body = serialize_json(&json!({ "network_id": network_id_hex, "secret_hash": secret_hash }))?;
-        let res =
-            self.send_signed_cloud(key, Method::POST, "/api/v1/bootstrap/register", body, MAX_RESPONSE_BYTES).await?;
+        let secret_hash = bootstrap_secret_hash(bootstrap_secret);
+        let body = serialize_json(&json!({ "network_id": hex_encode(&network_id), "secret_hash": secret_hash }))?;
+        let path = format!("{}/bootstrap/register", self.api_root);
+        let res = self.send_signed(identity, Method::POST, &path, body, MAX_RESPONSE_BYTES).await?;
         Ok(normalize_unix_secs(decode_ok::<Resp>(res)?.expires_at))
     }
 
     pub(crate) async fn redeem_bootstrap_ticket(
         &self,
-        key: &SecretKey,
+        identity: &Identity,
         bootstrap_secret: &str,
     ) -> Result<BootstrapTicketResponse, ClientError> {
-        let body = serialize_json(&json!({
-            "bootstrap_secret": bootstrap_secret,
-            "pubkey": hex_encode(key.public().as_bytes()),
-            "pop_signature": sign_bootstrap_pop(key, bootstrap_secret),
-        }))?;
-        let res = self.send(Method::POST, "/api/v1/bootstrap/ticket", &[], body, MAX_RESPONSE_BYTES).await?;
+        let PublicIdentity { key, pq_key } = identity.public();
+        let body = serialize_json(&json!({ "bootstrap_secret": bootstrap_secret, "key": key, "pq_key": pq_key }))?;
+        let path = format!("{}/bootstrap/ticket", self.api_root);
+        let res = self.send_signed(identity, Method::POST, &path, body, MAX_RESPONSE_BYTES).await?;
         decode_ok(res)
     }
 
     pub(crate) async fn fetch_member_ticket(
         &self,
-        key: &SecretKey,
-        network_id_hex: &str,
+        identity: &Identity,
+        network_id: [u8; 32],
         name: &str,
     ) -> Result<MemberTicketResponse, ClientError> {
-        validate_hex64(network_id_hex, "network_id")?;
-        let body = serialize_json(&json!({ "network_id": network_id_hex, "name": name }))?;
-        let res = self.send_signed_cloud(key, Method::POST, "/api/v1/ticket", body, MAX_RESPONSE_BYTES).await?;
+        let network_id = hex_encode(&network_id);
+        let body = serialize_json(&json!({ "network_id": network_id, "name": name }))?;
+        let res = self.send_signed(identity, Method::POST, "/api/v1/ticket", body, MAX_RESPONSE_BYTES).await?;
         let mut resp: MemberTicketResponse = decode_ok(res)?;
         if resp.network_id.is_empty() {
-            resp.network_id = network_id_hex.to_string();
+            resp.network_id = network_id;
         }
         Ok(resp)
     }
@@ -564,7 +478,7 @@ impl HttpClient {
         }
     }
 
-    // --- Self-hosted relay mirror endpoints ------------------------------------
+    // --- Self-hosted mirror setup ----------------------------------------------
 
     pub(crate) async fn self_hosted_claim(
         &self,
@@ -574,52 +488,6 @@ impl HttpClient {
         let body = serialize_json(&json!({ "claim_token": claim_token, "genesis": genesis }))?;
         let res = self.send(Method::POST, "/v1/claim", &[], body, MAX_RESPONSE_BYTES).await?;
         decode_ok(res)
-    }
-
-    pub(crate) async fn self_hosted_challenge(&self, network_id_hex: &str) -> Result<String, ClientError> {
-        #[derive(Deserialize)]
-        struct Resp {
-            challenge: String,
-        }
-        validate_hex64(network_id_hex, "network_id")?;
-        let path = format!("/v1/net/{network_id_hex}/challenge");
-        let res = self.send(Method::POST, &path, &[], b"{}".to_vec(), MAX_RESPONSE_BYTES).await?;
-        Ok(decode_ok::<Resp>(res)?.challenge)
-    }
-
-    async fn self_hosted_chain_page(
-        &self,
-        key: &SecretKey,
-        network_id: [u8; 32],
-        since: u64,
-        limit: usize,
-    ) -> Result<ChainPage, ClientError> {
-        let network_id_hex = hex_encode(&network_id);
-        let challenge = self.self_hosted_challenge(&network_id_hex).await?;
-        let sig = sign_self_hosted_auth(key, network_id, &challenge);
-        let pubkey = key.public().to_string();
-        let path = format!("/v1/net/{network_id_hex}/chain?since={since}&limit={limit}");
-        let headers = [
-            ("x-herdr-key", pubkey.as_str()),
-            ("x-herdr-challenge", challenge.as_str()),
-            ("x-herdr-sig", sig.as_str()),
-        ];
-        let res = self.send(Method::GET, &path, &headers, Vec::new(), MAX_CHAIN_RESPONSE_BYTES).await?;
-        decode_ok(res)
-    }
-
-    async fn self_hosted_append(
-        &self,
-        network_id_hex: &str,
-        expected_prev_hash: &str,
-        entry: &ChainEntry,
-    ) -> Result<AppendOutcome, ClientError> {
-        validate_hex64(network_id_hex, "network_id")?;
-        validate_hex64(expected_prev_hash, "expected_prev_hash")?;
-        let path = format!("/v1/net/{network_id_hex}/append");
-        let body = serialize_json(&json!({ "expected_prev_hash": expected_prev_hash, "entry": entry }))?;
-        let res = self.send(Method::POST, &path, &[], body, MAX_CHAIN_RESPONSE_BYTES).await?;
-        decode_append_outcome(res)
     }
 }
 
@@ -663,13 +531,6 @@ where
 
 fn normalize_unix_secs(raw: u64) -> u64 {
     if raw > 10_000_000_000 { raw / 1000 } else { raw }
-}
-
-fn validate_hex64(value: &str, label: &str) -> Result<(), ClientError> {
-    if hex_decode_32(value).is_err() || !value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(ClientError::Transport(format!("{label} must be 64-char lowercase hex")));
-    }
-    Ok(())
 }
 
 fn serialize_json(value: &impl Serialize) -> Result<Vec<u8>, ClientError> {
@@ -762,106 +623,7 @@ fn extract_error_fields(status: u16, body: &[u8]) -> (Option<String>, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::chain::hex_decode_64;
     use super::*;
-    use iroh::Signature;
-
-    fn decode_sig_hex(hex: &str) -> Signature {
-        assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-        Signature::from_bytes(&hex_decode_64(hex).unwrap())
-    }
-
-    #[test]
-    fn golden_sign_cloud_request_matches_herdr_cloud_wire_format() {
-        let key = SecretKey::from_bytes(&[0x42; 32]);
-        let body = br#"{"network_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
-        let action = "POST /api/v1/ticket";
-        let ts = 1_750_000_123u64;
-        let nonce = "AbCdEfGhIjKlMnOpQrStUvWxYz012345";
-
-        let headers = sign_cloud_request(&key, action, body, ts, nonce);
-        assert_eq!(headers.key, key.public().to_string());
-        assert_eq!(headers.key.len(), 64);
-        assert_eq!(headers.ts, "1750000123");
-        assert_eq!(headers.nonce, nonce);
-
-        // Independently construct the exact wire message checked by herdr-cloud/src/tickets.ts.
-        let expected_body_hash = sha256_hex(body);
-        let expected_msg = format!("herdr-api/1\0{action}\n{expected_body_hash}\n{ts}\n{nonce}");
-        let sig = decode_sig_hex(&headers.sig);
-        key.public().verify(expected_msg.as_bytes(), &sig).unwrap();
-
-        // Empty-body GET with query string keeps the exact query string in action.
-        let get_action = "GET /api/v1/net/aa/chain?since=5&limit=256";
-        let get_headers = sign_cloud_request(&key, get_action, b"", ts, nonce);
-        let empty_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let expected_get_msg = format!("herdr-api/1\0{get_action}\n{empty_sha256}\n{ts}\n{nonce}");
-        key.public().verify(expected_get_msg.as_bytes(), &decode_sig_hex(&get_headers.sig)).unwrap();
-
-        // Fresh nonces are 32-char base64url (valid against /^[A-Za-z0-9_-]{16,128}$/) and unique.
-        let n1 = fresh_nonce();
-        let n2 = fresh_nonce();
-        assert_eq!(n1.len(), 32);
-        assert_ne!(n1, n2);
-        assert!(n1.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
-    }
-
-    #[test]
-    fn golden_sign_bootstrap_pop_hashes_utf8_string_bytes() {
-        let key = SecretKey::from_bytes(&[0x19; 32]);
-        // Deliberately use a 64-hex string to verify UTF-8 hashing (NOT hex-decoding).
-        let secret = "deadbeef".repeat(8);
-        let sig_hex = sign_bootstrap_pop(&key, &secret);
-        let sig = decode_sig_hex(&sig_hex);
-
-        let expected_hash = sha256_hex(secret.as_bytes());
-        let expected_msg = format!("herdr-api/1 bootstrap\0{expected_hash}\n{}", key.public());
-        key.public().verify(expected_msg.as_bytes(), &sig).unwrap();
-
-        // Hashing decoded bytes instead of UTF-8 bytes must NOT verify.
-        let decoded_hash = sha256_hex(&hex_decode_32(&secret).unwrap());
-        let wrong_msg = format!("herdr-api/1 bootstrap\0{decoded_hash}\n{}", key.public());
-        assert!(key.public().verify(wrong_msg.as_bytes(), &sig).is_err());
-    }
-
-    #[test]
-    fn golden_sign_login_v2_matches_herdr_cloud_machines_ts() {
-        let key = SecretKey::from_bytes(&[0x77; 32]);
-        let challenge = "abc123.1750000300.deadbeef";
-        let hostname = "macbook";
-        let session = "default";
-        let binding_hash = "11".repeat(32);
-        let network_id = "22".repeat(32);
-
-        // With name and network_id populated.
-        let sig_hex = sign_login_v2(&key, challenge, hostname, session, "my-mac", &binding_hash, &network_id);
-        let expected = format!(
-            "herdr-cloud login v2\n{challenge}\n{}\n{hostname}\n{session}\nmy-mac\n{binding_hash}\n{network_id}",
-            key.public()
-        );
-        key.public().verify(expected.as_bytes(), &decode_sig_hex(&sig_hex)).unwrap();
-
-        // With empty optional name and network_id.
-        let sig_empty = sign_login_v2(&key, challenge, hostname, session, "", &binding_hash, "");
-        let expected_empty =
-            format!("herdr-cloud login v2\n{challenge}\n{}\n{hostname}\n{session}\n\n{binding_hash}\n", key.public());
-        key.public().verify(expected_empty.as_bytes(), &decode_sig_hex(&sig_empty)).unwrap();
-    }
-
-    #[test]
-    fn golden_sign_self_hosted_auth_matches_herdr_relay_mirror() {
-        let key = SecretKey::from_bytes(&[0x33; 32]);
-        let network_id = [0xab; 32];
-        let challenge = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-        let encoded = sign_self_hosted_auth(&key, network_id, challenge);
-        let raw_sig = URL_SAFE_NO_PAD.decode(&encoded).unwrap();
-        let sig_arr: [u8; 64] = raw_sig.try_into().unwrap();
-        let sig = Signature::from_bytes(&sig_arr);
-
-        let expected = [b"herdr-mirror/1 auth\0".as_slice(), &network_id, challenge.as_bytes()].concat();
-        key.public().verify(&expected, &sig).unwrap();
-    }
 
     #[test]
     fn url_validation_enforces_https_loopback_only_http_and_no_credentials() {
@@ -1029,13 +791,15 @@ mod tests {
         // End-to-end check over loopback HTTP with a base path prefix and ms expires_at.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let key = SecretKey::from_bytes(&[0x55; 32]);
-        let expected_pub = key.public();
+        let identity = Identity::generate();
+        let caller = identity.public().clone();
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let mut raw = Vec::new();
+            while !raw.ends_with(b"}") {
+                assert_ne!(sock.read_buf(&mut raw).await.unwrap(), 0);
+            }
+            let req = String::from_utf8(raw).unwrap();
             let (head, body) = req.split_once("\r\n\r\n").unwrap();
             let req_line = head.lines().next().unwrap();
             assert_eq!(req_line, "POST /cloud/api/v1/bootstrap/register HTTP/1.1");
@@ -1046,13 +810,10 @@ mod tests {
                     hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
                 }
             }
-            let ts = &hdrs["x-herdr-ts"];
-            let nonce = &hdrs["x-herdr-nonce"];
-            let sig = decode_sig_hex(&hdrs["x-herdr-sig"]);
-            let body_hash = sha256_hex(body.as_bytes());
-            let signed_msg =
-                format!("{API_AUTH_DOMAIN}POST /cloud/api/v1/bootstrap/register\n{body_hash}\n{ts}\n{nonce}");
-            expected_pub.verify(signed_msg.as_bytes(), &sig).unwrap();
+            let auth = ApiAuth::from_headers(|name| hdrs.get(name).map(String::as_str)).unwrap();
+            auth.verify(&caller, "POST /cloud/api/v1/bootstrap/register", body.as_bytes()).unwrap();
+            let expected = json!({ "network_id": "aa".repeat(32), "secret_hash": bootstrap_secret_hash("secret") });
+            assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap(), expected);
 
             let resp_body = r#"{"expires_at":1750000600000}"#;
             let resp = format!(
@@ -1064,7 +825,7 @@ mod tests {
         });
 
         let client = HttpClient::cloud(&format!("http://{addr}/cloud")).unwrap();
-        let exp = client.register_bootstrap(&key, &"aa".repeat(32), &"bb".repeat(32)).await.unwrap();
+        let exp = client.register_bootstrap(&identity, [0xaa; 32], "secret").await.unwrap();
         assert_eq!(exp, 1_750_000_600);
         server.await.unwrap();
     }

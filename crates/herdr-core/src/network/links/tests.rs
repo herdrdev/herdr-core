@@ -1,83 +1,114 @@
-use super::super::chain::{ChainEntry, Op, RelayEndpoint, Scope, sign_join_pop};
+use super::super::chain::{Identity, Op, Scope};
 use super::super::net::NET_SYNC_ALPN;
-use super::super::store::{LOCAL_NETWORK_VERSION, LocalNetwork, NetworkMode};
+use super::super::testing::{self, Chain, TestCore, add_op, addr, endpoint, relay};
 use super::*;
-use iroh::SecretKey;
-use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-fn test_state(
-    founder: &SecretKey,
-    peer: &SecretKey,
-    inbound: Scope,
-    outbound: Scope,
-    expires_at: Option<u64>,
-) -> (LocalNetwork, NetworkState) {
-    let genesis = ChainEntry::sign_genesis(
-        &Op::Genesis {
-            version: 1,
-            created_at: 1_700_000_000,
-            founding_admin: founder.public(),
-            relays: vec![RelayEndpoint { url: "https://relay.example".into(), qad_port: None, ca_sha256: None }],
-            recovery_pubkey: None,
-            salt: [9u8; 32],
-        },
+fn test_state(founder: &Identity, peer: &Identity, scope: Scope, expires_at: Option<u64>) -> NetworkState {
+    let mut chain = Chain::new(founder);
+    chain.push(
         founder,
-    )
-    .unwrap();
-    let s0 = NetworkState::from_genesis(&genesis).unwrap();
-    let add = ChainEntry::sign_next(
-        s0.network_id,
-        1,
-        s0.head_hash,
         &Op::AddMember {
-            key: peer.public(),
+            key: peer.key(),
+            pq_key: peer.public().pq_key.clone(),
             core_id: None,
             admin: false,
-            inbound,
-            outbound,
+            inbound: scope.clone(),
+            outbound: scope,
             expires_at,
-            pop_signature: sign_join_pop(s0.network_id, peer),
         },
-        founder,
-    )
-    .unwrap();
-    let s1 = s0.apply_entry(&add).unwrap();
-    let local = LocalNetwork {
-        version: LOCAL_NETWORK_VERSION,
-        key: founder.to_bytes(),
-        network_id: s1.network_id,
-        mode: NetworkMode::SelfHosted { mirror_url: "https://relay.example".into(), ca_sha256: None },
-        entries: vec![genesis, add],
-        seen_removed: BTreeSet::new(),
-        blocked: BTreeSet::new(),
-        hidden: BTreeSet::new(),
-        names: BTreeMap::new(),
-        ticket: None,
-        relay_cut: false,
-        equivocation: None,
-        self_name: Some("founder".into()),
+    );
+    chain.state
+}
+
+/// Accepts two peers the way the accept loop does.
+fn serve_two(network: &Arc<Network>, core: &Arc<Core>) -> tokio::task::JoinHandle<()> {
+    let (network, core) = (network.clone(), core.clone());
+    tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let conn = testing::accept(&network.endpoint).await;
+            let conn = network.share(&core, &conn, false).await.unwrap().unwrap();
+            tasks.spawn(network.clone().serve_shared(core.clone(), conn));
+        }
+        while tasks.join_next().await.is_some() {}
+    })
+}
+
+/// `conn` as its owner sees it once `peer` has proved itself.
+fn verified(conn: &Connection, other_end: &Connection, peer: &Identity) -> VerifiedConn {
+    let purpose = Purpose::SharedCore;
+    let proof = Handshake::new(other_end, peer.key(), [0; 32], purpose).unwrap().prove(peer);
+    let own_key = other_end.remote_id();
+    Handshake::new(conn, own_key, [0; 32], purpose).unwrap().verify(peer.public(), &proof).unwrap()
+}
+
+/// Dials and proves itself the way another implementation of the protocol would.
+async fn dial_shared(from: &iroh::Endpoint, identity: &Identity, to: &Network) -> Connection {
+    let conn = from.connect(addr(&to.endpoint), SHARED_CORE_ALPN).await.unwrap();
+    let handshake = Handshake::new(&conn, identity.key(), to.network_id, Purpose::SharedCore).unwrap();
+    let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+    tx.write_all(&[[1; 32].as_slice(), &handshake.prove(identity).to_bytes()].concat()).await.unwrap();
+    tx.finish().unwrap();
+    let reply = rx.read_to_end(32 + HybridSignature::LEN).await.unwrap();
+    let proof = HybridSignature::from_bytes(reply[32..].try_into().unwrap());
+    handshake.verify(to.identity.public(), &proof).unwrap();
+    conn
+}
+
+/// An HTTP server that gives every request the same answer.
+async fn http_stub(body: &str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut raw = Vec::new();
+            let complete = |raw: &[u8]| {
+                let text = String::from_utf8_lossy(raw).to_ascii_lowercase();
+                let (head, body) = text.split_once("\r\n\r\n")?;
+                let len = head.lines().find_map(|line| line.strip_prefix("content-length:"));
+                (body.len() >= len.map_or(0, |len| len.trim().parse().unwrap())).then_some(())
+            };
+            while complete(&raw).is_none() {
+                assert_ne!(socket.read_buf(&mut raw).await.unwrap(), 0);
+            }
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    url
+}
+
+/// A relay that takes any invite registration.
+async fn bootstrap_relay() -> chain::RelayEndpoint {
+    let answer = serde_json::json!({ "expires_at": chain::clock() + 600 });
+    relay(http_stub(&answer.to_string()).await)
+}
+
+#[tokio::test]
+async fn an_invite_waits_for_a_relay_move_and_then_uses_the_new_relay() {
+    let host = Identity::generate();
+    let mut chain = Chain::new(&host);
+    let new_relay = bootstrap_relay().await;
+    chain.push(&host, &Op::SetRelays { relays: vec![new_relay.clone()] });
+    // `mode` still names the old relay, as it does until a move is finished.
+    let network = chain.network(&host).await;
+    let invite = || {
+        let ttl = Some("1h".into());
+        let params =
+            crate::api::NetworkInviteCreateParams { ttl, admin: None, inbound: None, outbound: None, hidden: false };
+        network.create_invite_rpc(params, None)
     };
-    (local, s1)
-}
 
-async fn loopback_endpoint_with_key(key: SecretKey, alpn: &'static [u8]) -> iroh::Endpoint {
-    iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .secret_key(key)
-        .alpns(vec![alpn.to_vec()])
-        .relay_mode(iroh::RelayMode::Disabled)
-        .clear_address_lookup()
-        .clear_ip_transports()
-        .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .unwrap()
-        .bind()
-        .await
-        .unwrap()
-}
+    network.relay_migrating.store(true, Ordering::Release);
+    let refused = invite().await.err().unwrap();
+    assert_eq!((refused.kind.as_str(), refused.hint.as_str()), ("unavailable", "try again shortly"));
+    assert!(network.list_invites(None).is_empty());
 
-async fn loopback_endpoint(alpn: &'static [u8]) -> iroh::Endpoint {
-    loopback_endpoint_with_key(SecretKey::generate(), alpn).await
+    network.relay_migrating.store(false, Ordering::Release);
+    let created = chain::Invite::decode(&invite().await.unwrap().token).unwrap();
+    assert_eq!(created.mode, chain::InviteMode::SelfHosted { relay: new_relay });
 }
 
 #[test]
@@ -104,35 +135,35 @@ fn pair_policy_requires_cut_on_narrowing_expiry_and_incoming_toggle() {
 
 #[test]
 fn allowed_and_can_sync_enforce_scope_block_removed_and_expiry() {
-    let founder = SecretKey::generate();
-    let peer = SecretKey::generate();
-    let (_, state) = test_state(&founder, &peer, Scope::Nobody, Scope::Nobody, None);
+    let founder = Identity::generate();
+    let peer = Identity::generate();
+    let state = test_state(&founder, &peer, Scope::Nobody, None);
     let mut blocked = BTreeSet::new();
     let mut seen_removed = BTreeSet::new();
 
     // Scope::Nobody denies terminal access in both directions, while sync remains allowed.
-    assert!(!allowed(&state, &blocked, &seen_removed, founder.public(), peer.public(), true));
-    assert!(!allowed(&state, &blocked, &seen_removed, founder.public(), peer.public(), false));
-    assert!(can_sync(&state, &blocked, &seen_removed, founder.public(), peer.public()));
+    assert!(!allowed(&state, &blocked, &seen_removed, founder.key(), peer.key(), true));
+    assert!(!allowed(&state, &blocked, &seen_removed, founder.key(), peer.key(), false));
+    assert!(can_sync(&state, &blocked, &seen_removed, founder.key(), peer.key()));
 
     // Local block disables both terminal access and sync.
-    let (_, open) = test_state(&founder, &peer, Scope::Everyone, Scope::Everyone, None);
-    assert!(allowed(&open, &blocked, &seen_removed, founder.public(), peer.public(), true));
-    blocked.insert(peer.public());
-    assert!(!allowed(&open, &blocked, &seen_removed, founder.public(), peer.public(), true));
-    assert!(!can_sync(&open, &blocked, &seen_removed, founder.public(), peer.public()));
+    let open = test_state(&founder, &peer, Scope::Everyone, None);
+    assert!(allowed(&open, &blocked, &seen_removed, founder.key(), peer.key(), true));
+    blocked.insert(peer.key());
+    assert!(!allowed(&open, &blocked, &seen_removed, founder.key(), peer.key(), true));
+    assert!(!can_sync(&open, &blocked, &seen_removed, founder.key(), peer.key()));
 
     // Seen-removed disables both terminal access and sync.
     blocked.clear();
-    seen_removed.insert(peer.public());
-    assert!(!allowed(&open, &blocked, &seen_removed, founder.public(), peer.public(), true));
-    assert!(!can_sync(&open, &blocked, &seen_removed, founder.public(), peer.public()));
+    seen_removed.insert(peer.key());
+    assert!(!allowed(&open, &blocked, &seen_removed, founder.key(), peer.key(), true));
+    assert!(!can_sync(&open, &blocked, &seen_removed, founder.key(), peer.key()));
 
     // Expired member fails both allowed and can_sync.
     seen_removed.clear();
-    let (_, expired) = test_state(&founder, &peer, Scope::Everyone, Scope::Everyone, Some(1));
-    assert!(!allowed(&expired, &blocked, &seen_removed, founder.public(), peer.public(), true));
-    assert!(!can_sync(&expired, &blocked, &seen_removed, founder.public(), peer.public()));
+    let expired = test_state(&founder, &peer, Scope::Everyone, Some(1));
+    assert!(!allowed(&expired, &blocked, &seen_removed, founder.key(), peer.key(), true));
+    assert!(!can_sync(&expired, &blocked, &seen_removed, founder.key(), peer.key()));
 }
 
 #[tokio::test]
@@ -173,80 +204,24 @@ async fn closed_future_fires_on_ended_conn_closed_and_expiry() {
 
 #[tokio::test]
 async fn cut_lines_closes_lines_shared_and_sync_conns_on_policy_and_block() {
-    let ep_a = loopback_endpoint(SHARED_CORE_ALPN).await;
-    ep_a.set_alpns(vec![SHARED_CORE_ALPN.to_vec(), NET_SYNC_ALPN.to_vec()]);
-    let ep_b = loopback_endpoint(SHARED_CORE_ALPN).await;
-    ep_b.set_alpns(vec![SHARED_CORE_ALPN.to_vec(), NET_SYNC_ALPN.to_vec()]);
-
-    let b_accept = ep_b.clone();
-    let acceptor = tokio::spawn(async move {
-        let mut conns = Vec::new();
-        for _ in 0..3 {
-            let Some(inc) = b_accept.accept().await else { break };
-            conns.push(inc.await.unwrap());
-        }
-        conns
-    });
-    let b_addr = EndpointAddr::new(ep_b.id()).with_ip_addr(ep_b.bound_sockets()[0]);
-    let shared = ep_a.connect(b_addr.clone(), SHARED_CORE_ALPN).await.unwrap();
-    let sync1 = ep_a.connect(b_addr.clone(), NET_SYNC_ALPN).await.unwrap();
-    let sync2 = ep_a.connect(b_addr, NET_SYNC_ALPN).await.unwrap();
-
-    // Build state where both endpoints are live members with Everyone scopes.
-    let founder = SecretKey::generate();
-    let genesis = ChainEntry::sign_genesis(
-        &Op::Genesis {
-            version: 1,
-            created_at: 1_700_000_000,
-            founding_admin: founder.public(),
-            relays: vec![RelayEndpoint { url: "https://relay.example".into(), qad_port: None, ca_sha256: None }],
-            recovery_pubkey: None,
-            salt: [3u8; 32],
-        },
-        &founder,
-    )
-    .unwrap();
-    let mut state = NetworkState::from_genesis(&genesis).unwrap();
-    for id in [ep_a.id(), ep_b.id()] {
-        state.members.insert(
-            id,
-            chain::Member {
-                key: id,
-                core_id: None,
-                admin: false,
-                policy: chain::Policy { inbound: Scope::Everyone, outbound: Scope::Everyone, expires_at: None },
-            },
-        );
+    let (founder, a, b) = (Identity::generate(), Identity::generate(), Identity::generate());
+    let mut chain = Chain::new(&founder);
+    chain.push(&founder, &add_op(a.public(), false)).push(&founder, &add_op(b.public(), false));
+    let (ep_a, ep_b) = (endpoint(&a).await, endpoint(&b).await);
+    let mut other_ends = Vec::new();
+    let mut conns = Vec::new();
+    for alpn in [SHARED_CORE_ALPN, NET_SYNC_ALPN, NET_SYNC_ALPN] {
+        let (conn, other_end) = testing::connect(&ep_a, &ep_b, alpn).await;
+        conns.push(verified(&conn, &other_end, &b));
+        other_ends.push(other_end);
     }
-    let local = LocalNetwork {
-        version: LOCAL_NETWORK_VERSION,
-        key: founder.to_bytes(),
-        network_id: state.network_id,
-        mode: NetworkMode::SelfHosted { mirror_url: "https://relay.example".into(), ca_sha256: None },
-        entries: vec![genesis],
-        seen_removed: BTreeSet::new(),
-        blocked: BTreeSet::new(),
-        hidden: BTreeSet::new(),
-        names: BTreeMap::new(),
-        ticket: None,
-        relay_cut: false,
-        equivocation: None,
-        self_name: None,
-    };
+    let [shared, sync1, sync2] = conns.try_into().unwrap();
+
     let ended = Arc::new(watch::channel(false).0);
-    let policy = pair_policy(&state, &local.blocked, &local.seen_removed, ep_a.id(), ep_b.id());
-    let mut view = View {
-        local,
-        state,
-        hints: BTreeMap::new(),
-        peer_relays: BTreeMap::new(),
-        peer_cores: BTreeMap::new(),
-        lines: vec![Line { conn: shared.weak_handle(), outgoing: true, policy, ended: Arc::downgrade(&ended) }],
-        shared: BTreeMap::new(),
-        sync_conns: BTreeMap::from([(ep_b.id(), vec![sync1.weak_handle(), sync2.weak_handle()])]),
-        peer_wake: BTreeMap::new(),
-        next_shared_id: 0,
-    };
+    let mut view = chain.view(&a);
+    let policy = pair_policy(&view.state, &view.local.blocked, &view.local.seen_removed, ep_a.id(), ep_b.id());
+    view.lines.push(Line { conn: shared.downgrade(), outgoing: true, policy, ended: Arc::downgrade(&ended) });
+    view.sync_conns.insert(ep_b.id(), vec![sync1.downgrade(), sync2.downgrade()]);
     insert_shared(&mut view, ep_a.id(), ep_b.id(), &shared, [1u8; 32]);
 
     // Narrowing terminal scope cuts `lines` and `shared`, while keeping `sync_conns` alive.
@@ -267,7 +242,6 @@ async fn cut_lines_closes_lines_shared_and_sync_conns_on_policy_and_block() {
     assert!(sync2.close_reason().is_some(), "blocking must cut second sync connection");
     assert!(view.sync_conns.is_empty());
 
-    let _ = acceptor.await;
     ep_a.close().await;
     ep_b.close().await;
 }
@@ -276,110 +250,24 @@ async fn cut_lines_closes_lines_shared_and_sync_conns_on_policy_and_block() {
 async fn remote_invite_rpc_allows_live_admin_and_denies_non_admin_and_demoted() {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let host_key = SecretKey::generate();
-    let host_ep = loopback_endpoint_with_key(host_key.clone(), SHARED_CORE_ALPN).await;
-    let admin_ep = loopback_endpoint(SHARED_CORE_ALPN).await;
-    let guest_ep = loopback_endpoint(SHARED_CORE_ALPN).await;
-    let (admin_id, guest_id) = (admin_ep.id(), guest_ep.id());
-
-    let genesis = ChainEntry::sign_genesis(
-        &Op::Genesis {
-            version: 1,
-            created_at: 1_700_000_000,
-            founding_admin: host_key.public(),
-            relays: vec![RelayEndpoint {
-                url: "https://relay.example".into(),
-                qad_port: None,
-                ca_sha256: Some("aa".repeat(32)),
-            }],
-            recovery_pubkey: None,
-            salt: [9u8; 32],
-        },
-        &host_key,
-    )
-    .unwrap();
-    let mut state = NetworkState::from_genesis(&genesis).unwrap();
-    for (id, admin) in [(admin_id, true), (guest_id, false)] {
-        state.members.insert(
-            id,
-            chain::Member {
-                key: id,
-                core_id: None,
-                admin,
-                policy: chain::Policy { inbound: Scope::Everyone, outbound: Scope::Everyone, expires_at: None },
-            },
-        );
-    }
-    let local = LocalNetwork {
-        version: LOCAL_NETWORK_VERSION,
-        key: host_key.to_bytes(),
-        network_id: state.network_id,
-        mode: NetworkMode::SelfHosted { mirror_url: "https://relay.example".into(), ca_sha256: Some("aa".repeat(32)) },
-        entries: vec![genesis],
-        seen_removed: BTreeSet::new(),
-        blocked: BTreeSet::new(),
-        hidden: BTreeSet::new(),
-        names: BTreeMap::new(),
-        ticket: None,
-        relay_cut: false,
-        equivocation: None,
-        self_name: Some("desktop".into()),
-    };
-
-    let tmp = crate::test_tmp().join(format!("hc-remote-invite-{}", crate::platform::random_hex()));
-    std::fs::create_dir_all(&tmp).unwrap();
-    let paths = crate::paths::Paths {
-        socket: tmp.join("s.sock"),
-        holder_socket: tmp.join("h.sock"),
-        state: tmp.join("state"),
-        config: tmp.join("config"),
-    };
-    let core = Core::start(paths, crate::api::CoreInfo { id: "1".repeat(32), name: "desktop".into() }).unwrap();
-    let network = Arc::new(Network {
-        network_id: local.network_id,
-        secret_key: host_key,
-        endpoint: host_ep.clone(),
-        view: std::sync::Mutex::new(View {
-            local,
-            state,
-            hints: BTreeMap::new(),
-            peer_relays: BTreeMap::new(),
-            peer_cores: BTreeMap::new(),
-            lines: Vec::new(),
-            shared: BTreeMap::new(),
-            sync_conns: BTreeMap::new(),
-            peer_wake: BTreeMap::new(),
-            next_shared_id: 0,
-        }),
-        invites: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
-        writer_lock: tokio::sync::Mutex::new(()),
-        link_changed: tokio::sync::Notify::new(),
-        poll_now: tokio::sync::Notify::new(),
-        sync_state: std::sync::Mutex::new(crate::network::SyncState::Connected),
-        relay_migrating: std::sync::atomic::AtomicBool::new(false),
-        instance: [7u8; 32],
-    });
+    let (host, admin, guest) = (Identity::generate(), Identity::generate(), Identity::generate());
+    let (admin_id, guest_id) = (admin.key(), guest.key());
+    let mut chain = Chain::new(&host);
+    chain.push(&host, &add_op(admin.public(), true)).push(&host, &add_op(guest.public(), false));
+    chain.push(&host, &Op::SetRelays { relays: vec![bootstrap_relay().await] });
+    let core = TestCore::start("desktop");
+    let network = chain.network(&host).await;
     *core.network.lock().unwrap() = Some(network.clone());
+    let server_task = serve_two(&network, &core);
+    let (admin_ep, guest_ep) = (endpoint(&admin).await, endpoint(&guest).await);
+    let admin_conn = dial_shared(&admin_ep, &admin, &network).await;
+    let guest_conn = dial_shared(&guest_ep, &guest, &network).await;
 
-    let serve_ep = host_ep.clone();
-    let serve_core = core.clone();
-    let serve_net = network.clone();
-    let server_task = tokio::spawn(async move {
-        let mut tasks = tokio::task::JoinSet::new();
-        for _ in 0..2 {
-            let conn = serve_ep.accept().await.unwrap().await.unwrap();
-            tasks.spawn(serve_net.clone().serve_shared(serve_core.clone(), conn));
-        }
-        while tasks.join_next().await.is_some() {}
-    });
-
-    let host_addr = EndpointAddr::new(host_ep.id()).with_ip_addr(host_ep.bound_sockets()[0]);
     async fn open_rpc(
-        ep: &iroh::Endpoint,
-        host_addr: EndpointAddr,
-    ) -> (iroh::endpoint::Connection, iroh::endpoint::SendStream, BufReader<iroh::endpoint::RecvStream>) {
-        let conn = ep.connect(host_addr, SHARED_CORE_ALPN).await.unwrap();
-        let hello = serde_json::json!({"jsonrpc":"2.0","id":0,"method":"hello","params":{"framed":true,"core":{"id":ep.id().to_string(),"name":"test"}}});
+        conn: &iroh::endpoint::Connection,
+        own_key: EndpointId,
+    ) -> (iroh::endpoint::SendStream, BufReader<iroh::endpoint::RecvStream>) {
+        let hello = serde_json::json!({"jsonrpc":"2.0","id":0,"method":"hello","params":{"framed":true,"core":{"id":own_key.to_string(),"name":"test"}}});
         let (mut late, mut old) = conn.open_bi().await.unwrap();
         late.write_all(hello.to_string().as_bytes()).await.unwrap();
         let (mut tx, rx) = conn.open_bi().await.unwrap();
@@ -402,7 +290,7 @@ async fn remote_invite_rpc_allows_live_admin_and_denies_non_admin_and_demoted() 
         denied_reader.read_line(&mut denied_line).await.unwrap();
         let denied_json: serde_json::Value = serde_json::from_str(&denied_line).unwrap();
         assert_eq!(denied_json["error"]["data"]["kind"], "unavailable");
-        (conn, tx, reader)
+        (tx, reader)
     }
     async fn rpc_call(
         tx: &mut iroh::endpoint::SendStream,
@@ -417,8 +305,8 @@ async fn remote_invite_rpc_allows_live_admin_and_denies_non_admin_and_demoted() 
         serde_json::from_slice::<serde_json::Value>(&payload).unwrap()
     }
 
-    let (admin_conn, mut admin_tx, mut admin_rx) = open_rpc(&admin_ep, host_addr.clone()).await;
-    let (guest_conn, mut guest_tx, mut guest_rx) = open_rpc(&guest_ep, host_addr).await;
+    let (mut admin_tx, mut admin_rx) = open_rpc(&admin_conn, admin_id).await;
+    let (mut guest_tx, mut guest_rx) = open_rpc(&guest_conn, guest_id).await;
 
     // 1. Live admin peer can create and cancel its own invites, but cannot cancel host-local invites.
     let host_local = network
@@ -439,10 +327,10 @@ async fn remote_invite_rpc_allows_live_admin_and_denies_non_admin_and_demoted() 
         &mut admin_rx,
         1,
         "network.invite.create",
-        serde_json::json!({"admin": false, "outbound": host_ep.id().to_string(), "ttl": "1h"}),
+        serde_json::json!({"admin": false, "outbound": host.key().to_string(), "ttl": "1h"}),
     )
     .await;
-    assert!(created["result"]["token"].as_str().unwrap().starts_with("herdr-invite/2:"));
+    assert!(created["result"]["token"].as_str().unwrap().starts_with("herdr-invite/1:"));
     let created_id = created["result"]["id"].as_str().unwrap();
     assert_eq!(network.list_invites(None).len(), 2);
 
@@ -488,15 +376,16 @@ async fn remote_invite_rpc_allows_live_admin_and_denies_non_admin_and_demoted() 
         rpc_call(&mut admin_tx, &mut admin_rx, 8, "network.invite.create", serde_json::json!({"admin": true})).await;
     let invite2_id = created2["result"]["id"].as_str().unwrap();
     let decoded = chain::Invite::decode(created2["result"]["token"].as_str().unwrap()).unwrap();
-    let joiner = SecretKey::generate();
-    let pop = sign_join_pop(network.network_id, &joiner);
+    let joiner = Identity::generate();
+    let joiner_ep = endpoint(&joiner).await;
+    let (joiner_end, conn) = testing::connect(&joiner_ep, &guest_ep, SHARED_CORE_ALPN).await;
+    let conn = verified(&conn, &joiner_end, &joiner);
 
     network.lock_view().state.members.get_mut(&admin_id).unwrap().admin = false;
     let redeem_err = network
-        .handle_join_request(&core, joiner.public(), decoded.join_token, None, None, pop)
+        .admit_join(&core, &conn, decoded.join_token, None, None)
         .await
-        .err()
-        .expect("demoted admin invite must be rejected");
+        .expect_err("demoted admin invite must be rejected");
     assert!(redeem_err.contains("no longer an active admin"), "unexpected err: {redeem_err}");
     assert!(!network.list_invites(None).iter().any(|i| i.id == invite2_id));
 
@@ -507,10 +396,9 @@ async fn remote_invite_rpc_allows_live_admin_and_denies_non_admin_and_demoted() 
     admin_conn.close(0u32.into(), b"done");
     guest_conn.close(0u32.into(), b"done");
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
-    admin_ep.close().await;
-    guest_ep.close().await;
-    host_ep.close().await;
-    let _ = std::fs::remove_dir_all(&tmp);
+    for ep in [&admin_ep, &guest_ep, &joiner_ep, &network.endpoint] {
+        ep.close().await;
+    }
 }
 
 #[tokio::test]
@@ -523,83 +411,13 @@ async fn client_only_network_member_connects_and_keeps_line_after_stream_attempt
         r#"{"jsonrpc":"2.0","id":0,"method":"hello","params":{"framed":true}}"#,
     ];
 
-    let host_key = SecretKey::generate();
-    let host_ep = loopback_endpoint_with_key(host_key.clone(), SHARED_CORE_ALPN).await;
-    let phone_ep = loopback_endpoint(SHARED_CORE_ALPN).await;
-    let core_ep = loopback_endpoint(SHARED_CORE_ALPN).await;
-    let (phone_id, core_id) = (phone_ep.id(), core_ep.id());
-
-    let genesis = ChainEntry::sign_genesis(
-        &Op::Genesis {
-            version: 1,
-            created_at: 1_700_000_000,
-            founding_admin: host_key.public(),
-            relays: vec![RelayEndpoint {
-                url: "https://relay.example".into(),
-                qad_port: None,
-                ca_sha256: Some("aa".repeat(32)),
-            }],
-            recovery_pubkey: None,
-            salt: [11u8; 32],
-        },
-        &host_key,
-    )
-    .unwrap();
-    let mut state = NetworkState::from_genesis(&genesis).unwrap();
-    let everyone = chain::Policy { inbound: Scope::Everyone, outbound: Scope::Everyone, expires_at: None };
-    for id in [phone_id, core_id] {
-        state.members.insert(id, chain::Member { key: id, core_id: None, admin: false, policy: everyone.clone() });
-    }
-
-    let local = LocalNetwork {
-        version: LOCAL_NETWORK_VERSION,
-        key: host_key.to_bytes(),
-        network_id: state.network_id,
-        mode: NetworkMode::SelfHosted { mirror_url: "https://relay.example".into(), ca_sha256: Some("aa".repeat(32)) },
-        entries: vec![genesis],
-        seen_removed: BTreeSet::new(),
-        blocked: BTreeSet::new(),
-        hidden: BTreeSet::new(),
-        names: BTreeMap::from([(phone_id, "iphone".into()), (core_id, "laptop".into())]),
-        ticket: None,
-        relay_cut: false,
-        equivocation: None,
-        self_name: Some("desktop".into()),
-    };
-
-    let tmp = crate::test_tmp().join(format!("hc-client-only-{}", crate::platform::random_hex()));
-    std::fs::create_dir_all(&tmp).unwrap();
-    let paths = crate::paths::Paths {
-        socket: tmp.join("s.sock"),
-        holder_socket: tmp.join("h.sock"),
-        state: tmp.join("state"),
-        config: tmp.join("config"),
-    };
-    let core = Core::start(paths, crate::api::CoreInfo { id: "1".repeat(32), name: "desktop".into() }).unwrap();
-    let network = Arc::new(Network {
-        network_id: local.network_id,
-        secret_key: host_key,
-        endpoint: host_ep.clone(),
-        view: std::sync::Mutex::new(View {
-            local,
-            state,
-            hints: BTreeMap::new(),
-            peer_relays: BTreeMap::new(),
-            peer_cores: BTreeMap::from([(core_id, crate::api::CoreInfo { id: "2".repeat(32), name: "laptop".into() })]),
-            lines: Vec::new(),
-            shared: BTreeMap::new(),
-            sync_conns: BTreeMap::new(),
-            peer_wake: BTreeMap::new(),
-            next_shared_id: 0,
-        }),
-        invites: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
-        writer_lock: tokio::sync::Mutex::new(()),
-        link_changed: tokio::sync::Notify::new(),
-        poll_now: tokio::sync::Notify::new(),
-        sync_state: std::sync::Mutex::new(crate::network::SyncState::Connected),
-        relay_migrating: std::sync::atomic::AtomicBool::new(false),
-        instance: [8u8; 32],
-    });
+    let (host, phone, laptop) = (Identity::generate(), Identity::generate(), Identity::generate());
+    let mut chain = Chain::new(&host);
+    chain.push(&host, &add_op(phone.public(), false)).push(&host, &add_op(laptop.public(), false));
+    let core = TestCore::start("desktop");
+    let network = chain.network(&host).await;
+    let laptop_core = crate::api::CoreInfo { id: "2".repeat(32), name: "laptop".into() };
+    network.lock_view().peer_cores.insert(laptop.key(), laptop_core);
     *core.network.lock().unwrap() = Some(network.clone());
 
     // Client-only network connections have no peer_id and must not spoof callers.
@@ -607,23 +425,12 @@ async fn client_only_network_member_connects_and_keeps_line_after_stream_attempt
     let scrubbed = crate::remote::from_peer(&core, Some(&client_conn), serde_json::json!({"caller": "t1"}));
     assert!(scrubbed["caller"].is_null());
 
-    let serve_ep = host_ep.clone();
-    let serve_core = core.clone();
-    let serve_net = network.clone();
-    let server_task = tokio::spawn(async move {
-        let mut tasks = tokio::task::JoinSet::new();
-        for _ in 0..2 {
-            let conn = serve_ep.accept().await.unwrap().await.unwrap();
-            tasks.spawn(serve_net.clone().serve_shared(serve_core.clone(), conn));
-        }
-        while tasks.join_next().await.is_some() {}
-    });
-
-    let host_addr = EndpointAddr::new(host_ep.id()).with_ip_addr(host_ep.bound_sockets()[0]);
+    let server_task = serve_two(&network, &core);
+    let (phone_ep, laptop_ep) = (endpoint(&phone).await, endpoint(&laptop).await);
 
     // 1. Client-only member (like herdr-mobile) connects with each shipped hello, runs RPCs,
     // gets a structured error on stream attempts, and keeps its control line alive.
-    let phone_conn = phone_ep.connect(host_addr.clone(), SHARED_CORE_ALPN).await.unwrap();
+    let phone_conn = dial_shared(&phone_ep, &phone, &network).await;
     for raw_hello in SHIPPED_CLIENT_HELLOS {
         let (mut tx, rx) = phone_conn.open_bi().await.unwrap();
         tx.write_all(format!("{raw_hello}\n").as_bytes()).await.unwrap();
@@ -659,7 +466,7 @@ async fn client_only_network_member_connects_and_keeps_line_after_stream_attempt
     }
 
     // 2. A member whose core identity is already bound in memory cannot omit `core`.
-    let core_conn = core_ep.connect(host_addr, SHARED_CORE_ALPN).await.unwrap();
+    let core_conn = dial_shared(&laptop_ep, &laptop, &network).await;
     let (mut tx, mut rx) = core_conn.open_bi().await.unwrap();
     tx.write_all(format!("{}\n", SHIPPED_CLIENT_HELLOS[0]).as_bytes()).await.unwrap();
     assert!(!matches!(rx.read(&mut [0]).await, Ok(Some(_))));
@@ -667,8 +474,7 @@ async fn client_only_network_member_connects_and_keeps_line_after_stream_attempt
     phone_conn.close(0u32.into(), b"done");
     core_conn.close(0u32.into(), b"done");
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
-    phone_ep.close().await;
-    core_ep.close().await;
-    host_ep.close().await;
-    let _ = std::fs::remove_dir_all(&tmp);
+    for ep in [&phone_ep, &laptop_ep, &network.endpoint] {
+        ep.close().await;
+    }
 }

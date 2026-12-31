@@ -20,6 +20,8 @@ pub struct NetworkLoginStartParams {
 pub struct NetworkLoginStartResult {
     pub url: String,
     pub user_code: String,
+    /// This device's own fingerprint, to compare with the one the browser shows.
+    pub fingerprint: String,
     pub expires_in_secs: u64,
 }
 
@@ -89,6 +91,7 @@ impl LoginFlow {
         let result = NetworkLoginStartResult {
             url: login.start.url.clone(),
             user_code: login.start.user_code.clone(),
+            fingerprint: login.fingerprint(),
             expires_in_secs: login.start.expires_in,
         };
         attempt.login = Some(login);

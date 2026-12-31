@@ -15,6 +15,9 @@ mod rpc;
 pub(crate) mod store;
 mod supervisor;
 pub(crate) mod sync;
+#[cfg(test)]
+mod testing;
+mod verified;
 
 pub(crate) use join::join_network;
 pub(crate) use links::Peer;
@@ -30,7 +33,7 @@ pub use sync::PendingInviteSummary;
 use crate::machines::{Dialed, Machine};
 use crate::rpc::RpcError;
 use crate::runtime::Core;
-use iroh::{Endpoint, EndpointId, SecretKey, Watcher};
+use iroh::{Endpoint, EndpointId, Watcher};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -43,7 +46,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 pub(crate) const TARGET: &str = "net:";
 pub(crate) const FEATURE: &str = "network";
-pub(crate) const DEFAULT_CLOUD_URL: &str = "https://cloud.herdr.dev";
+pub(crate) use chain::DEFAULT_CLOUD_URL;
 pub(crate) const DEFAULT_PUBLIC_RELAYS: &[&str] = &["https://relay-eu1.herdr.dev", "https://relay-us1.herdr.dev"];
 
 const REMOVED_MSG: &str = "network membership removed";
@@ -110,7 +113,7 @@ struct View {
     peer_cores: BTreeMap<EndpointId, crate::api::CoreInfo>,
     lines: Vec<links::Line>,
     shared: BTreeMap<EndpointId, links::Shared>,
-    sync_conns: BTreeMap<EndpointId, Vec<iroh::endpoint::WeakConnectionHandle>>,
+    sync_conns: BTreeMap<EndpointId, Vec<verified::WeakVerifiedConn>>,
     peer_wake: BTreeMap<EndpointId, u64>,
     next_shared_id: u64,
 }
@@ -139,7 +142,7 @@ impl View {
 
 pub(crate) struct Network {
     network_id: [u8; 32],
-    secret_key: SecretKey,
+    identity: chain::Identity,
     endpoint: Endpoint,
     view: Mutex<View>,
     invites: Arc<Mutex<BTreeMap<String, sync::PendingInvite>>>,
@@ -339,12 +342,6 @@ pub(crate) fn was_removed(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::PermissionDenied && err.to_string() == REMOVED_MSG
 }
 
-fn random_bytes<const N: usize>() -> [u8; N] {
-    let mut out = [0u8; N];
-    aws_lc_rs::rand::fill(&mut out).expect("system CSPRNG");
-    out
-}
-
 pub(super) fn parse_scope(
     raw: &str,
     local: &store::LocalNetwork,
@@ -424,7 +421,7 @@ pub(super) fn member_views(
         .values()
         .map(|m| NetworkMemberView {
             key: m.key.to_string(),
-            fingerprint: chain::fingerprint(m.key),
+            fingerprint: m.identity().pair_id().fingerprint(),
             name: local.display_name_for(state, m.key),
             admin: m.admin,
             is_self: m.key == own_key,
@@ -451,10 +448,6 @@ impl Network {
 
     pub(crate) fn id(&self) -> [u8; 32] {
         self.network_id
-    }
-
-    pub(crate) fn id_hex(&self) -> String {
-        chain::hex_encode(&self.network_id)
     }
 
     pub(crate) fn own_key(&self) -> EndpointId {
@@ -756,22 +749,20 @@ pub(super) fn hosted_qad_port(url: &str) -> Option<u16> {
     (port != 0).then_some(port)
 }
 
+pub(super) fn hosted_relay_endpoints(relays: &[String]) -> Vec<chain::RelayEndpoint> {
+    let endpoint =
+        |url: &str| chain::RelayEndpoint { url: url.into(), qad_port: hosted_qad_port(url), ca_sha256: None };
+    if relays.is_empty() {
+        DEFAULT_PUBLIC_RELAYS.iter().map(|url| endpoint(url)).collect()
+    } else {
+        relays.iter().map(|url| endpoint(url)).collect()
+    }
+}
+
 pub(super) fn relay_endpoints_for(mode: &store::NetworkMode, state: &chain::NetworkState) -> Vec<chain::RelayEndpoint> {
     match mode {
         // Hosted mode strictly uses cloud-supplied relay inventory, never chain SetRelays.
-        store::NetworkMode::Hosted { relays, .. } => {
-            let urls: Vec<String> = if relays.is_empty() {
-                DEFAULT_PUBLIC_RELAYS.iter().map(|s| (*s).into()).collect()
-            } else {
-                relays.clone()
-            };
-            urls.into_iter()
-                .map(|url| {
-                    let qad_port = hosted_qad_port(&url);
-                    chain::RelayEndpoint { url, qad_port, ca_sha256: None }
-                })
-                .collect()
-        }
+        store::NetworkMode::Hosted { relays, .. } => hosted_relay_endpoints(relays),
         store::NetworkMode::SelfHosted { .. } => state.relays.clone(),
     }
 }
@@ -802,7 +793,7 @@ mod tests {
 
     #[test]
     fn target_and_removed_helpers() {
-        let key = SecretKey::generate().public();
+        let key = iroh::SecretKey::generate().public();
         assert!(is_target(&format!("{TARGET}{key}")));
         assert!(!is_target(&format!("home:{key}")));
         assert!(!is_target("net:not-a-key"));
@@ -812,7 +803,7 @@ mod tests {
 
     #[test]
     fn disambiguate_machine_name_handles_collisions() {
-        let key = SecretKey::generate().public();
+        let key = iroh::SecretKey::generate().public();
         let hex = key.to_string();
         let taken = BTreeSet::from(["sshbox".to_string(), "both".to_string(), format!("both~{}", &hex[..4])]);
 
@@ -826,18 +817,18 @@ mod tests {
 
     #[test]
     fn hosted_relay_endpoints_ignore_chain_set_relays() {
-        let founder = SecretKey::generate();
+        let founder = chain::Identity::generate();
         let genesis = chain::ChainEntry::sign_genesis(
             &chain::Op::Genesis {
                 version: 1,
                 created_at: 1_700_000_000,
-                founding_admin: founder.public(),
+                founding_admin: founder.key(),
+                founding_pq_key: founder.public().pq_key.clone(),
                 relays: vec![chain::RelayEndpoint {
                     url: "https://untrusted-chain-relay.example".into(),
                     qad_port: Some(7842),
                     ca_sha256: None,
                 }],
-                recovery_pubkey: None,
                 salt: [1; 32],
             },
             &founder,

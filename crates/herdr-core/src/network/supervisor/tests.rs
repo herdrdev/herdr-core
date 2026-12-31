@@ -1,4 +1,8 @@
 use super::*;
+use crate::network::chain::{Identity, NetworkState, Op, Scope};
+use crate::network::store::LocalNetwork;
+use crate::network::testing::{Chain, add_op};
+use std::collections::BTreeSet;
 
 #[tokio::test]
 async fn renewal_rearms_expiry_and_stops_on_reload() {
@@ -88,83 +92,26 @@ fn ticket_refresh_delay_bounds_refresh_window() {
 
 #[test]
 fn select_hello_peers_skips_offline_in_hosted_connected_and_rotates_when_offline() {
-    use crate::network::chain::{ChainEntry, NetworkState, Op, Scope};
-    use crate::network::store::{LOCAL_NETWORK_VERSION, LocalNetwork};
-    use std::collections::{BTreeMap, BTreeSet};
-
-    let founder = SecretKey::generate();
-    let g = ChainEntry::sign_genesis(
-        &Op::Genesis {
-            version: 1,
-            created_at: 1_700_000_000,
-            founding_admin: founder.public(),
-            relays: vec![crate::network::chain::RelayEndpoint {
-                url: "https://relay-eu1.herdr.dev".into(),
-                qad_port: None,
-                ca_sha256: None,
-            }],
-            recovery_pubkey: None,
-            salt: [9u8; 32],
-        },
-        &founder,
-    )
-    .unwrap();
-    let mut state = NetworkState::from_genesis(&g).unwrap();
-    let net_id = state.network_id;
-    let mut entries = vec![g];
-
-    // 19 regular members (outbound=everyone, inbound=everyone) + 1 outbound-off admin-reachable member.
+    let founder = Identity::generate();
+    let mut chain = Chain::new(&founder);
+    // 19 members that dial out and one that never does.
     let mut peer_keys = Vec::new();
     for i in 0..20 {
-        let k = SecretKey::generate();
-        let op = Op::AddMember {
-            key: k.public(),
-            core_id: None,
-            admin: false,
-            inbound: Scope::Everyone,
-            outbound: if i == 19 { Scope::Nobody } else { Scope::Everyone },
-            expires_at: None,
-            pop_signature: chain::sign_join_pop(net_id, &k),
-        };
-        let e = ChainEntry::sign_next(net_id, state.rev + 1, state.head_hash, &op, &founder).unwrap();
-        state = state.apply_entry(&e).unwrap();
-        entries.push(e);
-        peer_keys.push(k.public());
+        let peer = Identity::generate();
+        let mut op = add_op(peer.public(), false);
+        if let Op::AddMember { outbound, .. } = &mut op
+            && i == 19
+        {
+            *outbound = Scope::Nobody;
+        }
+        chain.push(&founder, &op);
+        peer_keys.push(peer.key());
     }
-
-    let local = LocalNetwork {
-        version: LOCAL_NETWORK_VERSION,
-        key: founder.to_bytes(),
-        network_id: net_id,
-        mode: NetworkMode::Hosted {
-            cloud_url: "https://cloud.herdr.dev".into(),
-            relays: vec!["https://relay-eu1.herdr.dev".into()],
-        },
-        entries,
-        seen_removed: BTreeSet::new(),
-        blocked: BTreeSet::new(),
-        hidden: BTreeSet::new(),
-        names: BTreeMap::new(),
-        ticket: None,
-        relay_cut: false,
-        equivocation: None,
-        self_name: None,
-    };
-    let view = View {
-        local,
-        state,
-        hints: BTreeMap::new(),
-        peer_relays: BTreeMap::new(),
-        peer_cores: BTreeMap::new(),
-        lines: Vec::new(),
-        shared: BTreeMap::new(),
-        sync_conns: BTreeMap::new(),
-        peer_wake: BTreeMap::new(),
-        next_shared_id: 0,
-    };
+    let mut view = chain.view(&founder);
+    view.local.mode = hosted_mode();
 
     // Hosted + Connected: never dials offline outbound peers when none are live.
-    let (picked, _) = select_hello_peers(&view, SyncState::Connected, founder.public(), false, 0);
+    let (picked, _) = select_hello_peers(&view, SyncState::Connected, founder.key(), false, 0);
     assert!(picked.is_empty(), "hosted connected must not dial offline peers: {picked:?}");
 
     // From the outbound=off peer's perspective: on startup it announces once to members that can dial it.
@@ -175,10 +122,10 @@ fn select_hello_peers_skips_offline_in_hosted_connected_and_rotates_when_offline
     assert!(steady_picked.is_empty(), "steady-state hosted connected must not dial offline peers");
 
     // Hosted + Offline: rotates across all 20 peers without starving peers 17..20.
-    let (batch1, cursor1) = select_hello_peers(&view, SyncState::Offline, founder.public(), false, 0);
+    let (batch1, cursor1) = select_hello_peers(&view, SyncState::Offline, founder.key(), false, 0);
     assert_eq!(batch1.len(), MAX_HELLO_PEERS_PER_TICK);
     assert_eq!(cursor1, MAX_HELLO_PEERS_PER_TICK);
-    let (batch2, cursor2) = select_hello_peers(&view, SyncState::Offline, founder.public(), false, cursor1);
+    let (batch2, cursor2) = select_hello_peers(&view, SyncState::Offline, founder.key(), false, cursor1);
     assert_eq!(batch2.len(), MAX_HELLO_PEERS_PER_TICK);
     assert_eq!(cursor2, (MAX_HELLO_PEERS_PER_TICK * 2) % 20);
     let mut seen: BTreeSet<EndpointId> = batch1.into_iter().collect();
@@ -211,48 +158,16 @@ fn mirror_poll_delay_adapts_by_peer_liveness_and_retry_after() {
     assert_eq!(ra_max, Duration::from_secs(3600));
 }
 
-fn hosted_fixture() -> (LocalNetwork, NetworkState) {
-    use crate::network::chain::{ChainEntry, NetworkState, Op};
-    use crate::network::store::{LOCAL_NETWORK_VERSION, LocalNetwork};
-    use std::collections::{BTreeMap, BTreeSet};
+fn hosted_mode() -> NetworkMode {
+    NetworkMode::Hosted { cloud_url: "https://cloud.example".into(), relays: vec!["https://relay.example".into()] }
+}
 
-    let founder = SecretKey::generate();
-    let g = ChainEntry::sign_genesis(
-        &Op::Genesis {
-            version: 1,
-            created_at: 1_700_000_000,
-            founding_admin: founder.public(),
-            relays: vec![crate::network::chain::RelayEndpoint {
-                url: "https://relay-eu1.herdr.dev".into(),
-                qad_port: None,
-                ca_sha256: None,
-            }],
-            recovery_pubkey: None,
-            salt: [7u8; 32],
-        },
-        &founder,
-    )
-    .unwrap();
-    let state = NetworkState::from_genesis(&g).unwrap();
-    let local = LocalNetwork {
-        version: LOCAL_NETWORK_VERSION,
-        key: founder.to_bytes(),
-        network_id: state.network_id,
-        mode: NetworkMode::Hosted {
-            cloud_url: "https://cloud.herdr.dev".into(),
-            relays: vec!["https://relay-eu1.herdr.dev".into()],
-        },
-        entries: vec![g],
-        seen_removed: BTreeSet::new(),
-        blocked: BTreeSet::new(),
-        hidden: BTreeSet::new(),
-        names: BTreeMap::new(),
-        ticket: None,
-        relay_cut: false,
-        equivocation: None,
-        self_name: None,
-    };
-    (local, state)
+fn hosted_fixture() -> (LocalNetwork, NetworkState) {
+    let founder = Identity::generate();
+    let chain = Chain::new(&founder);
+    let mut local = chain.local(&founder);
+    local.mode = hosted_mode();
+    (local, chain.state)
 }
 
 #[test]
@@ -270,7 +185,7 @@ fn build_relay_specs_parks_hosted_without_valid_ticket() {
     assert_eq!(specs[0].auth_token.as_deref(), Some("fresh"));
 
     // Self-hosted never requires a cloud ticket.
-    local.mode = NetworkMode::SelfHosted { mirror_url: "https://relay-eu1.herdr.dev".into(), ca_sha256: None };
+    local.mode = NetworkMode::SelfHosted { mirror_url: "https://relay.example".into(), ca_sha256: None };
     local.ticket = None;
     assert_eq!(build_relay_specs_at(&local, &state, now).unwrap().len(), 1);
 }
