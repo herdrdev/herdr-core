@@ -271,11 +271,14 @@ impl Core {
             }
             let reports = screen.take_status_reports();
             let rec = st.reg.terminals.get_mut(&id).expect("live id");
-            rec.title = screen.title();
+            let title = screen.title();
+            let title_changed = rec.title != title;
+            rec.title = title;
             rec.win32_input = relay.win32_input;
             st.screens.insert(id, screen);
             st.relays.remove(&id); // half a sequence from the old link must not prefix the new
             rec.pid = Some(h.pid);
+            let size_changed = (rec.cols, rec.rows) != (h.cols, h.rows);
             rec.cols = h.cols;
             rec.rows = h.rows;
             rec.screen = if exact { "exact" } else { "inexact" }.into();
@@ -303,10 +306,22 @@ impl Core {
                 }
                 // Only a changed final word/turn proves new activity in a crash replay.
                 // A repeated done, or done -> idle, entirely during downtime can remain unobservable.
-                let root_report = rec.turn != turn || now != was;
+                let turn_ended = rec.turn != turn;
+                let root_report = turn_ended || now != was;
                 // Subscribers hear the final facts once, and only if the replay changed them.
                 let status = facts(rec) != heard;
-                self.status_changed(st, id, crate::status::Change { status, root_report, ..Default::default() });
+                self.status_changed(
+                    st,
+                    id,
+                    crate::status::Change { status, turn_ended, root_report, ..Default::default() },
+                );
+                if title_changed {
+                    let title = &st.reg.terminals[&id].title;
+                    self.emit(st, "title", id, serde_json::json!({"title": title}));
+                }
+                if size_changed {
+                    self.emit(st, "size", id, serde_json::json!({"cols": h.cols, "rows": h.rows}));
+                }
             }
             if spawning {
                 self.spawn_result(st, instance, id, Ok(h.pid));
