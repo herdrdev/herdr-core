@@ -16,6 +16,9 @@ use std::time::Instant;
 #[cfg(test)]
 mod tests;
 
+/// Viewers narrower than this are phones: a standard terminal has at least 80 columns.
+const PHONE_COLS: u16 = 80;
+
 /// What a viewer's own terminal looks like, reported by the client.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Default, Debug, PartialEq)]
 pub struct Display {
@@ -167,7 +170,11 @@ impl Core {
         if claim {
             self.apply_size(&mut st, id, index);
         }
-        let paint = first_paint(&st, id, req.history, req.size_control);
+        // A full-screen program hides the main screen's scrollback, and phones visibly
+        // scroll through it on every attach. Wider viewers keep it for when the program exits.
+        let phone = !req.observe && req.size.0 < PHONE_COLS;
+        let history = if phone && st.screens[&id].alt_screen() { 0 } else { req.history };
+        let paint = first_paint(&st, id, history, req.size_control);
         let t = &st.reg.terminals[&id];
         let (cols, rows) = (t.cols, t.rows);
         let v = st.viewers.get_mut(&id).unwrap().last_mut().unwrap();

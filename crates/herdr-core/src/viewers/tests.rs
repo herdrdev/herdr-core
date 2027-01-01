@@ -121,3 +121,79 @@ fn a_writer_with_no_repaint_waiting_does_not_wait_for_the_state_lock() {
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn narrow_viewer_attaching_to_alt_screen_skips_hidden_primary_history() {
+    let root = crate::test_tmp().join(format!("hc-altscreen-narrow-{}", crate::platform::random_hex()));
+    let paths = crate::paths::Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+    let id = {
+        let mut st = core.lock();
+        let id = st
+            .reg
+            .create(
+                crate::terminals::NewTerminal { argv: vec!["sh".into()], cols: 80, rows: 24, ..Default::default() },
+                0,
+            )
+            .unwrap();
+        let mut screen = ghostty_vt::Terminal::new(80, 24, 1 << 20);
+        for i in 0..40 {
+            screen.write(format!("HIDDEN_PRIMARY_LINE_{i}\r\n").as_bytes());
+        }
+        screen.write(b"\x1b[?1049h\x1b[2J\x1b[HALT_SCREEN_VISIBLE");
+        assert!(screen.alt_screen());
+        st.screens.insert(id, screen);
+        id
+    };
+
+    let paint_for = |observe, size| {
+        let conn = Arc::new(Conn::default());
+        let ch = core
+            .attach(
+                &conn,
+                id,
+                AttachRequest {
+                    observe,
+                    resize_notifications: false,
+                    size_control: false,
+                    history: 500,
+                    size,
+                    display: Display::default(),
+                    resumed: false,
+                },
+            )
+            .unwrap();
+        let mut bytes = Vec::new();
+        conn.with(|out| {
+            out.resume(ch);
+            while let Some(frame) = out.next_frame() {
+                if frame[4] == wire::DATA {
+                    bytes.extend_from_slice(&frame[wire::HEADER..]);
+                }
+            }
+        });
+        bytes
+    };
+
+    let phone = paint_for(false, (48, 36));
+    let phone_text = String::from_utf8_lossy(&phone);
+    assert!(!phone_text.contains("HIDDEN_PRIMARY_LINE_0"), "narrow interactive viewer must skip hidden primary scrollback");
+    assert!(phone_text.contains("ALT_SCREEN_VISIBLE"));
+
+    let observer = paint_for(true, (48, 36));
+    let observer_text = String::from_utf8_lossy(&observer);
+    assert!(observer_text.contains("HIDDEN_PRIMARY_LINE_0"), "narrow observer keeps primary scrollback");
+
+    let desktop = paint_for(false, (80, 24));
+    let desktop_text = String::from_utf8_lossy(&desktop);
+    assert!(desktop_text.contains("HIDDEN_PRIMARY_LINE_0"), "80-column viewer keeps primary scrollback");
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
