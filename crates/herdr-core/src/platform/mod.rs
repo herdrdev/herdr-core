@@ -88,6 +88,7 @@ const CORE_INPUTS: &[&str] = &[
     "XDG_DATA_HOME",
     "XDG_STATE_HOME",
     "XDG_RUNTIME_DIR",
+    "HC_DIAL_MS",
     "HC_DRAFT_MS",
     "HC_FOREGROUND_MS",
     "HC_HEARTBEAT_MS",
