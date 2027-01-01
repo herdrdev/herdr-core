@@ -67,6 +67,12 @@ See [machines](machines.md).
 | Templates | A templates directory beside the config file |
 
 `XDG_STATE_HOME` and `XDG_CONFIG_HOME` override the state and config homes on both platforms.
+
+Machines can share one Unix home (NFS). Unix state belongs to the machine whose core first wrote it, by machine id.
+Every other machine keeps its own under `~/.local/state/herdr-core@<id>/<session>/`, with its own identity and terminals, and never touches the first machine's.
+Machines cloned from one image can have the same machine id: give each a name with `HC_MACHINE` (state in `herdr-core@<name>/`).
+Config and templates stay shared. A `socket` path in a shared config is the same path on every machine; leave it unset there.
+
 On Unix, sockets live under `$XDG_RUNTIME_DIR/herdr-core/` when set.
 Otherwise core uses `/run/user/<uid>/herdr-core/` if that runtime directory exists, then falls back to the session's state directory.
 The client socket is named `<session>.sock`; holder sockets sit beside it.

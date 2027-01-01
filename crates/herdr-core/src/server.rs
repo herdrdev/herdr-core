@@ -165,7 +165,8 @@ const CLONE_FORGETS: &[&str] = &["terminals.json", "peers.json", "screens", "fil
 /// an image): then this is a new machine, with a new id and none of the
 /// old one's life. A hostname change is no clone: people rename machines.
 /// A file from before machine ids adopts the current one; with none
-/// readable, the id stays.
+/// readable, the id stays. On Unix a disk from another machine id mostly
+/// never gets here: its paths choose a folder of their own (paths.rs).
 fn load_identity(state: &Path, machine_id: Option<String>) -> io::Result<CoreInfo> {
     let path = state.join("core.json");
     let saved: Option<Identity> = crate::paths::read_state(&path)?;

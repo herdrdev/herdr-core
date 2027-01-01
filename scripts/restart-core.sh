@@ -30,6 +30,7 @@ exec env -i \
   ${XDG_RUNTIME_DIR:+"XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"} \
   ${HC_SESSION:+"HC_SESSION=$HC_SESSION"} \
   ${HC_SOCKET:+"HC_SOCKET=$HC_SOCKET"} \
+  ${HC_MACHINE:+"HC_MACHINE=$HC_MACHINE"} \
   ${HTTP_PROXY:+"HTTP_PROXY=$HTTP_PROXY"} \
   ${http_proxy:+"http_proxy=$http_proxy"} \
   ${HTTPS_PROXY:+"HTTPS_PROXY=$HTTPS_PROXY"} \

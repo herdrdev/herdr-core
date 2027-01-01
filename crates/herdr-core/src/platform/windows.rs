@@ -922,6 +922,12 @@ pub fn hostname() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "windows".into()).to_lowercase()
 }
 
+/// The state home is LOCALAPPDATA, which Windows keeps per machine even in a
+/// roaming profile; reading MachineGuid on every call would cost a process.
+pub fn home_machine_id() -> Option<String> {
+    None
+}
+
 /// This system's own id (MachineGuid, new on a sysprepped clone). None when unreadable.
 pub fn machine_id() -> Option<String> {
     use std::os::windows::process::CommandExt;

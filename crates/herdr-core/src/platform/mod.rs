@@ -75,6 +75,7 @@ const SESSION_PATHS: &[&str] = &[
     "XDG_RUNTIME_DIR",
     "HC_SESSION",
     "HC_SOCKET",
+    "HC_MACHINE",
 ];
 
 pub(crate) const LOGIN_CAPTURE: &str = "HC_LOGIN_CAPTURE";
@@ -82,6 +83,7 @@ pub(crate) const LOGIN_CAPTURE: &str = "HC_LOGIN_CAPTURE";
 const CORE_INPUTS: &[&str] = &[
     "HC_SESSION",
     "HC_SOCKET",
+    "HC_MACHINE",
     "HC_INSTALL_DIR",
     "HERDR_RELEASES_URL",
     "XDG_CONFIG_HOME",
