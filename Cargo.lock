@@ -1069,6 +1069,9 @@ dependencies = [
 [[package]]
 name = "ghostty-vt"
 version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+]
 
 [[package]]
 name = "gloo-timers"

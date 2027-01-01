@@ -277,13 +277,18 @@ impl StitchGuard {
             let t = &st.reg.terminals[&self.id];
             let (cols, rows) = (t.cols, t.rows);
             for v in st.viewers.get_mut(&self.id).into_iter().flatten() {
-                v.recovering = recovering;
+                v.repainted(recovering, false);
                 let paint = paints[v.paint_slot()].as_deref().unwrap();
+                let mut behind = false;
                 v.conn.with(|out| {
-                    if !out.data(v.channel, paint) {
+                    behind = !out.data(v.channel, paint);
+                    if behind {
                         v.recover_paint(out, cols, rows, paint);
                     }
                 });
+                if behind {
+                    v.repainted(recovering, true);
+                }
             }
         }
         let seq = st.output_seq.get(&self.id).copied().unwrap_or(0);

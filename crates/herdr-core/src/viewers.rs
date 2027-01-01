@@ -44,6 +44,17 @@ pub struct Viewer {
     /// An unfinished sequence exceeded continuation tracking; skip its tail.
     pub(crate) recovering: bool,
     answers: crate::relay::Answers,
+    /// What it lacks of the images on the primary and the alternate screen.
+    images: [Images; 2],
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Images {
+    Shown,
+    /// It has them, but a repaint took them off its screen.
+    Unplaced,
+    /// It may lack those from before this age. The newest goes first.
+    Before(u64),
 }
 
 #[derive(Deserialize)]
@@ -56,6 +67,19 @@ pub(crate) struct Facts {
 pub(crate) type RecoveryPaints = [Option<Vec<u8>>; 2];
 
 impl Viewer {
+    /// A paint replaces its screen. The images follow once there is nothing else to send:
+    /// all of them if it `missed` output, which may have held some.
+    pub(crate) fn repainted(&mut self, recovering: bool, missed: bool) {
+        self.recovering = recovering;
+        for images in &mut self.images {
+            *images = match images {
+                Images::Shown | Images::Unplaced if !missed => Images::Unplaced,
+                _ => Images::Before(u64::MAX),
+            };
+        }
+        self.conn.repaints.store(true, Ordering::SeqCst);
+    }
+
     pub(crate) fn paint_slot(&self) -> usize {
         usize::from(self.size_control)
     }
@@ -163,6 +187,7 @@ impl Core {
             display: req.display,
             recovering,
             answers: Default::default(),
+            images: [Images::Shown; 2],
         });
         if claim {
             self.apply_size(&mut st, id, index);
@@ -172,6 +197,7 @@ impl Core {
         let (cols, rows) = (t.cols, t.rows);
         let v = st.viewers.get_mut(&id).unwrap().last_mut().unwrap();
         v.repaint_pending = false;
+        v.repainted(recovering, true);
         conn.with(|out| {
             out.open_paused(channel);
             if v.size_control {
@@ -276,6 +302,11 @@ impl Core {
                 })
             })
         });
+        if scrolling && out.windows(2).any(|w| w == b"\x1b_") {
+            for v in st.viewers.get_mut(&id).into_iter().flatten() {
+                v.images = [Images::Before(u64::MAX); 2];
+            }
+        }
         let mut behind = Vec::new();
         for (index, v) in st.viewers.get_mut(&id).into_iter().flatten().enumerate().filter(|_| !scrolling) {
             if v.repaint_pending {
@@ -283,11 +314,14 @@ impl Core {
             }
             let bytes = if v.recovering {
                 let Some(paint) = &recovered[v.paint_slot()] else { continue };
-                v.recovering = false;
+                v.repainted(false, true);
                 paint
             } else {
                 &out
             };
+            if v.images[usize::from(full_screen)] != Images::Shown {
+                v.conn.repaints.store(true, Ordering::SeqCst);
+            }
             v.conn.with(|ob| {
                 if !ob.data(v.channel, bytes) {
                     behind.push(index);
@@ -301,7 +335,7 @@ impl Core {
             let viewers = st.viewers.get_mut(&id).expect("viewers with queued output");
             for index in behind {
                 let v = &mut viewers[index];
-                v.recovering = recovering;
+                v.repainted(recovering, true);
                 v.conn.with(|ob| {
                     v.recover_paint(ob, t.cols, t.rows, paints[v.paint_slot()].as_deref().unwrap());
                 });
@@ -521,8 +555,9 @@ impl Core {
             } else if v.resize_notifications && resized {
                 let size = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
                 v.repaint_pending = true;
-                v.conn.repaints.store(true, Ordering::SeqCst);
-                v.conn.with(|out| out.repaint(v.channel, wire::RESIZE, &size));
+                let mut missed = false;
+                v.conn.with(|out| missed = out.repaint(v.channel, wire::RESIZE, &size));
+                v.repainted(v.recovering, missed);
             }
         }
         let rec = st.reg.terminals.get_mut(&id).expect("live terminal");
@@ -555,12 +590,14 @@ impl Core {
         }
         let mut st = self.lock();
         let ids: Vec<u32> = st.viewers.keys().copied().collect();
+        let mut images_wait = false;
         for id in ids {
             self.queue_resize_paints(&mut st, id, Some(conn));
+            images_wait |= queue_images(&mut st, id, conn);
         }
         // Still set for a viewer without credit: its paint goes when credit wakes the writer.
         let waiting = st.viewers.values().flatten().any(|v| v.repaint_pending && Arc::ptr_eq(&v.conn, conn));
-        conn.repaints.store(waiting, Ordering::SeqCst);
+        conn.repaints.store(waiting || images_wait, Ordering::SeqCst);
     }
 
     /// On exit there will be no later writer pass over this screen.
@@ -606,6 +643,45 @@ impl Core {
             link.input(id, &now);
         }
     }
+}
+
+/// Gives viewers on `conn` the next image they lack, if nothing else waits to be sent:
+/// text never waits for more than one. Returns whether any may still lack one.
+fn queue_images(st: &mut State, id: u32, conn: &Arc<Conn>) -> bool {
+    let State { viewers, screens, relays, stitching, .. } = st;
+    let Some(screen) = screens.get(&id) else { return false };
+    let on = usize::from(screen.alt_screen());
+    let mut waiting = false;
+    for v in viewers.get_mut(&id).into_iter().flatten() {
+        if v.images[on] == Images::Shown || !Arc::ptr_eq(&v.conn, conn) {
+            continue;
+        }
+        waiting = true;
+        let idle = conn.outbox().can_send(v.channel) && conn.outbox().queued(v.channel) == 0;
+        if !idle
+            || v.repaint_pending
+            || v.recovering
+            || stitching.contains(&id)
+            || !relays.get(&id).is_none_or(|relay| relay.between_commands(screen))
+        {
+            continue;
+        }
+        let bytes = match v.images[on] {
+            Images::Before(age) => screen.image_before(age).map(|(age, image)| {
+                v.images[on] = Images::Before(age);
+                image
+            }),
+            _ => {
+                v.images[on] = Images::Shown;
+                Some(screen.place_images())
+            }
+        };
+        match bytes {
+            Some(bytes) => conn.with(|out| out.image(v.channel, &bytes)),
+            None => v.images[on] = Images::Shown,
+        }
+    }
+    waiting
 }
 
 /// Keep DA1 and image-related status replies behind queued viewer answers.

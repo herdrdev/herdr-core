@@ -1,0 +1,97 @@
+Not from upstream: keep a PNG as it was sent instead of decoding it, so the
+core needs no decoder and can give viewers the program's own file. Animation
+frames on such an image are refused; viewers that got them live show them.
+A placement's ID is 0 if the program gave none.
+
+--- a/src/terminal/c/kitty_graphics.zig
++++ b/src/terminal/c/kitty_graphics.zig
+@@ -398,7 +398,8 @@
+     switch (data) {
+         .invalid => return .invalid_value,
+         .image_id => out.* = key.image_id,
+-        .placement_id => out.* = key.placement_id.id,
++        // None for one the program gave no ID: it would pass for one it did give.
++        .placement_id => out.* = if (key.placement_id.tag == .external) key.placement_id.id else 0,
+         .is_virtual => out.* = val.location == .virtual,
+         .x_offset => out.* = val.x_offset,
+         .y_offset => out.* = val.y_offset,
+--- a/src/terminal/kitty/graphics_image.zig
++++ b/src/terminal/kitty/graphics_image.zig
+@@ -56,6 +56,9 @@
+     /// temporary directory transmission is disabled).
+     temporary_directory: ?[]const u8,
+ 
++    /// The data is the path of a PNG file.
++    path: bool = false,
++
+     pub const FrameContext = struct {
+         /// The frame parameters from the initial a=f command. Chunked
+         /// continuations only contribute payload bytes; all parameters
+@@ -147,7 +150,11 @@
+         };
+ 
+         // Special case for the direct medium, we just add the chunk directly.
+-        if (t.medium == .direct) {
++        // A PNG's path is kept, not read: its viewers read the file.
++        result.path = t.medium == .file and t.format == .png and
++            t.compression == .none and t.offset == 0 and t.size == 0 and
++            cmd.data.len > 0;
++        if (t.medium == .direct or result.path) {
+             try result.addData(alloc, cmd.data);
+             return result;
+         }
+@@ -561,16 +568,16 @@
+         try self.decompress(alloc);
+ 
+         // Decode the png if we have to
+-        if (img.format == .png) try self.decodePng(alloc);
++        if (img.format == .png) try self.measurePng();
+ 
+         // Validate our dimensions.
+         if (img.width == 0 or img.height == 0) return error.DimensionsRequired;
+         if (img.width > max_dimension or img.height > max_dimension) return error.DimensionsTooLarge;
+ 
+         // Data length must be what we expect.
+-        const bpp = command.Transmission.formatBpp(img.format);
+-        const expected_len = img.width * img.height * bpp;
+         const actual_len = self.data.items.len;
++        const bpp = if (img.format == .png) 0 else command.Transmission.formatBpp(img.format);
++        const expected_len = if (img.format == .png) actual_len else img.width * img.height * bpp;
+         if (self.frame != null) {
+             // Kitty allows animation frames to exceed their expected length
+             // and just truncates it. Not sure if thats expected but lets
+@@ -668,6 +675,21 @@
+         self.image.compression = .none;
+     }
+ 
++    /// Nothing is drawn here, so a PNG stays the file it was sent as: much
++    /// smaller than its pixels, and it can be sent on unchanged.
++    fn measurePng(self: *LoadingImage) !void {
++        const file = self.data.items;
++        if (self.path) {
++            self.image.width = 1;
++            self.image.height = 1;
++            return;
++        }
++        if (file.len < 24 or !std.mem.startsWith(u8, file, "\x89PNG\r\n\x1a\n"))
++            return error.InvalidData;
++        self.image.width = std.mem.readInt(u32, file[16..20], .big);
++        self.image.height = std.mem.readInt(u32, file[20..24], .big);
++    }
++
+     /// Decode the data as PNG. This will also updated the image dimensions.
+     fn decodePng(self: *LoadingImage, alloc: Allocator) !void {
+         assert(self.image.format == .png);
+--- a/src/terminal/kitty/graphics_pixel.zig
++++ b/src/terminal/kitty/graphics_pixel.zig
+@@ -26,8 +26,8 @@
+         .gray => wuffs.swizzle.gToRgba(alloc, data),
+         .gray_alpha => wuffs.swizzle.gaToRgba(alloc, data),
+ 
+-        // PNG is decoded to RGBA during image loading.
+-        .png => unreachable,
++        // No pixels to compose an animation from.
++        .png => return error.OutOfMemory,
+     };
+ 
+     return result catch |err| switch (err) {

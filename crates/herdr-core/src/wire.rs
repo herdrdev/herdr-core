@@ -163,6 +163,8 @@ impl Conn {
 
 struct Stream {
     pending: VecDeque<u8>,
+    /// How much of `pending` belongs to an image of ours: it goes out whole, and isn't falling behind.
+    image: usize,
     markers: VecDeque<(usize, u8, Vec<u8>)>,
     paused: bool,
     credit: usize,
@@ -203,6 +205,7 @@ impl Outbox {
             channel,
             Stream {
                 pending: VecDeque::new(),
+                image: 0,
                 markers: VecDeque::new(),
                 paused: false,
                 credit: WINDOW,
@@ -240,11 +243,21 @@ impl Outbox {
 
     /// Supersede pending output with a new grid and an authoritative repaint.
     /// A partly delivered escape sequence is cancelled by the repaint's CAN.
-    pub fn repaint(&mut self, channel: u32, kind: u8, size: &[u8]) {
+    /// Returns whether output was dropped.
+    pub fn repaint(&mut self, channel: u32, kind: u8, size: &[u8]) -> bool {
+        let Some(s) = self.streams.get_mut(&channel) else { return false };
+        let dropped = s.pending.len() > s.image;
+        s.pending.truncate(s.image);
+        s.markers.clear();
+        s.markers.push_back((s.image, kind, size.to_vec()));
+        dropped
+    }
+
+    /// Queues an image the program sent earlier, of any size, behind nothing else.
+    pub fn image(&mut self, channel: u32, bytes: &[u8]) {
         if let Some(s) = self.streams.get_mut(&channel) {
-            s.pending.clear();
-            s.markers.clear();
-            s.markers.push_back((0, kind, size.to_vec()));
+            s.pending.extend(bytes);
+            s.image = s.pending.len();
         }
     }
 
@@ -278,12 +291,12 @@ impl Outbox {
     /// viewer is too far behind: the caller replaces it with a repaint.
     pub fn data(&mut self, channel: u32, bytes: &[u8]) -> bool {
         let Some(s) = self.streams.get_mut(&channel) else { return true };
-        if s.pending.len() + bytes.len() > MAX_PENDING {
-            s.pending.clear();
+        if s.pending.len() + bytes.len() > MAX_PENDING + s.image {
+            s.pending.truncate(s.image);
             let latest = s.markers.pop_back();
             s.markers.clear();
             if let Some((_, kind, size)) = latest {
-                s.markers.push_back((0, kind, size));
+                s.markers.push_back((s.image, kind, size));
             }
             return false;
         }
@@ -352,6 +365,7 @@ impl Outbox {
             *at -= n;
         }
         s.credit -= n;
+        s.image = s.image.saturating_sub(n);
         let chunk: Vec<u8> = s.pending.drain(..n).collect();
         Some(encode(channel, DATA, &chunk))
     }
@@ -506,6 +520,25 @@ mod tests {
         let text = String::from_utf8(sent).unwrap();
         assert!(text.ends_with("MISSED\n"));
         assert!(text.lines().all(|l| l == "MISSED" || l.len() == 99), "a line was cut");
+    }
+
+    #[test]
+    fn an_image_of_any_size_arrives_whole_and_only_what_follows_can_fall_behind() {
+        let mut out = Outbox::default();
+        out.open(1);
+        out.image(1, &vec![b'i'; MAX_PENDING + 10]);
+        assert!(out.next_frame().is_some());
+        assert!(out.data(1, &vec![b'o'; MAX_PENDING]));
+        assert!(!out.data(1, b"o"), "a backlog's worth behind it");
+        assert!(!out.repaint(1, RESIZE, &[80, 0, 24, 0]), "nothing but the image is left");
+        out.data(1, b"paint");
+        assert!(out.repaint(1, RESIZE, &[90, 0, 24, 0]));
+        out.data(1, b"paint");
+        out.credit(1, usize::MAX / 2);
+        let frames: Vec<_> = std::iter::from_fn(|| out.next_frame()).collect();
+        let (last, image) = frames.split_at(frames.len() - 2);
+        assert_eq!(last.iter().map(|f| f.len() - HEADER).sum::<usize>(), MAX_PENDING + 10 - CHUNK);
+        assert_eq!((image[0][4], &image[1][HEADER..]), (RESIZE, &b"paint"[..]));
     }
 
     #[test]

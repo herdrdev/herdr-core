@@ -6,6 +6,8 @@ use std::ptr;
 /// The version from the vendored Ghostty manifest.
 pub const VERSION: &str = env!("GHOSTTY_VERSION");
 
+mod images;
+
 mod ffi {
     use std::ffi::c_void;
 
@@ -397,7 +399,9 @@ impl Terminal {
         let mut raw = ptr::null_mut();
         let rc = unsafe { ffi::ghostty_terminal_new(ptr::null(), &mut raw, cols.max(1), rows.max(1)) };
         assert_eq!(rc, ffi::SUCCESS, "ghostty_terminal_new failed");
-        Terminal::wrap(raw, scrollback_bytes)
+        let mut term = Terminal::wrap(raw, scrollback_bytes);
+        term.resize(cols, rows); // the cell size, which an image's size in cells follows from
+        term
     }
 
     fn wrap(raw: ffi::Terminal, scrollback_bytes: usize) -> Terminal {
@@ -593,8 +597,10 @@ impl Terminal {
         if let Some([r, g, b]) = bg {
             self.hooks.dark = (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000 < 128;
         }
-        if let Some(cell) = cell {
+        if let Some(cell) = cell.filter(|cell| *cell != self.hooks.cell) {
             self.hooks.cell = cell;
+            let (cols, rows) = self.size();
+            self.resize(cols, rows);
         }
         if changed && self.dec_mode(2031) {
             let mut buf = [0u8; 16];
@@ -753,9 +759,10 @@ impl Terminal {
         // A soft reset leaves mouse, focus, paste, sync and key modes alone: turn
         // them off too, so a viewer that missed their "off" (a dropped backlog)
         // ends up with exactly the screen's own modes, replayed below.
+        // Images leave the screen the same way, but not the viewer: `CSI 2 J` would free them.
         let mut out = b"\x1b[!p\x1b[?2026l\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\
 \x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?1l\x1b[?66l\x1b[?2031l\x1b[?2048l\x1b[=0;1u\
-\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[H\x1b[2J"
+\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b_Ga=d,d=a,q=2\x1b\\\x1b[H\x1b[J"
             .to_vec();
         if reflow {
             out.extend(b"\x1b[?7h");
