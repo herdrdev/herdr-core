@@ -286,6 +286,47 @@ fn kill_hangs_up_then_escalates() {
     assert_eq!(rec["signal"], libc::SIGKILL);
 }
 
+/// A sandbox may refuse signals to process groups and allow them to one process
+/// (OpenShell's seccomp filter answers EPERM).
+#[cfg(target_os = "linux")]
+#[test]
+fn kill_ends_a_program_where_group_signals_are_refused() {
+    use std::os::unix::process::CommandExt;
+    let stmt = |code: u32, k: u32| libc::sock_filter { code: code as u16, jt: 0, jf: 0, k };
+    let jump = |code: u32, k: u32, jf: u8| libc::sock_filter { code: code as u16, jt: 0, jf, k };
+    let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    // kill() with a negative pid: seccomp_data.nr, then the low half of args[0].
+    let filter = [
+        stmt(load, 0),
+        jump(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, libc::SYS_kill as u32, 3),
+        stmt(load, 16),
+        jump(libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K, 1 << 31, 1),
+        stmt(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        stmt(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW),
+    ];
+    let s = Session::new();
+    // The core that this first command starts inherits the filter.
+    let mut cmd = s.cmd();
+    cmd.args(["run", "--bg", "sh", "-c", "echo ready; sleep 100; true"]);
+    unsafe {
+        cmd.pre_exec(move || {
+            let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_ptr().cast_mut() };
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const program) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    assert!(cmd.status().unwrap().success());
+    wait_text(&s, "t1", "ready");
+    let group = get(&s, "t1")["pid"].as_i64().unwrap() as i32;
+    let rec = s.json(&["kill", "t1"]);
+    assert_eq!((&rec["state"], &rec["reason"]), (&Value::from("finished"), &Value::from("killed")));
+    wait_until("its child ended too", || unsafe { libc::killpg(group, 0) } != 0);
+}
+
 #[test]
 fn rm_removes_only_finished_terminals() {
     let s = Session::new();
