@@ -47,6 +47,8 @@ pub struct Core {
     dirty: std::sync::atomic::AtomicBool,
     save_due: Notify,
     pub(crate) image_due: Notify,
+    pub(crate) resize_due: Notify,
+    pub(crate) resize_task_running: std::sync::atomic::AtomicBool,
     registry_writer: RegistryWriter,
 }
 
@@ -58,6 +60,10 @@ pub struct State {
     pub relays: HashMap<u32, Relay>,
     /// One deadline per terminal; image streams replace it instead of spawning timers.
     pub image_deadlines: HashMap<u32, (u64, tokio::time::Instant)>,
+    /// Last (cols, rows) delivered to the holder PTY; transient bounces back to it skip SIGWINCH.
+    pub pty_sizes: HashMap<u32, (u16, u16)>,
+    /// Pending debounced PTY resize deadline per terminal.
+    pub pending_resizes: HashMap<u32, tokio::time::Instant>,
     pub viewers: HashMap<u32, Vec<Viewer>>,
     pub events: crate::events::Events,
     pub gates: HashMap<u32, crate::input::Gate>,
@@ -260,6 +266,8 @@ impl Core {
             dirty: Default::default(),
             save_due: Notify::new(),
             image_due: Notify::new(),
+            resize_due: Notify::new(),
+            resize_task_running: Default::default(),
         });
         core.attach_all()?;
         Ok(core)
@@ -405,6 +413,8 @@ impl Core {
             v.conn.with(|out| out.finish(v.channel, end.to_string().as_bytes()));
         }
         st.relays.remove(&id);
+        st.pty_sizes.remove(&id);
+        st.pending_resizes.remove(&id);
         if let Some(snapshot) = st.screens.remove(&id).and_then(|s| s.snapshot())
             && let Err(e) = write_atomic(&self.snapshot_path(id), &snapshot)
         {

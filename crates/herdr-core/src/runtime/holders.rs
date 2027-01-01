@@ -275,6 +275,8 @@ impl Core {
             rec.win32_input = relay.win32_input;
             st.screens.insert(id, screen);
             st.relays.remove(&id); // half a sequence from the old link must not prefix the new
+            st.pty_sizes.remove(&id);
+            st.pending_resizes.remove(&id);
             rec.pid = Some(h.pid);
             rec.cols = h.cols;
             rec.rows = h.rows;

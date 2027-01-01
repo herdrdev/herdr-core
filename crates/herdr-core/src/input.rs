@@ -478,6 +478,7 @@ impl Core {
                 Step::FirstTask(bytes) => {
                     let mut st = self.lock();
                     if st.link(id).is_some() {
+                        self.flush_pty_resize(&mut st, id);
                         if let Some(t) = st.reg.terminals.get_mut(&id) {
                             t.first_task_turn = Some(t.turn);
                         }
@@ -487,7 +488,9 @@ impl Core {
                     }
                 }
                 Step::Write(bytes) | Step::EndDraft(bytes) => {
-                    if let Some(link) = self.lock().link(id) {
+                    let mut st = self.lock();
+                    self.flush_pty_resize(&mut st, id);
+                    if let Some(link) = st.link(id) {
                         link.input(id, &bytes);
                     }
                 }

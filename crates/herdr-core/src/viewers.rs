@@ -16,6 +16,10 @@ use std::time::Instant;
 #[cfg(test)]
 mod tests;
 
+/// Coalesce rapid PTY resizes (e.g., mobile attach 48x47 -> 48x36 toolbar settle)
+/// before delivering TIOCSWINSZ / SIGWINCH to the holder.
+const PTY_RESIZE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(90);
+
 /// What a viewer's own terminal looks like, reported by the client.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Default, Debug, PartialEq)]
 pub struct Display {
@@ -183,6 +187,50 @@ impl Core {
             out.data(channel, &paint);
         });
         Ok(channel)
+    }
+
+    /// A single runtime task owns debounced PTY resizes so transient mobile
+    /// attach layout bounces (e.g. 48x36 -> 48x47 -> 48x36) avoid spurious SIGWINCH.
+    pub async fn flush_pty_resizes(self: Arc<Self>) {
+        self.resize_task_running.store(true, Ordering::SeqCst);
+        loop {
+            let next = {
+                let mut st = self.lock();
+                let now = tokio::time::Instant::now();
+                let due: Vec<u32> = st
+                    .pending_resizes
+                    .iter()
+                    .filter(|(_, at)| **at <= now)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in due {
+                    self.flush_pty_resize(&mut st, id);
+                }
+                st.pending_resizes.values().copied().min()
+            };
+            match next {
+                Some(at) => tokio::select! {
+                    _ = tokio::time::sleep_until(at) => {}
+                    _ = self.resize_due.notified() => {}
+                },
+                None => self.resize_due.notified().await,
+            }
+        }
+    }
+
+    pub(crate) fn flush_pty_resize(&self, st: &mut State, id: u32) {
+        if st.pending_resizes.remove(&id).is_none() {
+            return;
+        }
+        let Some(rec) = st.reg.terminals.get(&id) else { return };
+        let target = (rec.cols, rec.rows);
+        if st.pty_sizes.get(&id).copied() == Some(target) {
+            return;
+        }
+        if let Some(link) = st.link(id) {
+            link.send(&proto::json_frame(proto::RESIZE, id, &proto::Size { cols: target.0, rows: target.1 }));
+            st.pty_sizes.insert(id, target);
+        }
     }
 
     /// A single runtime task owns image deadlines, including output from holder threads.
@@ -422,6 +470,9 @@ impl Core {
             from = end;
         }
         now.extend(st.gates.entry(id).or_default().viewer_from(&bytes[from..], !automatic, viewer));
+        if !automatic {
+            self.flush_pty_resize(&mut st, id);
+        }
         if let Some(link) = st.link(id) {
             link.input(id, &now);
         }
@@ -531,10 +582,18 @@ impl Core {
             rec.sized = true;
         }
         if resized {
+            let prev = (rec.cols, rec.rows);
             rec.cols = cols;
             rec.rows = rows;
-            if let Some(link) = st.link(id) {
+            let pty_size = *st.pty_sizes.entry(id).or_insert(prev);
+            if pty_size == (cols, rows) {
+                st.pending_resizes.remove(&id);
+            } else if self.resize_task_running.load(Ordering::Relaxed) {
+                st.pending_resizes.insert(id, tokio::time::Instant::now() + PTY_RESIZE_DEBOUNCE);
+                self.resize_due.notify_one();
+            } else if let Some(link) = st.link(id) {
                 link.send(&proto::json_frame(proto::RESIZE, id, &proto::Size { cols, rows }));
+                st.pty_sizes.insert(id, (cols, rows));
             }
             if !first_size {
                 self.save_soon();

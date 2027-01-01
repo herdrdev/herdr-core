@@ -121,3 +121,70 @@ fn a_writer_with_no_repaint_waiting_does_not_wait_for_the_state_lock() {
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn transient_mobile_resize_bounce_cancels_pending_pty_resize() {
+    let root = crate::test_tmp().join(format!("hc-resize-debounce-{}", crate::platform::random_hex()));
+    let paths = crate::paths::Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+    let task = tokio::spawn(core.clone().flush_pty_resizes());
+    tokio::task::yield_now().await;
+    assert!(core.resize_task_running.load(Ordering::SeqCst));
+
+    let id = {
+        let mut st = core.lock();
+        let id = st
+            .reg
+            .create(
+                crate::terminals::NewTerminal { argv: vec!["sh".into()], cols: 48, rows: 36, ..Default::default() },
+                0,
+            )
+            .unwrap();
+        st.screens.insert(id, ghostty_vt::Terminal::new(48, 36, 1 << 20));
+        id
+    };
+    let phone = Arc::new(Conn::default());
+    // Simulate iOS attach sending 48x47 before bottom bar layout, then 48x36 moments later.
+    let ch = core
+        .attach(
+            &phone,
+            id,
+            AttachRequest {
+                observe: false,
+                resize_notifications: false,
+                size_control: false,
+                history: 0,
+                size: (48, 47),
+                display: Display::default(),
+                resumed: false,
+            },
+        )
+        .unwrap();
+    {
+        let st = core.lock();
+        assert_eq!(st.pty_sizes.get(&id).copied(), Some((48, 36)));
+        assert!(st.pending_resizes.contains_key(&id), "bounce away from PTY size is debounced");
+    }
+    core.viewer_resize(&phone, ch, 48, 36);
+    {
+        let st = core.lock();
+        assert!(!st.pending_resizes.contains_key(&id), "returning to PTY size cancels pending SIGWINCH");
+        assert_eq!(st.pty_sizes.get(&id).copied(), Some((48, 36)));
+    }
+
+    // Real size change (48x36 -> 48x18) waits for debounce then flushes.
+    core.viewer_resize(&phone, ch, 48, 18);
+    assert!(core.lock().pending_resizes.contains_key(&id));
+    tokio::time::sleep(PTY_RESIZE_DEBOUNCE + std::time::Duration::from_millis(40)).await;
+    assert!(!core.lock().pending_resizes.contains_key(&id), "debounced resize flushed after window");
+
+    task.abort();
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
