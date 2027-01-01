@@ -385,7 +385,13 @@ impl Holder {
             .and_then(|(pty, child)| Ok((pty.reader()?, pty.writer()?, pty, child)));
         let frame = match started {
             Err(e) => {
-                let error = format!("cannot start {:?}: {e}", spec.argv.first().map_or("", |s| s.as_str()));
+                let error = if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+                    && matches!(std::path::Path::new(&spec.cwd).try_exists(), Ok(false))
+                {
+                    format!("cwd {:?} does not exist", spec.cwd)
+                } else {
+                    format!("cannot start {:?}: {e}", spec.argv.first().map_or("", |s| s.as_str()))
+                };
                 let _ = writeln!(io::stderr(), "holder: {}: {error}", crate::terminals::address(id));
                 proto::json_frame(proto::SPAWN_FAILED, id, &proto::SpawnFailed { error })
             }

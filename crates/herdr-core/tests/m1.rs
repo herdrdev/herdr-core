@@ -232,7 +232,20 @@ fn spawn_failure_is_reported_and_leaves_nothing_running() {
     let s = Session::new();
     let (code, err) = s.err(&["run", "--bg", "/no/such/program"]);
     assert_eq!(err["error"]["kind"], "spawn_failed");
+    assert!(err["error"]["message"].as_str().unwrap().starts_with("cannot start \"/no/such/program\":"));
     assert_eq!(code, 1);
+    assert_eq!(s.json(&["ls", "--all"])["terminals"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn missing_run_cwd_names_the_resolved_directory() {
+    let s = Session::new();
+    let missing = s.root.join("nonexistent");
+    let cwd = missing.to_str().unwrap();
+    let (code, err) = s.err(&["run", "--cwd", cwd, "--", "/bin/echo", "hello"]);
+    assert_eq!(code, 1);
+    assert_eq!(err["error"]["kind"], "spawn_failed");
+    assert_eq!(err["error"]["message"], format!("cwd {cwd:?} does not exist"));
     assert_eq!(s.json(&["ls", "--all"])["terminals"].as_array().unwrap().len(), 0);
 }
 
