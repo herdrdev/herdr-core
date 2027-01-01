@@ -1,0 +1,75 @@
+A row can wrap onto one that was erased since. Unwrapped output left that blank
+row out, so everything below it was painted one row too high, above the cursor.
+Wrap onto it again and erase it, as the program did.
+
+--- a/src/terminal/formatter.zig
++++ b/src/terminal/formatter.zig
+@@ -1032,6 +1032,9 @@
+     pub const TrailingState = struct {
+         rows: usize = 0,
+         cells: usize = 0,
++        /// The last row wraps and ends in the gap of a wide character that
++        /// didn't fit there.
++        wide_gap: bool = false,
+ 
+         pub const empty: TrailingState = .{ .rows = 0, .cells = 0 };
+     };
+@@ -1077,6 +1080,7 @@
+     ) std.Io.Writer.Error!TrailingState {
+         var blank_rows: usize = 0;
+         var blank_cells: usize = 0;
++        var wide_gap: bool = if (self.trailing_state) |state| state.wide_gap else false;
+ 
+         // Continue our prior trailing state if we have it, but only if we're
+         // starting from the beginning (start_y and start_x are both 0).
+@@ -1227,6 +1231,41 @@
+                 break :cells_subset .{ subset, row_start_x };
+             };
+ 
++            // The row above wraps onto this one if it left no newline pending.
++            // If what wrapped was erased since, nothing below would wrap
++            // there again, so do as the program did: wrap, then erase it.
++            if (comptime emit == .vt) erased: {
++                if (!self.opts.unwrap or !row.wrap_continuation) break :erased;
++                if (blank_rows > 0) break :erased;
++                if (y == start_y and self.trailing_state == null) break :erased;
++
++                // Only a wide character leaves the gap a wide one left.
++                const char: []const u8 = if (wide_gap and cells[0].wide != .wide)
++                    "\u{3000}"
++                else if (!Cell.hasTextAny(cells_subset))
++                    " "
++                else
++                    break :erased;
++
++                if (!style.default()) {
++                    try self.formatStyleClose(emit, writer);
++                    style = .{};
++                    style_id = 0;
++                }
++
++                const erase = "\r\x1b[K";
++                try writer.splatByteAll(' ', blank_cells);
++                try writer.writeAll(char);
++                try writer.writeAll(erase);
++                if (self.point_map) |*map| map.map.appendNTimes(
++                    map.alloc,
++                    .{ .x = 0, .y = y },
++                    blank_cells + char.len + erase.len,
++                ) catch return error.WriteFailed;
++                blank_cells = 0;
++            }
++            wide_gap = row.wrap and cells[cells.len - 1].wide == .spacer_head;
++
+             // If this row is blank, accumulate to avoid a bunch of extra
+             // work later. If it isn't blank, make sure we dump all our
+             // blanks.
+@@ -1591,7 +1630,7 @@
+             if (blank_rows >= 1) blank_rows -= 1;
+         }
+ 
+-        return .{ .rows = blank_rows, .cells = blank_cells };
++        return .{ .rows = blank_rows, .cells = blank_cells, .wide_gap = wide_gap };
+     }
+ 
+     /// Fast path for writing runs of simple cells: single-codepoint cells
