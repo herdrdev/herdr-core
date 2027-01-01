@@ -179,6 +179,7 @@ impl Joining<'_> {
         handshake.verify(&admin, &proof)?;
         let request = SyncMsg::JoinRequest {
             join_token: self.invite.join_token.clone(),
+            client_only: false,
             name: self.name.clone(),
             core_info,
             proof: handshake.prove(self.identity),
@@ -345,6 +346,7 @@ fn reserve_invite(
     invites: &mut BTreeMap<String, PendingInvite>,
     join_token: &str,
     joiner: &PublicIdentity,
+    client_only: bool,
     now: u64,
 ) -> Result<ReservedInvite, &'static str> {
     invites.retain(|_, inv| inv.invite_expires_at > now);
@@ -360,6 +362,9 @@ fn reserve_invite(
         }
     }
     let inv = matched_id.and_then(|id| invites.get_mut(&id)).ok_or("invalid or expired invite")?;
+    if client_only && inv.outbound == Scope::Nobody {
+        return Err("client-only devices need an invite that allows outbound connections");
+    }
     let make = |inv: &PendingInvite, retry| ReservedInvite {
         id: inv.id.clone(),
         admin: inv.admin,
@@ -408,13 +413,13 @@ impl Network {
         let handshake = Handshake::new(conn, self.endpoint.id(), self.network_id, Purpose::Join).map_err(text)?;
         let pq_key = self.identity.public().pq_key.clone();
         send(tx, &SyncMsg::JoinProof { pq_key, proof: handshake.prove(&self.identity) }).await.map_err(text)?;
-        let SyncMsg::JoinRequest { join_token, name, core_info, proof } =
+        let SyncMsg::JoinRequest { join_token, client_only, name, core_info, proof } =
             receive(rx, MAX_JOIN_FRAME).await.map_err(text)?
         else {
             return Err("expected join request".into());
         };
         let conn = handshake.verify(joiner, &proof).map_err(text)?;
-        let (entries, mut names) = self.admit_join(core, &conn, join_token, name, core_info).await?;
+        let (entries, mut names) = self.admit_join(core, &conn, join_token, name, core_info, client_only).await?;
         let mut rest = entries.as_slice();
         loop {
             let page = first_page(rest);
@@ -436,6 +441,7 @@ impl Network {
         join_token: String,
         name: Option<String>,
         core_info: Option<CoreInfo>,
+        client_only: bool,
     ) -> Result<(Vec<ChainEntry>, Names), String> {
         let joiner = conn.peer();
         let remote = joiner.key;
@@ -448,9 +454,15 @@ impl Network {
             }
             self.check_join_admissible(view, remote, now)
         };
-        is_member(&self.lock_view(), chain::clock())?;
-        let reserved = reserve_invite(&mut self.live_invites(chain::clock()), &join_token, joiner, chain::clock())
-            .map_err(str::to_string)?;
+        let already_member = is_member(&self.lock_view(), chain::clock())?;
+        let reserved = reserve_invite(
+            &mut self.live_invites(chain::clock()),
+            &join_token,
+            joiner,
+            client_only && !already_member,
+            chain::clock(),
+        )
+        .map_err(str::to_string)?;
         drop(join_token);
 
         {
@@ -475,7 +487,7 @@ impl Network {
                     pq_key: joiner.pq_key.clone(),
                     core_id: None, // Never write unverified core_id to the chain.
                     admin: reserved.admin,
-                    inbound: reserved.inbound,
+                    inbound: if client_only { Scope::Nobody } else { reserved.inbound },
                     outbound: reserved.outbound,
                     expires_at: reserved.expires_at_policy,
                 };

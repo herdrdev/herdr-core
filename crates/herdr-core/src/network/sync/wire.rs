@@ -57,6 +57,8 @@ pub(in crate::network) enum SyncMsg {
     },
     JoinRequest {
         join_token: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        client_only: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -41,16 +41,139 @@ fn invite_reservation_enforces_single_use_idempotent_retry_and_expiry() {
     let (peer_a, peer_b, same_ed_key) = (peer(1, 1), peer(2, 2), peer(1, 9));
     let mut invites = BTreeMap::from([("deadbeef".into(), pending_invite(&token, 1_000))]);
 
-    let first = reserve_invite(&mut invites, &token, &peer_a, 500).unwrap();
+    let first = reserve_invite(&mut invites, &token, &peer_a, false, 500).unwrap();
     assert!(!first.retry && first.outbound == Scope::Nobody && first.id == "deadbeef");
     for other in [&peer_b, &same_ed_key] {
-        assert_eq!(reserve_invite(&mut invites, &token, other, 500).unwrap_err(), "invite already used");
+        assert_eq!(reserve_invite(&mut invites, &token, other, false, 500).unwrap_err(), "invite already used");
     }
-    assert!(reserve_invite(&mut invites, &token, &peer_a, 600).unwrap().retry);
-    let wrong_token = reserve_invite(&mut invites, &"cd".repeat(32), &peer_a, 600);
+    assert!(reserve_invite(&mut invites, &token, &peer_a, false, 600).unwrap().retry);
+    let wrong_token = reserve_invite(&mut invites, &"cd".repeat(32), &peer_a, false, 600);
     assert_eq!(wrong_token.unwrap_err(), "invalid or expired invite");
-    assert_eq!(reserve_invite(&mut invites, &token, &peer_a, 1_000).unwrap_err(), "invalid or expired invite");
+    assert_eq!(reserve_invite(&mut invites, &token, &peer_a, false, 1_000).unwrap_err(), "invalid or expired invite");
     assert!(invites.is_empty());
+}
+
+async fn join_over_wire(
+    network: &Arc<Network>,
+    core: &Arc<Core>,
+    joiner: &Identity,
+    token: &str,
+    client_only: bool,
+) -> Result<(), String> {
+    let ep = endpoint(joiner).await;
+    let (conn, incoming) = connect(&ep, &network.endpoint, NET_SYNC_ALPN).await;
+    let serve = network.clone().handle_sync_conn(core.clone(), incoming);
+    let request = async {
+        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+        send(&mut tx, &SyncMsg::JoinHello { identity: joiner.public().clone() }).await.unwrap();
+        assert!(matches!(receive(&mut rx, MAX_JOIN_FRAME).await.unwrap(), SyncMsg::JoinProof { .. }));
+        let handshake = Handshake::new(&conn, joiner.key(), network.network_id, Purpose::Join).unwrap();
+        let mut request = serde_json::json!({
+            "type": "join_request", "join_token": token, "proof": handshake.prove(joiner),
+        });
+        if client_only {
+            request["client_only"] = true.into();
+        }
+        write_frame(&mut tx, &request).await.unwrap();
+        tx.finish().unwrap();
+        match receive(&mut rx, MAX_SYNC_FRAME).await.unwrap() {
+            SyncMsg::JoinResponse { .. } => Ok(()),
+            SyncMsg::Error { message } => Err(message),
+            _ => panic!("unexpected join response"),
+        }
+    };
+    tokio::join!(serve, request).1
+}
+
+async fn with_mirror(admin: &Identity) -> Arc<Network> {
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Request, Response, body::Incoming, service::service_fn};
+    use hyper_util::rt::TokioIo;
+
+    let network = Chain::new(admin).network(admin).await;
+    let mirror = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    network.lock_view().local.mode =
+        NetworkMode::Hosted { cloud_url: format!("http://{}", mirror.local_addr().unwrap()), relays: vec![] };
+    // Acknowledge each append with the submitted entry's head.
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = mirror.accept().await {
+            let append = service_fn(|req: Request<Incoming>| async move {
+                let body = req.into_body().collect().await?.to_bytes();
+                let mut data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let entry: ChainEntry = serde_json::from_value(data["entry"].take()).unwrap();
+                let head = serde_json::json!({"rev": entry.rev, "head_hash": hex_encode(&entry.entry_hash())});
+                Ok::<_, hyper::Error>(Response::new(Full::new(hyper::body::Bytes::from(head.to_string()))))
+            });
+            hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(socket), append).await.unwrap();
+        }
+    });
+    network
+}
+
+#[tokio::test]
+async fn client_only_join_preserves_invited_access_and_later_policy_changes() {
+    let (admin, phone, guest) = (Identity::generate(), Identity::generate(), Identity::generate());
+    let core = TestCore::start("admin");
+    let network = with_mirror(&admin).await;
+    let full = super::super::invites::InviteRequest {
+        admin: true,
+        inbound: Scope::Everyone,
+        outbound: Scope::Everyone,
+        expires_at: None,
+        ttl_secs: None,
+        hidden: false,
+        requested_by: None,
+    };
+    let token = network.create_invite(full.clone()).unwrap().join_token;
+    join_over_wire(&network, &core, &phone, &token, true).await.unwrap();
+    let mut machines = vec![];
+    network.merge_machine_views(&mut machines);
+    let [device] = machines.as_slice() else { panic!("expected one device") };
+    assert_eq!(device.admin, Some(true));
+    assert_eq!(device.inbound.as_deref(), Some("nobody"));
+    assert_eq!(device.outbound.as_deref(), Some("everyone"));
+    assert!(device.machine.temporary);
+    assert_eq!(device.state, "inbound_only");
+
+    let change = Op::SetPolicy { target: phone.key(), inbound: Scope::Everyone, outbound: Scope::Everyone };
+    network.append_op(&core, change).await.unwrap();
+    join_over_wire(&network, &core, &phone, &token, true).await.unwrap();
+    assert_eq!(network.lock_view().state.members[&phone.key()].policy.inbound, Scope::Everyone);
+
+    let delegated = super::super::invites::InviteRequest {
+        admin: false,
+        requested_by: Some(phone.key()),
+        hidden: true,
+        expires_at: Some(chain::clock() + 600),
+        ..full
+    };
+    let invite = network.create_invite(delegated).unwrap();
+    join_over_wire(&network, &core, &guest, &invite.join_token, true).await.unwrap();
+    let view = network.lock_view();
+    let member = &view.state.members[&guest.key()];
+    assert!(!member.admin);
+    assert_eq!(member.policy.inbound, Scope::Nobody);
+    assert_eq!(member.policy.expires_at, invite.expires_at_policy);
+    assert!(view.local.hidden.contains(&guest.key()));
+}
+
+#[tokio::test]
+async fn client_only_refusal_leaves_invite_usable_by_a_legacy_joiner() {
+    let (admin, phone, host) = (Identity::generate(), Identity::generate(), Identity::generate());
+    let core = TestCore::start("admin");
+    let network = with_mirror(&admin).await;
+    let token = "ab".repeat(32);
+    let mut invite = pending_invite(&token, chain::clock() + 60);
+    invite.expires_at_policy = None;
+    network.invites.lock().unwrap().insert(invite.id.clone(), invite);
+
+    let error = join_over_wire(&network, &core, &phone, &token, true).await.unwrap_err();
+    assert!(error.contains("outbound"), "{error}");
+    join_over_wire(&network, &core, &host, &token, false).await.unwrap();
+    let view = network.lock_view();
+    let policy = &view.state.members[&host.key()].policy;
+    assert_eq!(policy.inbound, Scope::Everyone);
+    assert_eq!(policy.outbound, Scope::Nobody);
 }
 
 #[test]

@@ -383,7 +383,7 @@ async fn remote_invite_rpc_allows_live_admin_and_denies_non_admin_and_demoted() 
 
     network.lock_view().state.members.get_mut(&admin_id).unwrap().admin = false;
     let redeem_err = network
-        .admit_join(&core, &conn, decoded.join_token, None, None)
+        .admit_join(&core, &conn, decoded.join_token, None, None, false)
         .await
         .expect_err("demoted admin invite must be rejected");
     assert!(redeem_err.contains("no longer an active admin"), "unexpected err: {redeem_err}");
