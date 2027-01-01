@@ -79,10 +79,15 @@ pub fn load(paths: &Paths, name: &str) -> Result<Option<Template>, RpcError> {
         return Ok(None);
     }
     let path = dir(paths).join(format!("{name}.md"));
+    let invalid = |e: &dyn std::fmt::Display| {
+        RpcError::new("invalid_template", format!("{}: {e}", path.display()), "see hc templates")
+    };
     match std::fs::read_to_string(&path) {
-        Ok(text) => parse(name, &text)
-            .map(Some)
-            .map_err(|e| RpcError::new("invalid_template", format!("{}: {e}", path.display()), "see hc templates")),
+        Ok(text) => parse(name, &text).map(Some).map_err(|e| invalid(&e)),
+        // Something at the template's path that can't be read as one (permissions, not UTF-8, a dangling
+        // symlink, a folder) is reported, never run as a same-named program. With nothing there to see,
+        // `name` is just a program.
+        Err(e) if std::fs::symlink_metadata(&path).is_ok() => Err(invalid(&format!("unreadable ({e})"))),
         Err(_) => Ok(None),
     }
 }
@@ -223,5 +228,30 @@ mod tests {
         assert!(!t.ready_when_quiet);
         assert!(parse("x", "no frontmatter").is_err());
         assert!(parse("x", "---\ndescription: d\n---\n").unwrap_err().contains("no command"));
+    }
+
+    #[test]
+    fn only_a_missing_template_file_is_no_template() {
+        let dir = crate::test_tmp().join(format!("hc-templates-{}", crate::platform::random_hex()));
+        let paths = Paths {
+            socket: dir.join("hc.sock"),
+            holder_socket: dir.join("holder.sock"),
+            state: dir.join("state"),
+            config: dir.join("config.toml"),
+        };
+        std::fs::create_dir_all(super::dir(&paths)).unwrap();
+        std::fs::write(super::dir(&paths).join("broken.md"), b"---\ncommand: pi \xff\n---\n").unwrap();
+        assert_eq!(load(&paths, "missing").unwrap(), None);
+        let err = load(&paths, "broken").unwrap_err();
+        assert_eq!(err.kind, "invalid_template");
+        assert!(err.message.contains("broken.md") && err.message.contains("unreadable"), "{}", err.message);
+        // Something named like a template that can't be read as one is reported, not run as a program.
+        std::fs::create_dir(super::dir(&paths).join("folder.md")).unwrap();
+        assert_eq!(load(&paths, "folder").unwrap_err().kind, "invalid_template");
+        // No templates folder to read (a file in its place) is still no template, so programs run.
+        std::fs::write(dir.join("file"), "").unwrap();
+        let no_dir = Paths { config: dir.join("file").join("config.toml"), ..paths };
+        assert_eq!(load(&no_dir, "broken").unwrap(), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
