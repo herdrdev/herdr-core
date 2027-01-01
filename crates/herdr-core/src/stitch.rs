@@ -231,6 +231,25 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// A small redraw can pass the restoration check. Don't cache the old
+    /// screen under the sequence of the new one.
+    fn refresh(mut self, initial: Vec<String>, restored: &[String]) -> Option<Self> {
+        if restored.len() != initial.len() {
+            return None;
+        }
+        let start = self.rows.len().checked_sub(initial.len())?;
+        for ((row, before), now) in self.rows[start..].iter_mut().zip(initial).zip(restored) {
+            if before != *now {
+                // A pinned header may have given way to history. Don't overwrite it.
+                if *row != before {
+                    return None;
+                }
+                row.clone_from(now);
+            }
+        }
+        Some(self)
+    }
+
     /// Covers `lines` of history: it reached the top, or holds that many.
     fn covers(&self, lines: usize) -> bool {
         self.top || self.rows.len().saturating_sub(self.screen) >= lines
@@ -259,12 +278,12 @@ struct StitchGuard {
 }
 
 impl StitchGuard {
-    fn finish(mut self) -> (Vec<u8>, u64) {
+    fn finish(mut self) -> (Vec<u8>, Option<u64>) {
         self.disarmed = true;
         self.cleanup()
     }
 
-    fn cleanup(&self) -> (Vec<u8>, u64) {
+    fn cleanup(&self) -> (Vec<u8>, Option<u64>) {
         let mut st = self.core.lock();
         st.stitching.remove(&self.id);
         let held = st.gates.entry(self.id).or_default().set_busy(false);
@@ -287,7 +306,7 @@ impl StitchGuard {
             }
         }
         let seq = st.output_seq.get(&self.id).copied().unwrap_or(0);
-        (held, seq)
+        (held, (!st.stitch_resized.remove(&self.id)).then_some(seq))
     }
 }
 
@@ -357,8 +376,11 @@ impl Core {
         let handle = tokio::spawn(async move {
             let _turn = turn;
             let result = core.scroll_and_read(id, lines, &cancelled).await;
-            let (held, seq) = guard.finish();
-            let capture = result?;
+            let (held, current) = guard.finish();
+            let (capture, seq) = result?;
+            if seq != current? {
+                return None;
+            }
             let answer = capture.answer(lines);
             if held.is_empty() {
                 cache_capture(&mut core.lock(), id, seq, capture);
@@ -370,7 +392,7 @@ impl Core {
         answer
     }
 
-    async fn scroll_and_read(&self, id: u32, lines: usize, cancelled: &AtomicBool) -> Option<Capture> {
+    async fn scroll_and_read(&self, id: u32, lines: usize, cancelled: &AtomicBool) -> Option<(Capture, u64)> {
         let deadline = Instant::now() + limit();
         let mut pace = STEP;
         let initial = self.settled(id, deadline, cancelled).await?;
@@ -384,7 +406,7 @@ impl Core {
         let mut probe_deadline = deadline;
         let probe = loop {
             match self.next_page(id, started, &mut pace, probe_deadline, stoppable).await {
-                Some((page, true)) => break page,
+                Some((page, true, _)) => break page,
                 Some(_) => {}
                 None if stoppable.is_some() => {
                     // A key or timeout can beat the redraw. Finish this same step so we
@@ -413,7 +435,8 @@ impl Core {
             ups += NOTCHES;
             let started = Instant::now();
             loop {
-                let Some((next, step_over)) = self.next_page(id, started, &mut pace, deadline, Some(cancelled)).await
+                let Some((next, step_over, _)) =
+                    self.next_page(id, started, &mut pace, deadline, Some(cancelled)).await
                 else {
                     valid = false;
                     break 'scroll;
@@ -452,7 +475,7 @@ impl Core {
                     // A slow redraw looks like the top: believe it after two quiet
                     // steps and then a quiet second (wheel events may still be queued).
                     Merge::Unchanged if step_over && still => {
-                        let Some(last) = self.quiet_page(id, deadline).await else {
+                        let Some((last, _)) = self.quiet_page(id, deadline).await else {
                             valid = false;
                             break 'scroll;
                         };
@@ -487,8 +510,9 @@ impl Core {
             }
         }
         self.wheel(id, false, ups);
-        let restored = self.put_back(id, &initial, &mut pace, ups).await;
-        (valid && restored).then_some(Capture { rows: history, screen: initial.len(), top, exact, stopped })
+        let (restored, seq) = self.put_back(id, &initial, &mut pace, ups).await?;
+        let capture = valid.then_some(Capture { rows: history, screen: initial.len(), top, exact, stopped })?;
+        Some((capture.refresh(initial, &restored)?, seq))
     }
 
     /// The probe moved a view someone scrolled up: one notch back, then let it draw.
@@ -543,7 +567,7 @@ impl Core {
         pace: &mut Duration,
         deadline: Instant,
         stoppable: Option<&AtomicBool>,
-    ) -> Option<(Vec<String>, bool)> {
+    ) -> Option<(Vec<String>, bool, u64)> {
         let seen = self.lock().output_seq.get(&id).copied();
         let mut measured = false;
         loop {
@@ -551,49 +575,53 @@ impl Core {
             if Instant::now() >= deadline || stoppable.is_some_and(|c| self.interrupted(id, c)) {
                 return None;
             }
-            let (printed, quiet) = {
-                let st = self.lock();
-                let sync = st.screens.get(&id).is_some_and(|s| s.dec_mode(2026));
-                let quiet = st.last_output.get(&id).is_none_or(|t| t.elapsed() >= SETTLE) && !sync;
-                (st.output_seq.get(&id).copied() != seen, quiet)
-            };
+            let st = self.lock();
+            let screen = st.screens.get(&id)?;
+            let seq = st.output_seq.get(&id).copied();
+            let printed = seq != seen;
+            let quiet = st.last_output.get(&id).is_none_or(|t| t.elapsed() >= SETTLE) && !screen.dec_mode(2026);
             if printed && !measured {
                 measured = true;
                 *pace = (*pace).max(started.elapsed() * 3).min(MAX_PACE);
             }
             let over = started.elapsed() >= *pace;
-            if (printed && quiet) || (!printed && over) {
-                return Some((self.rows(id)?, over));
+            if quiet && (printed || over) {
+                // Sample the rows and their sequence under the same lock as the quiet check.
+                return Some((screen.screen_rows(), over, seq.unwrap_or(0)));
             }
         }
     }
 
     /// The screen once a whole `MAX_PACE` passed with nothing printed: every
     /// queued wheel step has been drawn.
-    async fn quiet_page(&self, id: u32, deadline: Instant) -> Option<Vec<String>> {
+    async fn quiet_page(&self, id: u32, deadline: Instant) -> Option<(Vec<String>, u64)> {
         loop {
             let mut quiet = MAX_PACE;
-            if let (rows, true) = self.next_page(id, Instant::now(), &mut quiet, deadline, None).await? {
-                return Some(rows);
+            if let (rows, true, seq) = self.next_page(id, Instant::now(), &mut quiet, deadline, None).await? {
+                return Some((rows, seq));
             }
         }
     }
 
     /// Scrolls down until the screen matches where it started. A slow app gets
     /// as long as its `steps` queued wheel steps take at its pace.
-    async fn put_back(&self, id: u32, initial: &[String], pace: &mut Duration, steps: usize) -> bool {
+    async fn put_back(
+        &self,
+        id: u32,
+        initial: &[String],
+        pace: &mut Duration,
+        steps: usize,
+    ) -> Option<(Vec<String>, u64)> {
         let deadline = Instant::now() + RESTORE_MAX.max(*pace * steps as u32 + MAX_PACE);
         loop {
-            let Some((rows, over)) = self.next_page(id, Instant::now(), pace, deadline, None).await else {
-                return false;
-            };
+            let (rows, over, _) = self.next_page(id, Instant::now(), pace, deadline, None).await?;
             if similar(&rows, initial) {
                 // A slow app may still have wheel events queued: believe it once
                 // a whole second passed with nothing printed.
                 match self.quiet_page(id, deadline).await {
-                    Some(rows) if similar(&rows, initial) => return true,
+                    Some((rows, seq)) if similar(&rows, initial) => return Some((rows, seq)),
                     Some(_) => continue,
-                    None => return false,
+                    None => return None,
                 }
             }
             if over {
