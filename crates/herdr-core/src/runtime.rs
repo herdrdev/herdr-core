@@ -70,8 +70,8 @@ pub struct State {
     pub last_send: HashMap<(String, u32), u64>,
     /// Waits in progress by (caller, terminal): a parent waiting needs no note.
     pub waiting: HashMap<(String, u32), usize>,
-    /// Waited runs holding their `--rm` terminal through output collection.
-    pub waited_removals: HashSet<u32>,
+    /// Commands still collecting a `--rm` terminal's result.
+    pub removal_holds: HashMap<u32, usize>,
     /// A message was typed into this agent while it worked (so it sits in its
     /// queue) and no wait of its has returned since: who sent it.
     pub messages: HashMap<u32, Option<String>>,
@@ -220,6 +220,23 @@ fn finish_reason(killed: bool, stopping: bool, host_shutdown: bool) -> &'static 
         "host_shutdown"
     } else {
         "exited"
+    }
+}
+
+pub(crate) struct RemovalHold<'a> {
+    core: &'a Core,
+    id: u32,
+}
+
+impl Drop for RemovalHold<'_> {
+    fn drop(&mut self) {
+        let mut st = self.core.lock();
+        let count = st.removal_holds.get_mut(&self.id).expect("held removal");
+        *count -= 1;
+        if *count == 0 {
+            st.removal_holds.remove(&self.id);
+            self.core.remove_finished_auto_terminal(&mut st, self.id);
+        }
     }
 }
 
@@ -410,27 +427,35 @@ impl Core {
         {
             let _ = writeln!(io::stderr(), "core: cannot save screen of {}: {e}", crate::terminals::address(id));
         }
-        // `--rm`: gone now, unless a run or its parent is waiting for the result.
-        let rm = st.reg.terminals.get(&id).is_some_and(|t| {
-            !t.is_live()
-                && t.rm
-                && !st.waited_removals.contains(&id)
-                && !t
-                    .parent
-                    .as_ref()
-                    .is_some_and(|p| st.waiting.contains_key(&(crate::remote::stable_address(st, p), id)))
-        });
-        if rm {
+        self.remove_finished_auto_terminal(st, id);
+        self.prune(st);
+    }
+
+    pub(crate) fn hold_removal(&self, st: &mut State, id: u32) -> RemovalHold<'_> {
+        *st.removal_holds.entry(id).or_default() += 1;
+        RemovalHold { core: self, id }
+    }
+
+    fn remove_finished_auto_terminal(&self, st: &mut State, id: u32) {
+        if !st.removal_holds.contains_key(&id)
+            && st.reg.terminals.get(&id).is_some_and(|t| {
+                !t.is_live()
+                    && t.rm
+                    && !t
+                        .parent
+                        .as_ref()
+                        .is_some_and(|p| st.waiting.contains_key(&(crate::remote::stable_address(st, p), id)))
+            })
+        {
             self.remove(st, id);
         }
-        self.prune(st);
     }
 
     /// Forgets finished terminals past their retention. Runs when one finishes,
     /// at startup and on every list, so a quiet core keeps nothing too long.
     pub fn prune(&self, st: &mut State) {
         for gone in st.reg.expired(now_ms()) {
-            if !st.waited_removals.contains(&gone) {
+            if !st.removal_holds.contains_key(&gone) {
                 self.remove(st, gone);
             }
         }
