@@ -124,8 +124,7 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
             }
         };
         let holder = holder.clone();
-        std::thread::spawn(move || {
-            platform::prefer_this_thread();
+        platform::spawn_relay(move || {
             if let Err(e) = holder.serve(stream) {
                 let _ = writeln!(io::stderr(), "holder: core connection: {e}");
             }
@@ -190,7 +189,6 @@ impl Holder {
     }
 
     fn write_to_core(&self, generation: u64, mut stream: Stream, output: Arc<OutputQueue>) {
-        platform::prefer_this_thread();
         while let Some(write) = output.next() {
             if stream.write_all(write.frame()).is_err() {
                 output.abort(false);
@@ -269,7 +267,7 @@ impl Holder {
             (generation, output)
         };
         let holder = self.clone();
-        std::thread::spawn(move || holder.write_to_core(generation, writer, output));
+        platform::spawn_relay(move || holder.write_to_core(generation, writer, output));
 
         let result = self.commands(&mut stream, generation);
         let mut st = self.lock();
@@ -394,8 +392,7 @@ impl Holder {
             Ok((reader, mut writer, pty, child)) => {
                 let pid = child.id();
                 let (input, queued) = std::sync::mpsc::channel::<Vec<u8>>();
-                std::thread::spawn(move || {
-                    platform::prefer_this_thread();
+                platform::spawn_relay(move || {
                     for bytes in queued {
                         if writer.write_all(&bytes).is_err() {
                             break;
@@ -422,7 +419,7 @@ impl Holder {
                     },
                 );
                 let (holder, waiter) = (self.clone(), self.clone());
-                std::thread::spawn(move || holder.pump(id, serial, reader));
+                platform::spawn_relay(move || holder.pump(id, serial, reader));
                 std::thread::spawn(move || waiter.reap(id, serial, child));
                 proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid })
             }
@@ -432,7 +429,6 @@ impl Holder {
 
     /// Reads into the recovery tail even while between cores.
     fn pump(&self, id: u32, serial: u64, mut reader: impl Read) {
-        platform::prefer_this_thread();
         let mut buf = [0; TURN];
         loop {
             let n = match reader.read(&mut buf) {

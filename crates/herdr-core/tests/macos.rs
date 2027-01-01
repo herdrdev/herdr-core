@@ -25,21 +25,22 @@ fn responsible(pid: i64) -> i64 {
     unsafe { lookup(pid as libc::pid_t) as i64 }
 }
 
-/// The base priority of each thread: 31 by default, which compilers run at, or 37 for one that asked.
-fn priorities(pid: i64) -> Vec<i32> {
+/// The name and base priority of each thread.
+fn threads(pid: i64) -> Vec<(String, i32)> {
     const PROC_PIDLISTTHREADS: i32 = 6;
-    let mut threads = [0u64; 256];
-    let size = std::mem::size_of_val(&threads) as i32;
-    let read = unsafe { libc::proc_pidinfo(pid as i32, PROC_PIDLISTTHREADS, 0, threads.as_mut_ptr().cast(), size) };
+    let mut handles = [0u64; 256];
+    let size = size_of_val(&handles) as i32;
+    let read = unsafe { libc::proc_pidinfo(pid as i32, PROC_PIDLISTTHREADS, 0, handles.as_mut_ptr().cast(), size) };
     assert!(read > 0, "thread list for {pid}");
-    threads[..read as usize / size_of::<u64>()]
+    handles[..read as usize / size_of::<u64>()]
         .iter()
-        .filter_map(|thread| {
+        .filter_map(|&handle| {
             let mut info: libc::proc_threadinfo = unsafe { std::mem::zeroed() };
-            let size = std::mem::size_of_val(&info) as i32;
-            let info_ptr = (&raw mut info).cast();
-            let read = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTHREADINFO, *thread, info_ptr, size) };
-            (read == size).then_some(info.pth_priority)
+            let size = size_of_val(&info) as i32;
+            let to = (&raw mut info).cast();
+            let read = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTHREADINFO, handle, to, size) };
+            let name = unsafe { std::ffi::CStr::from_ptr(info.pth_name.as_ptr()) };
+            (read == size).then(|| (name.to_string_lossy().into(), info.pth_priority))
         })
         .collect()
 }
@@ -140,12 +141,23 @@ fn keys_go_ahead_of_builds_and_programs_do_not() {
     let program: i64 = text(&s, &id).split_whitespace().nth(1).unwrap().parse().unwrap();
     let holder = s.json(&["server", "status"])["holder"]["pid"].as_i64().unwrap();
 
-    let raised = |pid| priorities(pid).into_iter().filter(|p| *p == 37).count();
-    assert!(raised(core) >= 1, "the core's main thread: {:?}", priorities(core));
-    // From the core, to the program, from the program, to the core. macOS adds up to three of its own.
-    assert!(raised(holder) >= 4, "the holder's relays: {:?}", priorities(holder));
+    let mut connect = s.cmd().arg("connect").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
 
-    assert_eq!(priorities(program), [31], "a program in a terminal");
+    let raised = |pid, name: &str, count| {
+        wait_until(&format!("{count} raised {name} in {pid}"), || {
+            let named: Vec<_> = threads(pid).into_iter().filter(|(thread, _)| thread == name).collect();
+            named.len() == count && named.iter().all(|(_, priority)| *priority == 37)
+        });
+    };
+    raised(core, "main", 1);
+    raised(core, "relay", 2);
+    raised(holder, "relay", 4);
+    raised(connect.id() as i64, "main", 1);
+    raised(connect.id() as i64, "relay", 1);
+    connect.kill().unwrap();
+    connect.wait().unwrap();
+
+    assert_eq!(threads(program), [(String::new(), 31)], "a program in a terminal");
     let exec = s.hc(&["exec", "sh", "-c", "ps -o pri= -p $$"]);
     let exec: i32 = String::from_utf8(exec.stdout).unwrap().trim().parse().unwrap();
     assert!(exec <= 31, "a program without a terminal: {exec}");

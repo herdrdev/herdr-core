@@ -300,8 +300,16 @@ pub(crate) fn raise_nofile_limit() {
     }
 }
 
-/// Let a thread that carries keys or their echo run ahead of builds. Darwin gives
-/// one that never asks a compiler's priority. Programs started from it don't inherit this.
+/// Starts a thread that carries keys or their echo.
+pub(crate) fn spawn_relay(run: impl FnOnce() + Send + 'static) {
+    let relay = move || {
+        prefer_this_thread();
+        run()
+    };
+    std::thread::Builder::new().name("relay".into()).spawn(relay).expect("failed to spawn thread");
+}
+
+/// Runs this thread ahead of builds; programs it starts don't inherit that.
 pub(crate) fn prefer_this_thread() {
     #[cfg(target_os = "macos")]
     {
