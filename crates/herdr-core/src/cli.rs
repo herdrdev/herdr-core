@@ -277,6 +277,19 @@ fn interactive(json: bool) -> bool {
     !json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
+/// Reject literal `-` when stdin is not a terminal so piped payloads are never
+/// silently replaced with `-` and submitted.
+fn check_send_text(text: &str, stdin_is_terminal: bool) -> Result<(), RpcError> {
+    if text == "-" && !stdin_is_terminal {
+        return Err(RpcError::new(
+            "usage",
+            "`hc send` does not read stdin; refusing to send literal \"-\" when stdin is not a terminal",
+            "pass the message as an argument instead, e.g. `hc send <t> \"$(cat file)\"` or `xargs -0 -I{} hc send <t> {}`",
+        ));
+    }
+    Ok(())
+}
+
 fn call(paths: &Paths, method: &str, params: Value) -> Result<Value, RpcError> {
     let stream = client::connect_or_start(paths)?;
     client::call(&stream, method, params).map_err(|e| client::explain_closed(paths, e))
@@ -421,6 +434,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json: r, human }
         }
         Cmd::Send(mut p) => {
+            check_send_text(&p.text, std::io::stdin().is_terminal())?;
             p.caller = Some(caller());
             let r = call("terminal.send", to(&p))?;
             let started = match r["started"].as_bool() {

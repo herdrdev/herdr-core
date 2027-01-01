@@ -27,6 +27,28 @@ fn discoverable_errors_use_their_wire_codes() {
 }
 
 #[test]
+fn send_with_dash_and_piped_stdin_fails_without_starting_core() {
+    let s = Session::new();
+    let mut child = s
+        .cmd()
+        .args(["send", "inbox", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"long message body\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let err: Value = serde_json::from_slice(&out.stderr).expect("structured usage error");
+    assert_eq!(err["error"]["kind"], "usage");
+    assert!(err["error"]["message"].as_str().unwrap().contains("stdin"), "{err}");
+    assert!(err["error"]["hint"].as_str().unwrap().contains("$(cat file)"), "{err}");
+    assert!(err["error"]["hint"].as_str().unwrap().contains("xargs -0"), "{err}");
+    assert!(!s.socket().exists(), "refused send must not start core");
+}
+
+#[test]
 fn invalid_utf8_arguments_are_usage_errors_not_panics() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;

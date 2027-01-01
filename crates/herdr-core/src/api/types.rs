@@ -575,7 +575,7 @@ pub struct PlainSub {
 pub struct SendParams {
     /// The terminal: `t7`, a name, or `machine/t7`.
     pub terminal: String,
-    /// Pasted, then submitted with Enter.
+    /// Pasted, then submitted with Enter (argument only, never stdin; `-` is rejected when stdin is not a terminal).
     pub text: String,
     /// Type even if the program is blocked (it may answer its dialog).
     #[arg(long)]

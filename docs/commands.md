@@ -551,7 +551,7 @@ Usage: hc send [OPTIONS] <TERMINAL> <TEXT>
 
 Arguments:
   <TERMINAL>  The terminal: `t7`, a name, or `machine/t7`
-  <TEXT>      Pasted, then submitted with Enter
+  <TEXT>      Pasted, then submitted with Enter (argument only, never stdin; `-` is rejected when stdin is not a terminal)
 
 Options:
       --force              Type even if the program is blocked (it may answer its dialog)
