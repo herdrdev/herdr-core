@@ -470,6 +470,39 @@ pub fn manager_env() -> Option<BTreeMap<String, String>> {
     parse_busctl_environment(&out.stdout)
 }
 
+/// Moves a new terminal into a scope of its own, so systemd-oomd stops that
+/// terminal under memory pressure, not the holder and every terminal with it.
+/// The scope stops after the holder's unit, as the terminal did inside it.
+/// Best effort: without a user manager it stays in the holder's cgroup.
+pub fn own_scope(pid: u32) {
+    let Ok(run) = manager() else { return };
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let _ = Command::new("busctl")
+        .env("XDG_RUNTIME_DIR", run)
+        .args(["--user", "--timeout=1", "call"])
+        .args(scope_call(pid, &cgroup, &super::random_hex()[..8]))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn scope_call(pid: u32, cgroup: &str, tag: &str) -> Vec<String> {
+    let holder = cgroup.trim_end().rsplit('/').next().filter(|unit| unit.ends_with(".service"));
+    let mut call = ["org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager"]
+        .map(String::from)
+        .to_vec();
+    let props = if holder.is_some() { "3" } else { "2" };
+    let unit = format!("hc-terminal-{pid}-{tag}.scope");
+    call.extend(["StartTransientUnit", "ssa(sv)a(sa(sv))", &unit, "fail", props].map(String::from));
+    call.extend(["PIDs", "au", "1", &pid.to_string(), "CollectMode", "s", "inactive-or-failed"].map(String::from));
+    if let Some(holder) = holder {
+        call.extend(["Before", "as", "1", holder].map(String::from));
+    }
+    call.push("0".into());
+    call
+}
+
 fn parse_busctl_environment(reply_bytes: &[u8]) -> Option<BTreeMap<String, String>> {
     let reply_text = std::str::from_utf8(reply_bytes).ok()?;
     let mut header_fields = reply_text.trim().splitn(3, ' ');
@@ -557,6 +590,17 @@ pub fn apply_session(env: &mut BTreeMap<String, String>, manager: &BTreeMap<Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_terminal_gets_a_scope_that_stops_after_its_holder() {
+        let cgroup = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hc-hold-1a2b.service\n";
+        let call = super::scope_call(42, cgroup, "ab12").join(" ");
+        let unit = "StartTransientUnit ssa(sv)a(sa(sv)) hc-terminal-42-ab12.scope fail 3";
+        let props = "PIDs au 1 42 CollectMode s inactive-or-failed Before as 1 hc-hold-1a2b.service 0";
+        assert!(call.ends_with(&format!("{unit} {props}")), "{call}");
+        let call = super::scope_call(42, "0::/user.slice/user-1000.slice/session-3.scope\n", "ab12").join(" ");
+        assert!(call.ends_with("fail 2 PIDs au 1 42 CollectMode s inactive-or-failed 0"), "{call}");
+    }
+
     use std::collections::BTreeMap;
     use std::ffi::OsStr;
     use std::path::Path;
