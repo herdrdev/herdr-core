@@ -3,12 +3,38 @@
 use super::*;
 
 pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunResult, RpcError> {
+    if p.handoff {
+        if p.parent.is_some() {
+            return Err(RpcError::invalid_params("handoff terminals cannot have a parent"));
+        }
+        if p.wait {
+            return Err(RpcError::invalid_params("handoff does not wait"));
+        }
+        if p.argv.is_empty() && p.line.is_none() {
+            return Err(RpcError::invalid_params("give a command or template to hand off to"));
+        }
+        p.no_parent = true;
+        p.outlive_parent = true;
+        p.no_notify = true;
+    }
     // A template is found only by template lookup, never by terminal name.
     let template = match p.argv.first() {
         Some(name) => crate::templates::load(&core.paths, name)?,
         None => None,
     };
-    let first = template.as_ref().map(|t| crate::templates::first_message(t, &p.argv[1..].join(" ")));
+    let prompt = p.prompt.take();
+    let first = match &template {
+        Some(t) => {
+            let task = [p.argv[1..].join(" "), prompt.unwrap_or_default()]
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            Some(crate::templates::first_message(t, &task))
+        }
+        None => prompt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+    };
     match (&template, p.line.take(), p.argv.is_empty()) {
         // A shell line (VAR=value prefixes, quotes, ~); sh replaces itself with a single command.
         (Some(t), None, _) => p.argv = vec!["sh".into(), "-c".into(), t.command.clone()],
@@ -19,6 +45,7 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
         _ => return Err(RpcError::invalid_params("give argv or line, not both")),
     }
     let quiet_ready = template.as_ref().is_some_and(|t| t.ready_when_quiet);
+    let handoff = p.handoff;
     let caller = p.caller.clone();
     let timeout = if p.wait { Some(wait_timeout(core, p.timeout)?) } else { None }; // checked before it starts
     if p.wait {
@@ -33,7 +60,7 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
     }
     let id = started.id();
     let first_message = match first.filter(|text| !text.is_empty()) {
-        Some(text) => Some(core.first_message(id, quiet_ready, &text, caller.as_deref()).await),
+        Some(text) => Some(core.first_message(id, quiet_ready, &text, caller.as_deref(), handoff).await),
         None => None,
     };
     if let Some(failed) = first_message.as_ref().filter(|f| !f.sent) {

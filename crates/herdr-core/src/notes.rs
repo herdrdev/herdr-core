@@ -8,6 +8,14 @@ use crate::terminals::{Terminal, parse_id};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How `Core::tagged` marks a cross-agent message.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tag {
+    Message,
+    Reach,
+    Handoff,
+}
+
 /// Work that can't happen on the thread that noticed it.
 pub enum Job {
     /// Try to type pending notes into this parent.
@@ -192,10 +200,8 @@ impl Core {
         }
     }
 
-    /// Text from the agent `from` (a caller address) to the agent `to`, wrapped in
-    /// a tag that says who sent it. As is when either isn't an agent: a person,
-    /// a shell, a dialog. `reach`: also say how to answer (a worker's first message).
-    pub fn tagged(&self, from: Option<&str>, to: u32, text: &str, reach: bool) -> String {
+    /// How a cross-agent message should be wrapped.
+    pub fn tagged(&self, from: Option<&str>, to: u32, text: &str, mode: Tag) -> String {
         // `notes = false`: nothing hc adds on its own, tags included.
         if !self.notes_on() {
             return text.to_string();
@@ -208,15 +214,39 @@ impl Core {
             && target.is_some_and(|t| t.status.is_some())
         {
             let afar = crate::remote::display_address(&st, afar);
-            return format!("<hc from=\"{afar}\">{text}</hc>");
+            return match mode {
+                Tag::Handoff => format!("<hc from=\"{afar}\" type=\"handoff\">{text}</hc>"),
+                Tag::Message | Tag::Reach => format!("<hc from=\"{afar}\">{text}</hc>"),
+            };
         }
         match sender.filter(|s| s.reported && target.is_some_and(|t| t.reported)) {
-            Some(s) if reach => {
-                format!("<hc from=\"{}\" reach=\"hc send {} when done or stuck\">{text}</hc>", who(s), s.address)
-            }
-            Some(s) => format!("<hc from=\"{}\">{text}</hc>", who(s)),
+            Some(s) => match mode {
+                Tag::Reach => {
+                    format!("<hc from=\"{}\" reach=\"hc send {} when done or stuck\">{text}</hc>", who(s), s.address)
+                }
+                Tag::Handoff => format!("<hc from=\"{}\" type=\"handoff\">{text}</hc>", who(s)),
+                Tag::Message => format!("<hc from=\"{}\">{text}</hc>", who(s)),
+            },
             None => text.to_string(),
         }
+    }
+
+    /// Detaches `id` from `caller` when `caller` hands off to its own child,
+    /// so `id` keeps its own life after `caller` exits and stops notifying `caller`.
+    pub fn release_parent(&self, st: &mut State, caller: Option<&str>, id: u32) -> bool {
+        let caller = caller.map(|c| crate::remote::display_address(st, c));
+        let Some(t) = st.reg.terminals.get(&id) else { return false };
+        if caller.is_none() || t.parent != caller {
+            return false;
+        }
+        let was = t.clone();
+        let t = st.reg.terminals.get_mut(&id).expect("checked");
+        t.parent = None;
+        t.die_with_parent = false;
+        t.first_task_turn = None;
+        self.emit_from(st, "parent", id, serde_json::json!({"parent": null}), Some(&was));
+        self.save(st);
+        true
     }
 
     /// Children of `parent` that are stuck or gone with news it hasn't seen,
@@ -511,5 +541,91 @@ mod tests {
         t.reported = true;
         t.status = Some(idle);
         assert!(can_take_note(t), "its new program reported");
+    }
+
+    #[test]
+    fn tagged_marks_handoffs_without_reach_and_release_parent_detaches_only_callers_child() {
+        let root = crate::test_tmp().join(format!("hc-notes-handoff-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+        let (boss, kid, other) = {
+            let mut st = core.lock();
+            let boss = st
+                .reg
+                .create(NewTerminal { name: Some("boss".into()), argv: vec!["a".into()], ..Default::default() }, 0)
+                .unwrap();
+            let kid = st
+                .reg
+                .create(
+                    NewTerminal {
+                        parent: Some(crate::terminals::address(boss)),
+                        die_with_parent: true,
+                        argv: vec!["b".into()],
+                        ..Default::default()
+                    },
+                    0,
+                )
+                .unwrap();
+            let other = st
+                .reg
+                .create(
+                    NewTerminal {
+                        parent: Some("t99".into()),
+                        die_with_parent: true,
+                        argv: vec!["c".into()],
+                        ..Default::default()
+                    },
+                    0,
+                )
+                .unwrap();
+            for id in [boss, kid, other] {
+                let t = st.reg.terminals.get_mut(&id).unwrap();
+                t.reported = true;
+                t.status = Some(crate::status::Status {
+                    state: "idle".into(),
+                    kind: None,
+                    progress: None,
+                    app: String::new(),
+                    title: String::new(),
+                    msg: String::new(),
+                });
+            }
+            st.reg.terminals.get_mut(&kid).unwrap().first_task_turn = Some(0);
+            (boss, kid, other)
+        };
+        let boss_addr = crate::terminals::address(boss);
+        assert_eq!(
+            core.tagged(Some(&boss_addr), kid, "take over", Tag::Handoff),
+            format!("<hc from=\"{boss_addr} boss\" type=\"handoff\">take over</hc>")
+        );
+        assert_eq!(
+            core.tagged(Some(&boss_addr), kid, "take over", Tag::Reach),
+            format!("<hc from=\"{boss_addr} boss\" reach=\"hc send {boss_addr} when done or stuck\">take over</hc>")
+        );
+        assert_eq!(
+            core.tagged(Some("desk/t4"), kid, "remote", Tag::Handoff),
+            "<hc from=\"desk/t4\" type=\"handoff\">remote</hc>"
+        );
+        assert_eq!(core.tagged(Some("ppid:42"), kid, "human", Tag::Handoff), "human");
+
+        {
+            let mut st = core.lock();
+            assert!(!core.release_parent(&mut st, Some(&boss_addr), other), "must not release another parent's child");
+            assert!(st.reg.terminals[&other].parent.as_deref() == Some("t99"));
+            assert!(core.release_parent(&mut st, Some(&boss_addr), kid));
+            assert!(!core.release_parent(&mut st, Some(&boss_addr), kid), "idempotent once released");
+            let k = &st.reg.terminals[&kid];
+            assert_eq!(k.parent, None);
+            assert!(!k.die_with_parent);
+            assert_eq!(k.first_task_turn, None);
+        }
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

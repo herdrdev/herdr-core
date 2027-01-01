@@ -962,3 +962,58 @@ async fn tell_peer_frames_each_child_note_separately() {
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn forwarding_handoff_or_prompt_to_an_older_core_asks_for_an_update() {
+    let root = crate::test_tmp().join(format!("hc-handoff-old-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let machine: Machine = serde_json::from_value(json!({
+        "name": "box", "target": "box", "id": "box-id", "host": "box", "version": "0.1.23"
+    }))
+    .unwrap();
+    let (frames, _rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({"features": ["shell"]}), None);
+    {
+        let mut st = core.lock();
+        st.machines.push(machine.clone());
+        st.lines.insert(machine.id.clone(), LineState::Connected(line));
+    }
+    for (method, params) in [
+        ("terminal.run", json!({"argv": ["sh"], "handoff": true})),
+        ("terminal.run", json!({"argv": ["sh"], "prompt": "hi"})),
+        ("terminal.send", json!({"terminal": "t1", "text": "hi", "handoff": true})),
+    ] {
+        let err = forward_once(&core, &machine, method, params.clone()).await.unwrap_err();
+        assert_eq!(err.kind, "needs_update", "{method}: {err:?}");
+        assert!(err.hint.contains("hc machine update box"), "{err:?}");
+    }
+    let (pframes, _prx) = mpsc::unbounded_channel();
+    let pline = Line::new(pframes, &json!({"features": ["shell"]}), None);
+    {
+        let mut st = core.lock();
+        st.peers.insert(
+            "peer-old".into(),
+            Peer { name: "desk".into(), calls_me: "here".into(), outbox: Vec::new(), network: false },
+        );
+        st.peer_lines.insert("peer-old".into(), (Arc::new(Conn::default()), pline));
+    }
+    let err = forward_to(
+        &core,
+        &To::Peer { id: "peer-old".into(), name: "desk".into() },
+        "terminal.send",
+        json!({"terminal": "t1", "text": "hi", "handoff": true}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind, "needs_update");
+    assert!(err.hint.contains("hc machine update desk"));
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}

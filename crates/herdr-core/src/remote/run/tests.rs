@@ -50,3 +50,12 @@ async fn provisional_grants_survive_only_successful_or_ambiguous_launches() {
     drop(core);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn requires_handoff_detects_handoff_and_prompt_calls_only() {
+    assert!(!requires_handoff("terminal.run", &json!({"argv": ["sh"]})));
+    assert!(requires_handoff("terminal.run", &json!({"argv": ["sh"], "handoff": true})));
+    assert!(requires_handoff("terminal.run", &json!({"argv": ["sh"], "prompt": "hi"})));
+    assert!(!requires_handoff("terminal.send", &json!({"terminal": "t1", "text": "hi"})));
+    assert!(requires_handoff("terminal.send", &json!({"terminal": "t1", "text": "hi", "handoff": true})));
+}

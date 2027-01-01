@@ -7,7 +7,16 @@ use super::*;
 /// Flags given before the program stay; flags after the task are added.
 /// Also says whether those flags asked for --json.
 pub(super) fn flags_after_task(paths: &Paths, p: RunParams) -> Result<(RunParams, bool), RpcError> {
-    let Some((q, json)) = trailing_flags(paths, &p.argv)? else { return Ok((p, false)) };
+    let Some((Cli { cmd: Some(Cmd::Run(q)), json, .. },)) = trailing_flags(paths, &["run"], &p.argv)? else {
+        return Ok((p, false));
+    };
+    if p.prompt.is_some() && q.prompt.is_some() {
+        return Err(RpcError::new(
+            "usage",
+            "the argument '--prompt <PROMPT>' cannot be used multiple times",
+            "see `hc run --help`",
+        ));
+    }
     let merged = RunParams {
         argv: q.argv,
         name: q.name.or(p.name),
@@ -22,6 +31,7 @@ pub(super) fn flags_after_task(paths: &Paths, p: RunParams) -> Result<(RunParams
         keep: p.keep || q.keep,
         bg: p.bg || q.bg,
         timeout: q.timeout.or(p.timeout),
+        prompt: q.prompt.or(p.prompt),
         ..p
     };
     if merged.parent.is_some() && merged.no_parent {
@@ -30,20 +40,65 @@ pub(super) fn flags_after_task(paths: &Paths, p: RunParams) -> Result<(RunParams
     Ok((merged, json))
 }
 
+pub(super) fn handoff_flags_after_task(paths: &Paths, p: HandoffNewArgs) -> Result<(HandoffNewArgs, bool), RpcError> {
+    let Some((Cli { cmd: Some(Cmd::Handoff { action: HandoffCmd::New(q) }), json, .. },)) =
+        trailing_flags(paths, &["handoff", "new"], &p.argv)?
+    else {
+        return Ok((p, false));
+    };
+    if p.prompt.is_some() && q.prompt.is_some() {
+        return Err(RpcError::new(
+            "usage",
+            "the argument '--prompt <PROMPT>' cannot be used multiple times",
+            "see `hc handoff new --help`",
+        ));
+    }
+    if p.file.is_some() && q.file.is_some() {
+        return Err(RpcError::new(
+            "usage",
+            "the argument '--file <PATH>' cannot be used multiple times",
+            "see `hc handoff new --help`",
+        ));
+    }
+    let merged = HandoffNewArgs {
+        argv: q.argv,
+        name: q.name.or(p.name),
+        cwd: q.cwd.or(p.cwd),
+        on: q.on.or(p.on),
+        labels: [p.labels, q.labels].concat(),
+        keep: p.keep || q.keep,
+        prompt: q.prompt.or(p.prompt),
+        file: q.file.or(p.file),
+    };
+    if merged.prompt.is_some() && merged.file.is_some() {
+        return Err(RpcError::new(
+            "usage",
+            "--prompt and --file cannot be used together",
+            "see `hc handoff new --help`",
+        ));
+    }
+    Ok((merged, json))
+}
+
 /// The task with hc's flags moved out of it, parsed on their own (behind a
 /// `--`, so a flag missing its value can't take the template's name).
-fn trailing_flags(paths: &Paths, argv: &[String]) -> Result<Option<(RunParams, bool)>, RpcError> {
+fn trailing_flags(paths: &Paths, sub: &[&str], argv: &[String]) -> Result<Option<(Cli,)>, RpcError> {
     use clap::CommandFactory;
     if argv.len() < 2 || !matches!(crate::templates::load(paths, &argv[0]), Ok(Some(_))) {
         return Ok(None);
     }
     let cli = Cli::command();
-    let Some(run) = cli.find_subcommand("run") else { return Ok(None) };
+    let mut target = &cli;
+    for word in sub {
+        let Some(next) = target.find_subcommand(word) else { return Ok(None) };
+        target = next;
+    }
     let (mut flags, mut task) = (Vec::new(), Vec::new());
     let mut rest = argv[1..].iter();
     while let Some(a) = rest.next() {
         let long = a.strip_prefix("--").map(|l| l.split('=').next().unwrap_or(l));
-        match long.and_then(|l| run.get_arguments().chain(cli.get_arguments()).find(|arg| arg.get_long() == Some(l))) {
+        match long.and_then(|l| target.get_arguments().chain(cli.get_arguments()).find(|arg| arg.get_long() == Some(l)))
+        {
             Some(arg) => {
                 flags.push(a.clone());
                 if arg.get_action().takes_values() && !a.contains('=') {
@@ -56,12 +111,15 @@ fn trailing_flags(paths: &Paths, argv: &[String]) -> Result<Option<(RunParams, b
     if flags.is_empty() {
         return Ok(None);
     }
-    let args =
-        ["hc".to_string(), "run".into()].into_iter().chain(flags).chain(["--".into(), argv[0].clone()]).chain(task);
+    let args = std::iter::once("hc".to_string())
+        .chain(sub.iter().map(|s| (*s).to_string()))
+        .chain(flags)
+        .chain(["--".into(), argv[0].clone()])
+        .chain(task);
+    let help = format!("see `hc {} --help`", sub.join(" "));
     match Cli::try_parse_from(args) {
-        Ok(Cli { cmd: Some(Cmd::Run(q)), json, .. }) => Ok(Some((q, json))),
-        Ok(_) => Ok(None),
-        Err(e) => Err(RpcError::new("usage", usage_message(&e), "see `hc run --help`")),
+        Ok(parsed) => Ok(Some((parsed,))),
+        Err(e) => Err(RpcError::new("usage", usage_message(&e), help)),
     }
 }
 

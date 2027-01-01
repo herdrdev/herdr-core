@@ -1388,7 +1388,7 @@
                 "type": "null"
               }
             ],
-            "description": "Template runs: whether the first message went in."
+            "description": "Runs with a template or prompt: whether the first message went in."
           },
           "foreground": {
             "anyOf": [
@@ -1585,6 +1585,13 @@
       },
       "SendResult": {
         "properties": {
+          "released": {
+            "description": "With `handoff`: true when the target was the caller's child and was\ndetached so it stays alive after the caller exits.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "started": {
             "description": "Whether it went `working` within a few seconds; null when it doesn't\nreport status, so nobody can tell.",
             "type": [
@@ -2753,7 +2760,7 @@
       }
     },
     {
-      "description": "Start a program in a new terminal; or, when argv[0] names a template, start its command and send its body plus the rest of argv as the first message once the agent is ready. Returns once it runs (and the first message is sent or not).",
+      "description": "Start a program in a new terminal; or, when argv[0] names a template (or `prompt` is set), send the opening message once the agent is ready. Returns once it runs (and the first message is sent or not).",
       "errors": [
         {
           "code": -32602,
@@ -2899,6 +2906,15 @@
           }
         },
         {
+          "description": "Handoff launch: independent (no parent, stays alive when the caller\nends), tags any first message as a handoff without a reply hint.",
+          "name": "handoff",
+          "required": false,
+          "schema": {
+            "description": "Handoff launch: independent (no parent, stays alive when the caller\nends), tags any first message as a handoff without a reply hint.",
+            "type": "boolean"
+          }
+        },
+        {
           "description": "Recover a lost terminal in place using its OSC 7577 resume command, if available, or a shell.",
           "name": "keep",
           "required": false,
@@ -2993,6 +3009,18 @@
           "required": false,
           "schema": {
             "description": "Parent terminal (default: the terminal it is started from).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Message pasted and submitted once the program is ready (any OSC 7501\nagent, or a template with `ready: quiet`). With a template, appended\nafter its body and any task arguments.",
+          "name": "prompt",
+          "required": false,
+          "schema": {
+            "description": "Message pasted and submitted once the program is ready (any OSC 7501\nagent, or a template with `ready: quiet`). With a template, appended\nafter its body and any task arguments.",
             "type": [
               "string",
               "null"
@@ -3809,6 +3837,15 @@
           "schema": {
             "default": false,
             "description": "Type even if the program is blocked (it may answer its dialog).",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "One-way handoff: tag as a handoff without expecting a reply, and\nrelease the target if it is currently the caller's child.",
+          "name": "handoff",
+          "required": false,
+          "schema": {
+            "description": "One-way handoff: tag as a handoff without expecting a reply, and\nrelease the target if it is currently the caller's child.",
             "type": "boolean"
           }
         },
@@ -5365,7 +5402,7 @@
       }
     },
     {
-      "description": "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
+      "description": "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, parent, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
       "errors": [
         {
           "code": -32000,

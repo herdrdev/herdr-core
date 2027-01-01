@@ -135,6 +135,9 @@ Agents started inside an hc terminal become its children.
 They can report back with `hc send` and wait for their children with `hc wait --children all`.
 The parent gets notes when a child needs attention or ends.
 Children end with their parent unless started with `--outlive-parent`.
+To transfer ownership instead of delegating a child, use `hc handoff new` (starts
+an independent agent and delivers the brief once ready) or `hc handoff to` (sends
+a handoff brief to a live terminal and detaches it if it was your child).
 On Unix, ending a terminal hangs up its program and foreground job, rather than
 hunting down detached programs. Programs deliberately detached with `nohup` or
 `setsid` can keep running, including background servers (their ports stay busy).

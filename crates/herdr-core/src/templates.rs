@@ -130,11 +130,18 @@ pub(crate) fn ready_timeout() -> Duration {
 }
 
 impl Core {
-    /// Sends a template's first message once the agent is ready for input:
+    /// Sends an opening message once the agent is ready for input:
     /// its first status report (or, with `ready: quiet`, its output going quiet).
     /// Without that, nothing is typed: the screen may be a dialog.
-    /// From an agent, it says who asked and how to answer.
-    pub async fn first_message(&self, id: u32, quiet: bool, text: &str, from: Option<&str>) -> FirstMessage {
+    /// From an agent, it says who asked (with `reach` unless `handoff`).
+    pub async fn first_message(
+        &self,
+        id: u32,
+        quiet: bool,
+        text: &str,
+        from: Option<&str>,
+        handoff: bool,
+    ) -> FirstMessage {
         let not_sent = |reason: String| FirstMessage { sent: false, started: None, reason: Some(reason), turn: None };
         let live = |st: &State| st.reg.terminals.get(&id).is_some_and(|t| t.is_live());
         let deadline = tokio::time::Instant::now() + ready_timeout();
@@ -168,7 +175,8 @@ impl Core {
         if !live(&self.lock()) {
             return not_sent("it exited before it was ready".into());
         }
-        let text = self.tagged(from, id, text, true);
+        let mode = if handoff { crate::notes::Tag::Handoff } else { crate::notes::Tag::Reach };
+        let text = self.tagged(from, id, text, mode);
         loop {
             match self.send_first_task(id, &text).await {
                 Ok(sent) => {
