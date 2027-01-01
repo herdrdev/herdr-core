@@ -21,12 +21,6 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
     let quiet_ready = template.as_ref().is_some_and(|t| t.ready_when_quiet);
     let caller = p.caller.clone();
     let timeout = if p.wait { Some(wait_timeout(core, p.timeout)?) } else { None }; // checked before it starts
-    if p.wait {
-        // A pager in a real terminal waits for a person: a waited run would hang on it.
-        for pager in ["PAGER", "GIT_PAGER", "GH_PAGER"] {
-            p.env.insert(pager.into(), "cat".into());
-        }
-    }
     let (mut started, removal) = start(core, p, template).await?;
     if started.parent.as_ref().is_some_and(|p| p.contains('/')) && from_afar(core) {
         started.parent = caller.clone();
@@ -136,7 +130,10 @@ async fn start<'a>(
     // A caller on another machine has no folder here: home, then.
     let from_afar = p.caller.as_deref().is_some_and(|c| c.contains('/'));
     let cwd = crate::exec::folder(p.cwd.as_deref(), from_afar);
-    let env = child_env(crate::platform::program_env().await, p.env.clone());
+    // A pager in a real terminal waits for a person: a run nobody watches, waited or --bg, would hang on it.
+    // Not part of p.env, which is saved as the caller's own overrides.
+    let pagers = ["PAGER", "GIT_PAGER", "GH_PAGER"].map(|name| (name.to_string(), "cat".to_string()));
+    let env = child_env(crate::platform::program_env().await, pagers.into_iter().chain(p.env.clone()).collect());
     let identity = terminal_identity(&env);
     // Set once, at start: an explicit parent, else the calling terminal.
     let parent = match (&p.parent, &p.caller) {
