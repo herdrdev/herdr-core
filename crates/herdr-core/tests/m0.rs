@@ -254,6 +254,20 @@ fn hc_carries_the_license_of_everything_it_includes() {
 }
 
 #[test]
+fn a_reader_that_stops_early_ends_output_quietly() {
+    let s = Session::new();
+    // A reader gone before hc starts: every write fails, at once, whatever its size.
+    for args in [&["--licenses"][..], &["schema"], &["events"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = s.cmd().args(args).stdin(Stdio::null()).stdout(writer).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {stderr}");
+        assert!(stderr.is_empty(), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
 fn piped_errors_are_json_with_stable_exit_codes() {
     let s = Session::new();
     let (code, err) = s.err(&["no-such-command"]);
