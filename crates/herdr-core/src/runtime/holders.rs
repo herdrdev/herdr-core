@@ -347,10 +347,11 @@ impl Core {
         }
         // Never leave the link open with nobody reading: the holder would wait on us.
         let _ = reader.get_ref().shutdown(std::net::Shutdown::Both);
-        // Only our reading failed (a panic, a bad frame): a holder still there takes us
-        // back. Not while stopping: the goodbye holds `holder_start` until this link ends.
+        // EOF can mean just the connection closed. Give a live holder the same
+        // chance to take us back as on a read error, before sweeping its programs.
+        // Not while stopping: the goodbye holds `holder_start` until this link ends.
         let stopping = || self.lock().stopping || self.restart.load(std::sync::atomic::Ordering::SeqCst);
-        let mut relink = !matches!(ended, Ok(Ok(false))) && !stopping();
+        let mut relink = !stopping();
         let _starting = relink.then(|| self.holder_start.lock().unwrap_or_else(|p| p.into_inner()));
         relink &= !stopping(); // a stop that began meanwhile
         let mut st = self.lock();
@@ -364,7 +365,9 @@ impl Core {
             Ok(Err(error)) => format!("read error: {error}").into(),
             Err(_) => "reader panic".into(),
         };
-        if relink {
+        // An empty draining holder exits normally without a goodbye.
+        let owns_live = |t: &crate::terminals::Terminal| t.is_live() && t.holder.as_deref() == Some(instance.as_str());
+        if relink && (current || st.reg.terminals.values().any(owns_live)) {
             drop(st);
             // Fully closed first (its writer holds a copy): an older holder stuck
             // writing to us only lets go when our end is gone, not just shut down.
@@ -376,13 +379,7 @@ impl Core {
             st = self.lock();
         }
         // The holder is gone (drained, or died), and with it every program it ran.
-        let theirs: Vec<u32> = st
-            .reg
-            .terminals
-            .values()
-            .filter(|t| t.is_live() && t.holder.as_deref() == Some(instance.as_str()))
-            .map(|t| t.id())
-            .collect();
+        let theirs: Vec<u32> = st.reg.terminals.values().filter(|t| owns_live(t)).map(|t| t.id()).collect();
         let expectation =
             if !current && theirs.is_empty() && matches!(ended, Ok(Ok(_))) { "expected drain" } else { "unexpected" };
         holder_log::ended(Some(pid), Some(&instance), cause, theirs.len(), expectation);
