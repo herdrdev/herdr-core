@@ -108,6 +108,54 @@ hc machine add --name my-box --hidden --install --via '/path/to/vercel-sandbox.p
 hc run --bg --on my-box --cwd /vercel/app npm run build
 ```
 
+### NVIDIA OpenShell
+
+Reach an [OpenShell](https://docs.nvidia.com/openshell/latest/) sandbox through the ssh entry its CLI prints.
+`openshell sandbox exec` is not a way in: it ends the command after 4 MiB of input, and a connection sends more than that over time.
+
+The sandbox's policy must let programs open a terminal: list `/dev/pts` under `filesystem_policy.read_write`.
+Without it, nothing hc starts there gets a terminal. OpenShell reads filesystem rules only when it creates the sandbox,
+so a sandbox made without it has to be made again.
+Give the sandbox a main process that keeps running, such as `sleep infinity`:
+
+```sh
+openshell sandbox create --name my-box --from <image> --policy policy.yaml --detach -- sleep infinity
+openshell sandbox ssh-config my-box > ~/.config/openshell/my-box.ssh
+```
+
+OpenShell gives the sandbox's environment only to its ssh sessions: the certificate of the proxy it checks HTTPS through
+(`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`…), `--env` values and the placeholders of attached providers. A core that starts
+by itself takes the login environment instead, and agents there fail with "self signed certificate in certificate chain".
+So connect with a script that first gives the core there the session's environment.
+Save this as `~/.config/openshell/my-box.connect`:
+
+```sh
+# hc runs this with the command for the sandbox as $1.
+exec ssh -F ~/.config/openshell/my-box.ssh openshell-my-box.default '
+p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core
+if [ -x "$p" ]; then
+  "$p" server start
+  "$p" exec sh -c "[ -n \"\$OPENSHELL_SANDBOX\" ]" || "$p" server restart --fresh
+fi </dev/null >/dev/null 2>&1
+' "$1"
+```
+
+```sh
+hc machine add --name my-box --install --via 'sh ~/.config/openshell/my-box.connect'
+hc run --bg --on my-box --cwd /sandbox --name agent opencode
+```
+
+`default` in the host name is the OpenShell workspace. hc is copied into the sandbox's home and keeps running there
+between connections. The policy's filesystem and network rules apply to everything hc starts there.
+
+On every connection, the script starts a stopped core from the ssh session. If a running core lacks OpenShell's
+`OPENSHELL_SANDBOX` variable, `hc server restart --fresh` gives it the session's environment; running programs stay alive.
+If the core there crashes while nothing is connected, what it starts before the next connection lacks these variables.
+Programs keep the environment they started with: after changing a provider's credential, stop and start the sandbox.
+
+`openshell sandbox stop` ends the programs in the sandbox; after `openshell sandbox start` the machine reconnects
+and its files are still there. After `openshell sandbox delete`, forget it here with `hc machine rm my-box`.
+
 ## What runs where
 
 Your local core keeps the machine connection and combines terminal lists and events.
