@@ -47,15 +47,21 @@ fn newest_child(root: u32, procs: &[Proc]) -> Option<u32> {
                 | "ion"
         )
     };
-    if !procs.iter().any(|p| p.pid == root && shell(&p.name)) {
-        return None;
-    }
     let host = |name: &str| ["conhost.exe", "OpenConsole.exe"].iter().any(|h| name.eq_ignore_ascii_case(h));
-    procs
-        .iter()
-        .filter(|p| p.parent == root && p.pid != root && !host(&p.name))
-        .max_by_key(|p| p.started)
-        .map(|p| p.pid)
+    let mut current = root;
+    let mut seen = Vec::new();
+    while procs.iter().any(|p| p.pid == current && shell(&p.name)) && !seen.contains(&current) {
+        seen.push(current);
+        let Some(next) = procs
+            .iter()
+            .filter(|p| p.parent == current && p.pid != current && !host(&p.name))
+            .max_by_key(|p| p.started)
+        else {
+            break;
+        };
+        current = next.pid;
+    }
+    (current != root).then_some(current)
 }
 
 /// The job's live processes: a few per terminal, so read one by one (a
@@ -140,5 +146,14 @@ mod tests {
         for shell in ["cmd.exe", "PwSh.EXE", "powershell.exe", "nu.exe", "bash", "sh.exe"] {
             assert_eq!(newest_child(10, &[p(10, 1, shell), p(11, 10, "node.exe")]), Some(11), "{shell}");
         }
+    }
+
+    #[test]
+    fn nested_shells_follow_through_to_the_inner_program() {
+        let p = |pid, parent, started, name: &str| Proc { pid, parent, started, name: name.into() };
+        let procs =
+            [p(10, 1, 1, "cmd.exe"), p(11, 10, 2, "cmd.exe"), p(12, 11, 3, "ping.exe"), p(13, 12, 4, "helper.exe")];
+        assert_eq!(newest_child(10, &procs[..2]), Some(11));
+        assert_eq!(newest_child(10, &procs), Some(12));
     }
 }

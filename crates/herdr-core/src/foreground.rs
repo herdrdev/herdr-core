@@ -36,13 +36,15 @@ fn about(pid: i32, reported_cwd: impl FnOnce() -> Option<String>) -> Option<Fore
 
 /// A pseudo console has no foreground group: this is the program the
 /// platform put in front, with the folder and command line Windows keeps in
-/// its memory. None for a 32-bit process, whose own copy of them lives elsewhere.
+/// its memory (including 32-bit WoW64 processes).
 #[cfg(windows)]
 fn about(pid: i32, _reported_cwd: impl FnOnce() -> Option<String>) -> Option<Foreground> {
     use std::ffi::c_void;
     use std::mem::{MaybeUninit, size_of};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessBasicInformation, ProcessWow64Information,
+    };
     use windows_sys::Win32::Foundation::{HANDLE, UNICODE_STRING};
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::*;
@@ -54,7 +56,7 @@ fn about(pid: i32, _reported_cwd: impl FnOnce() -> Option<String>) -> Option<For
     let process = unsafe { OwnedHandle::from_raw_handle(raw) };
     let h = process.as_raw_handle() as HANDLE;
     let mut wow64 = 0;
-    if unsafe { IsWow64Process(h, &mut wow64) } == 0 || wow64 != 0 {
+    if unsafe { IsWow64Process(h, &mut wow64) } == 0 {
         return None;
     }
     let read = |at: *const c_void, into: *mut c_void, len: usize| {
@@ -65,30 +67,67 @@ fn about(pid: i32, _reported_cwd: impl FnOnce() -> Option<String>) -> Option<For
         let mut v = MaybeUninit::<T>::uninit();
         read(at, v.as_mut_ptr().cast(), size_of::<T>()).then(|| unsafe { v.assume_init() })
     }
-    let text = |s: UNICODE_STRING| -> Option<Vec<u16>> {
-        let mut buf = vec![0u16; s.Length as usize / 2];
-        read(s.Buffer.cast(), buf.as_mut_ptr().cast(), buf.len() * 2).then_some(buf)
+    let text = |buf_ptr: *const c_void, len_bytes: u16| -> Option<Vec<u16>> {
+        let mut buf = vec![0u16; len_bytes as usize / 2];
+        read(buf_ptr, buf.as_mut_ptr().cast(), buf.len() * 2).then_some(buf)
     };
 
-    let mut basic: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let size = size_of::<PROCESS_BASIC_INFORMATION>() as u32;
-    let status =
-        unsafe { NtQueryInformationProcess(h, ProcessBasicInformation, (&raw mut basic).cast(), size, &mut 0) };
-    if status != 0 || basic.PebBaseAddress.is_null() {
-        return None;
-    }
-    let peb: PEB = value(read, basic.PebBaseAddress.cast())?;
-    let params: RTL_USER_PROCESS_PARAMETERS = value(read, peb.ProcessParameters.cast())?;
-    // CurrentDirectory.DosPath: right after the standard handles, in what the SDK calls Reserved2.
-    let dir: UNICODE_STRING = value(read, peb.ProcessParameters.cast::<u8>().wrapping_add(0x38).cast())?;
-    let mut cwd = String::from_utf16(&text(dir)?).ok()?;
+    let (dir_utf16, image_utf16, cmd_utf16) = if wow64 != 0 {
+        #[repr(C)]
+        struct UnicodeString32 {
+            length: u16,
+            _max_length: u16,
+            buffer: u32,
+        }
+        let mut peb32: usize = 0;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                h,
+                ProcessWow64Information,
+                (&raw mut peb32).cast(),
+                size_of::<usize>() as u32,
+                &mut 0,
+            )
+        };
+        if status != 0 || peb32 == 0 {
+            return None;
+        }
+        // PEB32.ProcessParameters (+0x10) -> RTL_USER_PROCESS_PARAMETERS32:
+        // CurrentDirectory.DosPath (+0x24), ImagePathName (+0x38), CommandLine (+0x40).
+        let params: u32 = value(read, (peb32 as *const u8).wrapping_add(0x10).cast())?;
+        if params == 0 {
+            return None;
+        }
+        let base = params as usize as *const u8;
+        let read_s = |offset: usize| -> Option<Vec<u16>> {
+            let s: UnicodeString32 = value(read, base.wrapping_add(offset).cast())?;
+            text(s.buffer as usize as *const c_void, s.length)
+        };
+        (read_s(0x24)?, read_s(0x38)?, read_s(0x40)?)
+    } else {
+        let mut basic: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let size = size_of::<PROCESS_BASIC_INFORMATION>() as u32;
+        let status =
+            unsafe { NtQueryInformationProcess(h, ProcessBasicInformation, (&raw mut basic).cast(), size, &mut 0) };
+        if status != 0 || basic.PebBaseAddress.is_null() {
+            return None;
+        }
+        let peb: PEB = value(read, basic.PebBaseAddress.cast())?;
+        let params: RTL_USER_PROCESS_PARAMETERS = value(read, peb.ProcessParameters.cast())?;
+        // CurrentDirectory.DosPath: right after the standard handles, in what the SDK calls Reserved2.
+        let dir: UNICODE_STRING = value(read, peb.ProcessParameters.cast::<u8>().wrapping_add(0x38).cast())?;
+        let read_s = |s: UNICODE_STRING| text(s.Buffer.cast(), s.Length);
+        (read_s(dir)?, read_s(params.ImagePathName)?, read_s(params.CommandLine)?)
+    };
+
+    let mut cwd = String::from_utf16(&dir_utf16).ok()?;
     if cwd.len() > 3 && cwd.ends_with('\\') {
         cwd.pop(); // Windows keeps C:\dir\; only a drive's root has one
     }
-    let image = String::from_utf16(&text(params.ImagePathName)?).ok()?;
+    let image = String::from_utf16(&image_utf16).ok()?;
     let name = image.rsplit('\\').next().unwrap_or(&image).to_string();
 
-    let argv = crate::platform::split_command_line(text(params.CommandLine)?)
+    let argv = crate::platform::split_command_line(cmd_utf16)
         .ok()?
         .into_iter()
         .map(|arg| arg.to_string_lossy().into_owned())
