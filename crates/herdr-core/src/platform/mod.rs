@@ -300,6 +300,20 @@ pub(crate) fn raise_nofile_limit() {
     }
 }
 
+/// Let a thread that carries keys or their echo run ahead of builds. Darwin gives
+/// one that never asks a compiler's priority. Programs started from it don't inherit this.
+pub(crate) fn prefer_this_thread() {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        let error = unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0) };
+        if error != 0 {
+            let error = std::io::Error::from_raw_os_error(error);
+            let _ = writeln!(std::io::stderr(), "cannot raise thread priority: {error}");
+        }
+    }
+}
+
 pub fn core_executable(exe: &std::path::Path) -> std::path::PathBuf {
     #[cfg(target_os = "macos")]
     {

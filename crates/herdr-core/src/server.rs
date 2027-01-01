@@ -85,6 +85,7 @@ pub fn serve() -> io::Result<()> {
     let core = Core::start(paths, info)?;
     let bound = AsyncListener::bind(&socket)?;
 
+    platform::prefer_this_thread();
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut listener = AsyncListener::serve(bound)?;
         platform::start_logout_linger();

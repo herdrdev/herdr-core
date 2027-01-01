@@ -774,7 +774,9 @@ fn connect(paths: &Paths) -> Result<(), RpcError> {
     let mut to_core = stream.try_clone().map_err(|e| RpcError::internal(e.to_string()))?;
     let owed = std::sync::Arc::new(std::sync::Mutex::new(Owed::default()));
     let input = owed.clone();
+    crate::platform::prefer_this_thread();
     std::thread::spawn(move || {
+        crate::platform::prefer_this_thread();
         forward(&mut std::io::BufReader::new(&mut *crate::platform::console::stdin()), &mut to_core, &input);
         let mut owed = input.lock().unwrap();
         owed.input_done = true;

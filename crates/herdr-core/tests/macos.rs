@@ -25,6 +25,25 @@ fn responsible(pid: i64) -> i64 {
     unsafe { lookup(pid as libc::pid_t) as i64 }
 }
 
+/// The base priority of each thread: 31 by default, which compilers run at, or 37 for one that asked.
+fn priorities(pid: i64) -> Vec<i32> {
+    const PROC_PIDLISTTHREADS: i32 = 6;
+    let mut threads = [0u64; 256];
+    let size = std::mem::size_of_val(&threads) as i32;
+    let read = unsafe { libc::proc_pidinfo(pid as i32, PROC_PIDLISTTHREADS, 0, threads.as_mut_ptr().cast(), size) };
+    assert!(read > 0, "thread list for {pid}");
+    threads[..read as usize / size_of::<u64>()]
+        .iter()
+        .filter_map(|thread| {
+            let mut info: libc::proc_threadinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of_val(&info) as i32;
+            let info_ptr = (&raw mut info).cast();
+            let read = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTHREADINFO, *thread, info_ptr, size) };
+            (read == size).then_some(info.pth_priority)
+        })
+        .collect()
+}
+
 fn gui() -> bool {
     let domain = format!("gui/{}", unsafe { libc::getuid() });
     let available = Command::new("/bin/launchctl").args(["print", &domain]).output().unwrap().status.success();
@@ -104,6 +123,32 @@ fn launchd_core_and_program_survive_the_launcher_and_leave_no_job() {
     s.json(&["server", "stop"]);
     wait_until("program stopped", || !pid_alive(program));
     assert!(!s.socket().exists());
+}
+
+#[test]
+fn keys_go_ahead_of_builds_and_programs_do_not() {
+    if !gui() {
+        return;
+    }
+    let s = Session::new();
+    let core = s.json(&["server", "status"])["pid"].as_i64().unwrap();
+    if !independent(&s, core) {
+        return;
+    }
+    let id = run(&s, &["sh", "-c", "echo pid $$; exec sleep 300"]);
+    wait_until("program output", || text(&s, &id).contains("pid "));
+    let program: i64 = text(&s, &id).split_whitespace().nth(1).unwrap().parse().unwrap();
+    let holder = s.json(&["server", "status"])["holder"]["pid"].as_i64().unwrap();
+
+    let raised = |pid| priorities(pid).into_iter().filter(|p| *p == 37).count();
+    assert!(raised(core) >= 1, "the core's main thread: {:?}", priorities(core));
+    // From the core, to the program, from the program, to the core. macOS adds up to three of its own.
+    assert!(raised(holder) >= 4, "the holder's relays: {:?}", priorities(holder));
+
+    assert_eq!(priorities(program), [31], "a program in a terminal");
+    let exec = s.hc(&["exec", "sh", "-c", "ps -o pri= -p $$"]);
+    let exec: i32 = String::from_utf8(exec.stdout).unwrap().trim().parse().unwrap();
+    assert!(exec <= 31, "a program without a terminal: {exec}");
 }
 
 #[test]
