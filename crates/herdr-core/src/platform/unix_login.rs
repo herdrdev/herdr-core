@@ -120,6 +120,9 @@ pub(super) fn environment(exe: &OsStr, state: &Path, implicit: bool, remote: boo
             for key in super::SSH_LOGIN {
                 vars.remove(OsStr::new(key));
             }
+            // The capture shell itself sets SHLVL and _.
+            vars.remove(OsStr::new("SHLVL"));
+            vars.remove(OsStr::new("_"));
             // Session paths and SSH routing stay with the launcher.
             super::restored_environment(vars, seed, false)
         }
