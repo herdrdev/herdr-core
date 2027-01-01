@@ -76,8 +76,8 @@ pub fn sweep(tokens: &[String]) {
         return;
     }
     for (signal, wait) in [(libc::SIGHUP, 500), (libc::SIGTERM, 500), (libc::SIGKILL, 2000)] {
-        let mut pids = members(tokens);
-        if signal == libc::SIGHUP && pids.is_empty() {
+        let (mut pids, unreadable) = scan(tokens);
+        if signal == libc::SIGHUP && pids.is_empty() && unreadable {
             // A process's environment can be temporarily unreadable during exec.
             std::thread::sleep(Duration::from_millis(50));
             pids = members(tokens);
@@ -104,8 +104,13 @@ pub fn sweep(tokens: &[String]) {
 /// tool shell), but not their parents.
 #[cfg(unix)]
 pub fn members(tokens: &[String]) -> Vec<i32> {
+    scan(tokens).0
+}
+
+#[cfg(unix)]
+fn scan(tokens: &[String]) -> (Vec<i32>, bool) {
     if tokens.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let entries: std::collections::HashSet<Vec<u8>> =
         tokens.iter().map(|t| format!("{VAR}={t}").into_bytes()).collect();
@@ -114,8 +119,12 @@ pub fn members(tokens: &[String]) -> Vec<i32> {
     let (mut set, mut hc) = (std::collections::HashSet::new(), std::collections::HashSet::new());
     let live: Vec<(i32, i32, u64)> = processes().into_iter().filter(|(pid, ..)| *pid != me).collect();
     let oldest = oldest(tokens);
+    let mut unreadable = false;
     for &(pid, ..) in live.iter().filter(|(.., started)| *started >= oldest) {
-        let Some(env) = environ(pid) else { continue };
+        let Some(env) = environ(pid) else {
+            unreadable = true;
+            continue;
+        };
         let mut vars = env.split(|b| *b == 0);
         if vars.clone().any(|e| e == runtime) {
             hc.insert(pid);
@@ -132,7 +141,7 @@ pub fn members(tokens: &[String]) -> Vec<i32> {
             .collect();
         set.extend(children);
         if set.len() == before {
-            return set.into_iter().collect();
+            return (set.into_iter().collect(), unreadable);
         }
     }
 }
@@ -229,6 +238,29 @@ mod tests {
             child.kill().unwrap();
             child.wait().unwrap();
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn sweep_waits_if_a_new_process_has_no_readable_environment() {
+        let tokens = [token()];
+        let mut child = std::process::Command::new("sleep").arg("30").env_clear().spawn().unwrap();
+        let pid = child.id() as i32;
+        let candidate = processes().iter().any(|&(p, _, started)| p == pid && started >= oldest(&tokens));
+        let unreadable = environ(pid).is_none();
+
+        let start = Instant::now();
+        sweep(&tokens);
+        let elapsed = start.elapsed();
+        let still_running = child.try_wait().unwrap().is_none();
+        if still_running {
+            child.kill().unwrap();
+        }
+        child.wait().unwrap();
+
+        assert!(candidate && unreadable, "the child was new enough and had no readable environment");
+        assert!(elapsed >= Duration::from_millis(50), "sweep returned in {elapsed:?}");
+        assert!(still_running, "an unreadable environment is not enough to signal the child");
     }
 
     /// Linux: the same inside a time namespace whose clocks are shifted apart.
