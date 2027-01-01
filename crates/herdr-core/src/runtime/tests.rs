@@ -953,3 +953,88 @@ async fn cancelled_stitch_restores_viewport_before_releasing_busy_gate() {
     drop(core);
     remove_root(&root);
 }
+
+#[cfg(unix)]
+pub(super) fn make_pipe(path: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+}
+
+/// Opening a pipe for writing waits for a reader, like a disk that stalls. The
+/// reader comes by itself after a while, so blocked code fails instead of hanging.
+#[cfg(unix)]
+struct StalledDisk {
+    release: mpsc::Sender<()>,
+    reader: std::thread::JoinHandle<std::fs::File>,
+}
+
+#[cfg(unix)]
+impl StalledDisk {
+    fn at(path: PathBuf) -> Self {
+        make_pipe(&path);
+        let (release, released) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = released.recv_timeout(Duration::from_secs(2));
+            std::fs::File::open(path).unwrap()
+        });
+        Self { release, reader }
+    }
+
+    /// Lets the write through; whether it was still waiting for that.
+    fn release(self) -> (bool, std::fs::File) {
+        let waited = self.release.send(()).is_ok();
+        (waited, self.reader.join().unwrap())
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_blocked_screen_write_leaves_the_core_lock_free_and_the_screen_readable() {
+    let (core, root) = test_core();
+    let id = {
+        let mut st = core.lock();
+        let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() };
+        let id = st.reg.create(new, now_ms()).unwrap();
+        let mut screen = Screen::new(80, 24, 1 << 20);
+        screen.write(b"last words");
+        st.screens.insert(id, screen);
+        id
+    };
+    let snap = core.paths.state.join("screens").join(format!("{}.snap", crate::terminals::address(id)));
+    core.registry_writer_idle();
+    let disk = StalledDisk::at(snap.with_extension("tmp"));
+    core.finish(&mut core.lock(), id, Exit { code: Some(0), signal: None });
+    std::thread::sleep(Duration::from_millis(100));
+    let text = core.screen_text(&core.lock(), id);
+    let unlocked = core.state.try_lock().is_ok();
+    let recorded = || std::fs::read_to_string(core.paths.state.join("terminals.json")).unwrap().contains("exited");
+    let ahead = recorded();
+    let (waited, reader) = disk.release();
+    core.registry_writer_idle();
+    drop(reader);
+    let saved = Screen::restore(&std::fs::read(&snap).unwrap(), 1 << 20).unwrap().plain_text();
+    assert!(waited && unlocked, "a terminal that ends on a stalled disk must leave typing free");
+    assert!(text.unwrap().contains("last words"), "its screen reads the same before it is on disk");
+    assert!(!ahead && recorded(), "the record waits for its screen");
+    assert!(saved.contains("last words"));
+
+    let put = crate::put::dir(&core.paths.state, id);
+    std::fs::create_dir_all(&put).unwrap();
+    core.remove(&mut core.lock(), id);
+    let gone = core.screen_files.read(id).is_none();
+    core.registry_writer_idle();
+    let left = (snap.exists(), put.exists());
+    drop(core);
+    remove_root(&root);
+    assert!(gone);
+    assert_eq!(left, (false, false), "(screen, files) left behind");
+}
+
+#[cfg(unix)]
+impl Core {
+    fn registry_writer_idle(&self) {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(self.registry_writer.flush()).unwrap();
+    }
+}

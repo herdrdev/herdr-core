@@ -250,7 +250,7 @@ impl Core {
             let saved = if handover {
                 self.take_saved_screen(id)
             } else {
-                let _ = std::fs::remove_file(self.snapshot_path(id));
+                self.screen_files.forget(id);
                 None
             };
             let exact = saved.is_some();
