@@ -111,6 +111,11 @@ hc exec --on vps git status             # short command, exact output
 hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
 ```
 
+With core running, `hc network leave` removes this admin device from the herd
+when another admin remains. The last admin must keep access while other devices
+remain. Use `hc network leave --local-only` to forget credentials here only.
+Leaving with core stopped or as a non-admin also only clears local credentials.
+
 ### Herdr Network streams
 
 On a Herdr Network machine, `hc stream --on box -- cat` pipes binary stdin

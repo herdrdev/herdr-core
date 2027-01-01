@@ -5,6 +5,7 @@ mod app_plumbing;
 mod cloud;
 #[path = "../common/mod.rs"]
 mod common;
+mod leave;
 mod self_hosted;
 mod streams;
 
@@ -593,6 +594,10 @@ fn offline_worker_learns_signed_revocation_from_cloud() {
         let status = worker.json(&["network", "status"]);
         status["sync_state"] == "removed" && status["rev"] == rev
     });
+    worker.json(&["server", "stop"]);
+    let left = worker.json(&["network", "leave"]);
+    assert_eq!(left["revoked"], false);
+    assert!(left["note"].is_null());
 }
 
 #[test]

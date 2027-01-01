@@ -91,9 +91,9 @@ methods! { Ctx<'_>;
     "network.status" => network_status, Empty => NetworkStatusResult,
         "This core's network membership, relays, sync state, members, and local blocks.",
         errors ["denied", "internal"];
-    "network.leave" => network_leave, Empty => NetworkLeaveResult,
-        "Forget this core's local network credentials and disconnect network peers. Local terminals keep running.",
-        errors ["denied", "unavailable", "internal"];
+    "network.leave" => network_leave, NetworkLeaveParams => NetworkLeaveResult,
+        "Leave the network. An admin removes itself from the herd if another admin remains, unless local_only is set. Local terminals keep running.",
+        errors ["denied", "conflict", "unavailable", "internal"];
     "network.login.start" => network_login_start, NetworkLoginStartParams => NetworkLoginStartResult,
         "Start a hosted login and return the browser approval URL and code. Local only.",
         errors ["denied", "invalid_params", "config", "conflict", "unavailable", "cancelled"];
@@ -813,12 +813,12 @@ async fn network_status(core: Ctx<'_>, _: Empty) -> Result<NetworkStatusResult, 
     crate::network::status(core.core)
 }
 
-async fn network_leave(core: Ctx<'_>, _: Empty) -> Result<NetworkLeaveResult, RpcError> {
+async fn network_leave(core: Ctx<'_>, params: NetworkLeaveParams) -> Result<NetworkLeaveResult, RpcError> {
     if from_afar(core) {
         return Err(RpcError::new("denied", "leave a network from this core's console", ""));
     }
     core.network_login.cancel();
-    crate::network::leave(core.core).await
+    crate::network::leave(core.core, params).await
 }
 
 fn require_local_login(core: Ctx<'_>) -> Result<(), RpcError> {

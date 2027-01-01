@@ -3,7 +3,7 @@ use super::{TICKET_DOMAIN, bytes_resp, empty_resp, err_resp, json_resp, random_h
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use herdr_core::network::chain::{
-    ChainEntry, HybridSignature, LoginClaim, NetworkState, clock, hex_decode_32, hex_encode,
+    ChainEntry, HybridSignature, Identity, LoginClaim, NetworkState, Op, clock, hex_decode_32, hex_encode,
 };
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode, header};
@@ -17,7 +17,6 @@ use iroh_relay::server::{Access, AccessControl, ClientRequest, ConnectionId, Met
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
@@ -156,6 +155,8 @@ struct CloudState {
     head_and_chain_503: bool,
     force_403_not_live: bool,
     cut_relay: bool,
+    demote_on_append: Option<Identity>,
+    drop_append_reply: bool,
     hold_login: bool,
     login_conflict: bool,
     synthetic_head_rev_bump: u64,
@@ -194,6 +195,8 @@ impl MockCloud {
             head_and_chain_503: false,
             force_403_not_live: false,
             cut_relay: false,
+            demote_on_append: None,
+            drop_append_reply: false,
             hold_login: false,
             login_conflict: false,
             synthetic_head_rev_bump: 0,
@@ -208,7 +211,17 @@ impl MockCloud {
                     tokio::spawn(async move {
                         let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
                             let state = state.clone();
-                            async move { Ok::<_, Infallible>(handle_cloud_req(req, state).await) }
+                            async move {
+                                let append = req.uri().path().ends_with("/append");
+                                let response = handle_cloud_req(req, state.clone()).await;
+                                if append
+                                    && response.status().is_success()
+                                    && std::mem::take(&mut state.lock().unwrap().drop_append_reply)
+                                {
+                                    return Err(std::io::Error::other("lost append reply"));
+                                }
+                                Ok(response)
+                            }
                         });
                         let _ = hyper::server::conn::http1::Builder::new()
                             .timer(TokioTimer::new())
@@ -221,6 +234,25 @@ impl MockCloud {
             (addr, task)
         });
         Self { url: format!("http://{addr}"), state, task }
+    }
+
+    pub(super) fn stop(&self) {
+        self.task.abort();
+    }
+
+    pub(super) fn demote_on_next_append(&self, admin: Identity) {
+        self.state.lock().unwrap().demote_on_append = Some(admin);
+    }
+
+    pub(super) fn drop_next_append_reply(&self) {
+        self.state.lock().unwrap().drop_append_reply = true;
+    }
+
+    pub(super) fn self_revoked(&self, key: &str) -> bool {
+        self.state.lock().unwrap().networks.values().any(|(entries, state)| {
+            let last = entries.last().unwrap();
+            last.signer.to_string() == key && state.revoked.contains_key(&last.signer)
+        })
     }
 
     pub(super) fn saw_substring(&self, needle: &str) -> bool {
@@ -509,9 +541,16 @@ async fn handle_cloud_req(req: Request<Incoming>, state: Arc<Mutex<CloudState>>)
                     let expected_prev = v["expected_prev_hash"].as_str().unwrap_or_default();
                     let entry: ChainEntry = serde_json::from_value(v["entry"].clone()).unwrap();
                     let mut st = state.lock().unwrap();
+                    let demote = st.demote_on_append.take();
                     let Some((entries, net_state)) = st.networks.get_mut(&net_id) else {
                         return err_resp(StatusCode::NOT_FOUND, "unknown network");
                     };
+                    if let Some(admin) = demote {
+                        let op = Op::SetAdmin { target: caller, admin: false };
+                        let change = ChainEntry::sign_next(net_state, &op, &admin).unwrap();
+                        *net_state = net_state.apply_on_server(&change).unwrap().state;
+                        entries.push(change);
+                    }
                     if !net_state.is_live_admin(caller, clock()) {
                         return err_resp(StatusCode::FORBIDDEN, "caller is not a live network admin");
                     }

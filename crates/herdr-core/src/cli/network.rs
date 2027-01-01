@@ -67,8 +67,12 @@ pub(super) enum NetworkCmd {
     Login(NetworkLoginCmd),
     /// Show network membership, relays, sync state, members, and local blocks.
     Status,
-    /// Forget local network credentials and disconnect network peers (local terminals stay running).
-    Leave,
+    /// Leave the network. With core running, an admin removes itself from the herd if another admin remains.
+    Leave {
+        /// Forget local credentials without announcing removal to the herd.
+        #[arg(long)]
+        local_only: bool,
+    },
     /// Create a fresh self-hosted network using your own relay.
     New(NetworkNewArgs),
     /// Update the relay endpoint for a self-hosted network.
@@ -387,13 +391,15 @@ pub(super) fn network(
             };
             Ok(Out { human: format_network_status(&r), json: r })
         }
-        NetworkCmd::Leave => {
+        NetworkCmd::Leave { local_only } => {
             let r = if let Some(stream) = client::connect_if_listening(paths)? {
-                client::call(&stream, "network.leave", json!({}))?
+                client::call(&stream, "network.leave", json!({ "local_only": local_only }))?
             } else {
                 to(&crate::network::leave_offline(paths)?)
             };
-            let human = if r["left"] == true {
+            let human = if r["revoked"] == true {
+                "Left network and removed this device from the herd; local terminals are untouched.".into()
+            } else if r["left"] == true {
                 let mut msg = String::from("Left network; local terminals are untouched.");
                 if let Some(note) = r["note"].as_str().filter(|s| !s.is_empty()) {
                     msg.push_str(&format!("\n{note}"));

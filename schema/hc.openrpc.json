@@ -917,6 +917,10 @@
               "string",
               "null"
             ]
+          },
+          "revoked": {
+            "default": false,
+            "type": "boolean"
           }
         },
         "required": [
@@ -2330,7 +2334,7 @@
       }
     },
     {
-      "description": "Forget this core's local network credentials and disconnect network peers. Local terminals keep running.",
+      "description": "Leave the network. An admin removes itself from the herd if another admin remains, unless local_only is set. Local terminals keep running.",
       "errors": [
         {
           "code": -32000,
@@ -2338,6 +2342,13 @@
             "kind": "denied"
           },
           "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "conflict"
+          },
+          "message": "conflict"
         },
         {
           "code": -32000,
@@ -2356,7 +2367,18 @@
       ],
       "name": "network.leave",
       "paramStructure": "by-name",
-      "params": [],
+      "params": [
+        {
+          "description": "Forget local credentials without announcing removal to the herd.",
+          "name": "local_only",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Forget local credentials without announcing removal to the herd.",
+            "type": "boolean"
+          }
+        }
+      ],
       "result": {
         "name": "result",
         "schema": {

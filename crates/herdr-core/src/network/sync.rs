@@ -27,7 +27,7 @@ pub(super) const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const INVITE_TTL_SECS: u64 = 600;
 pub(super) const CHAIN_PAGE_LIMIT: usize = 256;
 
-const MAX_CAS_RETRIES: usize = 5;
+pub(super) const MAX_CAS_RETRIES: usize = 5;
 const MAX_HINTS: usize = 32;
 const MAX_BACKGROUND_PUSHES: usize = 32;
 const MAX_SYNC_CONNS_PER_PEER: usize = 4;
@@ -371,18 +371,7 @@ impl Network {
 
     pub(super) async fn append_op_locked(&self, core: &Arc<Core>, op: Op) -> io::Result<ChainEntry> {
         for _ in 0..=MAX_CAS_RETRIES {
-            let (client, entry) = {
-                let view = self.lock_view();
-                if view.local.equivocation.is_some() {
-                    return Err(denied("network is quarantined due to equivocation"));
-                }
-                if !view.state.is_live_admin(self.endpoint.id(), chain::clock()) {
-                    return Err(denied("this device is not a live network admin"));
-                }
-                let entry = ChainEntry::sign_next(&view.state, &op, &self.identity)?;
-                view.state.apply_entry(&entry)?;
-                (self.mirror_client(&view)?, entry)
-            };
+            let (client, entry) = self.prepare_append(&self.lock_view(), &op)?;
 
             match client.append(&self.identity, &entry).await {
                 Ok(AppendOutcome::Committed { rev, head_hash }) => {
@@ -405,17 +394,7 @@ impl Network {
                     return Ok(entry);
                 }
                 Ok(AppendOutcome::Conflict { head_rev, missing, has_more, .. }) => {
-                    let missing_len = missing.len();
-                    let diverged = page_diverged(&self.lock_view(), &missing);
-                    if !diverged && self.apply_committed_entries(core, missing).await? {
-                        return Err(denied("this device is no longer a live network member"));
-                    }
-                    let need_pull = diverged
-                        || missing_len >= CHAIN_PAGE_LIMIT
-                        || head_rev > self.lock_view().state.rev
-                        || has_more
-                        || missing_len == 0;
-                    if need_pull && self.pull_chain_pages(&client, core).await? {
+                    if self.resolve_conflict(core, &client, head_rev, missing, has_more).await? {
                         return Err(denied("this device is no longer a live network member"));
                     }
                 }
@@ -427,6 +406,42 @@ impl Network {
             }
         }
         Err(io::Error::other("network chain append conflicted repeatedly; please retry"))
+    }
+
+    pub(super) fn prepare_append(&self, view: &View, op: &Op) -> io::Result<(HttpClient, ChainEntry)> {
+        if view.local.equivocation.is_some() {
+            return Err(denied("network is quarantined due to equivocation"));
+        }
+        if !view.state.is_live_admin(self.endpoint.id(), chain::clock()) {
+            return Err(denied("this device is not a live network admin"));
+        }
+        let entry = ChainEntry::sign_next(&view.state, op, &self.identity)?;
+        view.state.apply_entry(&entry)?;
+        Ok((self.mirror_client(view)?, entry))
+    }
+
+    pub(super) async fn resolve_conflict(
+        &self,
+        core: &Arc<Core>,
+        client: &HttpClient,
+        head_rev: u64,
+        missing: Vec<ChainEntry>,
+        has_more: bool,
+    ) -> io::Result<bool> {
+        let missing_len = missing.len();
+        let diverged = page_diverged(&self.lock_view(), &missing);
+        if !diverged && self.apply_committed_entries(core, missing).await? {
+            return Ok(true);
+        }
+        if diverged
+            || missing_len >= CHAIN_PAGE_LIMIT
+            || head_rev > self.lock_view().state.rev
+            || has_more
+            || missing_len == 0
+        {
+            return self.pull_chain_pages(client, core).await;
+        }
+        Ok(false)
     }
 
     pub(super) async fn pull_chain_pages(&self, client: &HttpClient, core: &Arc<Core>) -> io::Result<bool> {

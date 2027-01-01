@@ -19,7 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+
+mod leave;
+pub(crate) use leave::{leave, leave_offline};
 
 const DEAD_END_SCOPE_ERR: &str =
     "cannot combine --inbound nobody and --outbound off: no device could connect in either direction";
@@ -767,51 +769,4 @@ fn status_with(
         SyncState::Offline
     };
     Ok(build_status(&local, state.as_ref(), &BTreeMap::new(), own, sync, None))
-}
-
-fn leave_local(paths: &Paths) -> io::Result<NetworkLeaveResult> {
-    if !paths.state.exists() {
-        return Ok(NetworkLeaveResult { left: false, network_id: None, own_key: None, note: None });
-    }
-    let _lock = store::lock_now(paths)?;
-    let saved = store::load_network(paths).ok().flatten();
-    let (network_id, own_key) = match &saved {
-        Some(local) => (Some(hex_encode(&local.network_id)), Some(local.public_key().to_string())),
-        None => (None, None),
-    };
-    let deleted_network = store::delete_network(paths)?;
-    let deleted_join = store::remove_if_exists(&store::pending_join_path(paths))?;
-    let deleted_login = store::remove_if_exists(&store::pending_login_path(paths))?;
-    let deleted_claim = store::remove_if_exists(&store::pending_claim_path(paths))?;
-    for path in [store::hints_path(paths), store::peer_relays_path(paths), store::udp_path(paths)] {
-        store::remove_if_exists(&path)?;
-    }
-    let left = deleted_network || deleted_join || deleted_login || deleted_claim;
-    let note = left.then(|| {
-        "local network credentials removed; remote membership and cloud device slots are unchanged (revoke from another admin device with `hc machine rm`)".to_string()
-    });
-    Ok(NetworkLeaveResult { left, network_id, own_key, note })
-}
-
-fn leave_rpc_error(err: io::Error) -> RpcError {
-    if err.kind() == io::ErrorKind::WouldBlock {
-        RpcError::new("unavailable", err.to_string(), "try again shortly")
-    } else {
-        RpcError::internal(err.to_string())
-    }
-}
-
-pub(crate) fn leave_offline(paths: &Paths) -> Result<NetworkLeaveResult, RpcError> {
-    leave_local(paths).map_err(leave_rpc_error)
-}
-
-pub(crate) async fn leave(core: &Arc<Core>) -> Result<NetworkLeaveResult, RpcError> {
-    core.network_enrollment.clear_invites();
-    let result = leave_local(&core.paths).map_err(leave_rpc_error)?;
-    reload(core).map_err(|e| RpcError::internal(e.to_string()))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while core.network().is_some() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    Ok(result)
 }

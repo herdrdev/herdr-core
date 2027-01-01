@@ -227,9 +227,18 @@ pub struct NetworkStatusResult {
     pub shadowed: Vec<NetworkShadowedMember>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct NetworkLeaveParams {
+    /// Forget local credentials without announcing removal to the herd.
+    #[serde(default)]
+    pub local_only: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct NetworkLeaveResult {
     pub left: bool,
+    #[serde(default)]
+    pub revoked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
