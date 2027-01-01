@@ -45,6 +45,20 @@ fn threads(pid: i64) -> Vec<(String, i32)> {
         .collect()
 }
 
+/// Waits until the main thread, which comes first, and then the relays have these.
+fn wait_for_priorities(pid: i64, expected: &[i32]) {
+    let start = std::time::Instant::now();
+    loop {
+        let threads = threads(pid);
+        let keys = threads.iter().enumerate().filter(|(at, (name, _))| *at == 0 || name == "relay");
+        if keys.map(|(_, (_, priority))| *priority).eq(expected.iter().copied()) {
+            return;
+        }
+        assert!(start.elapsed().as_secs() < 10, "{pid} should have {expected:?}: {threads:?}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn gui() -> bool {
     let domain = format!("gui/{}", unsafe { libc::getuid() });
     let available = Command::new("/bin/launchctl").args(["print", &domain]).output().unwrap().status.success();
@@ -142,18 +156,9 @@ fn keys_go_ahead_of_builds_and_programs_do_not() {
     let holder = s.json(&["server", "status"])["holder"]["pid"].as_i64().unwrap();
 
     let mut connect = s.cmd().arg("connect").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-
-    let raised = |pid, name: &str, count| {
-        wait_until(&format!("{count} raised {name} in {pid}"), || {
-            let named: Vec<_> = threads(pid).into_iter().filter(|(thread, _)| thread == name).collect();
-            named.len() == count && named.iter().all(|(_, priority)| *priority == 37)
-        });
-    };
-    raised(core, "main", 1);
-    raised(core, "relay", 2);
-    raised(holder, "relay", 4);
-    raised(connect.id() as i64, "main", 1);
-    raised(connect.id() as i64, "relay", 1);
+    wait_for_priorities(core, &[37, 37, 37]);
+    wait_for_priorities(holder, &[31, 37, 37, 37, 37]);
+    wait_for_priorities(connect.id() as i64, &[37, 37]);
     connect.kill().unwrap();
     connect.wait().unwrap();
 
