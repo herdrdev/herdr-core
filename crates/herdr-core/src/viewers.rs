@@ -422,6 +422,9 @@ impl Core {
             from = end;
         }
         now.extend(st.gates.entry(id).or_default().viewer_from(&bytes[from..], !automatic, viewer));
+        if !automatic {
+            self.wake(&st, id);
+        }
         if let Some(link) = st.link(id) {
             link.input(id, &now);
         }
@@ -459,6 +462,9 @@ impl Core {
         } else {
             Self::viewer(&mut st, conn, channel).filter(|(_, _, v)| !v.observe).map(|(id, _, _)| id)
         };
+        if let Some(id) = id.filter(|_| focused) {
+            self.wake(&st, id);
+        }
         if let Some(id) = id
             && st.screens.get(&id).is_some_and(|s| s.dec_mode(1004))
             && let Some(link) = st.link(id)

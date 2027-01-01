@@ -36,6 +36,7 @@ pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSI
 mod doc;
 mod put;
 mod run;
+pub(crate) mod sleep;
 mod types;
 use doc::*;
 use put::*;
@@ -43,6 +44,7 @@ pub use put::{begin_read, forget_puts};
 mod waiting;
 use run::*;
 pub(crate) use run::{child_env, not_stopping, tail, terminal_env, terminal_identity};
+use sleep::*;
 pub use types::*;
 use waiting::*;
 
@@ -135,6 +137,12 @@ methods! { Ctx<'_>;
         errors ["not_found", "machine_unknown", "live", "unavailable", "denied"];
     "terminal.keep" => terminal_keep, KeepParams => Public,
         "Set whether a live terminal restarts as a shell after loss, including death by signal without an exit code. Exit with a code and explicit kill close it. Recovery runs on every OS after a grace delay, except while the core stops/restarts or Windows reports session shutdown. Streams end on loss; reattach after restarted.", errors ["not_found", "invalid_params", "unavailable", "denied"];
+    "terminal.sleep" => terminal_sleep, TerminalParams => SleepResult,
+        "Stop everything a terminal runs and move its memory to swap (Linux). Typing, sending or focusing it wakes it. Refuses one that reports working.",
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params", "denied"];
+    "terminal.wake" => terminal_wake, TerminalParams => SleepResult,
+        "Let a sleeping terminal's programs run again.",
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "denied"];
     "terminal.label" => terminal_label, LabelParams => Public,
         "Set or remove labels (free-form `key=value`, never interpreted).",
         errors ["not_found", "machine_unknown", "invalid_params", "unavailable", "denied"];

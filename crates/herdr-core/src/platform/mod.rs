@@ -60,6 +60,36 @@ pub(crate) fn resume_executable() -> std::io::Result<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
+mod cgroup;
+/// Only Linux can stop a terminal's programs and move their memory out of RAM.
+#[cfg(not(target_os = "linux"))]
+mod cgroup {
+    use std::io;
+
+    fn unsupported<T>() -> io::Result<T> {
+        Err(io::Error::other("sleeping needs Linux"))
+    }
+
+    pub fn freeze(_: &str, _: u32) -> io::Result<()> {
+        unsupported()
+    }
+
+    pub fn thaw(_: &str) -> io::Result<()> {
+        unsupported()
+    }
+
+    pub fn thaw_abandoned(_: i32) {}
+
+    pub fn frozen(_: &str) -> io::Result<bool> {
+        unsupported()
+    }
+
+    pub fn reclaim(_: &str, _: impl Fn() -> bool) -> io::Result<(u64, u64)> {
+        unsupported()
+    }
+}
+pub use cgroup::{freeze, frozen, reclaim, thaw, thaw_abandoned};
+#[cfg(target_os = "linux")]
 pub mod systemd;
 #[cfg(unix)]
 mod unix_login;
@@ -259,6 +289,13 @@ pub fn prepare_holder() {
     if let Err(error) = macos_appkit::check_in() {
         eprintln!("holder: background app registration unavailable: {error}");
     }
+    #[cfg(target_os = "linux")]
+    cgroup::setup();
+}
+
+pub fn cleanup_terminal_groups() {
+    #[cfg(target_os = "linux")]
+    cgroup::remove_empty_terminal_groups();
 }
 
 pub fn login_session() -> Option<LoginSession> {

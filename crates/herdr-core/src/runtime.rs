@@ -64,6 +64,10 @@ pub struct State {
     pub queues: HashMap<u32, Arc<tokio::sync::Mutex<()>>>,
     pub sends: HashMap<u32, Arc<tokio::sync::Mutex<()>>>,
     pub foreground: HashMap<u32, Vec<oneshot::Sender<i32>>>,
+    /// Sleep and wake requests their holder hasn't answered: request -> (terminal, who asked).
+    pub sleeps: HashMap<u64, (u32, oneshot::Sender<proto::Asleep>)>,
+    /// The last request, never one an earlier core made: its answer may still come.
+    pub last_sleep_request: u64,
     /// Waits matching output: they get every byte viewers get.
     pub output_watch: HashMap<u32, Vec<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
     /// The turn of each caller's last send to a terminal, until a bare wait reports it.
@@ -131,6 +135,8 @@ pub struct Link {
     pub instance: String,
     /// Same build as this core: new terminals go here.
     pub current: bool,
+    /// It can put terminals to sleep (older builds can't).
+    pub sleeps: bool,
     bye: mpsc::Sender<()>,
     bye_rx: Option<mpsc::Receiver<()>>,
 }
@@ -375,6 +381,8 @@ impl Core {
         } else {
             reason
         };
+        self.record_asleep(st, id, false);
+        st.sleeps.retain(|_, (t, _)| *t != id);
         if let Some(t) = st.reg.terminals.get_mut(&id) {
             if let Some(resume) = &mut t.resume {
                 crate::resume::remove_launch(&self.paths.state, resume.launch.take().as_deref());
@@ -551,7 +559,7 @@ impl Core {
                     let hello = proto::json_frame(
                         proto::HELLO,
                         0,
-                        &proto::Hello { version: proto::VERSION, tail_offsets: true },
+                        &proto::Hello { version: proto::VERSION, tail_offsets: true, sleeps: true },
                     );
                     if io::Write::write_all(&mut stream, &hello).is_ok()
                         && io::Write::write_all(&mut stream, &proto::json_frame(proto::GOODBYE, 0, &mode)).is_ok()

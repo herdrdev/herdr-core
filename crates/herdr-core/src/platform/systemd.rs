@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::Bytes;
 
+mod shutdown_guard;
+use shutdown_guard::shutdown_guard;
+
 /// What the login session decides. Programs get it from the user manager as
 /// it is now; a service takes the caller's only when the caller isn't an ssh
 /// login (desktops that don't share theirs with systemd: i3, startx).
@@ -46,6 +49,7 @@ pub const SERVICE: &[&str] = &[
     "LISTEN_PID",
     "LISTEN_FDS",
     "LISTEN_FDNAMES",
+    super::cgroup::DELEGATED,
 ];
 
 pub(super) fn runtime_dir() -> PathBuf {
@@ -129,6 +133,7 @@ pub fn spawn(cmd: &Command, log: &Path, clean: bool) -> Option<io::Result<()>> {
         .envs(&env)
         .args(unit_args(&name, &dir.join("environment"), &unset, log, &here, version))
         .args(guarded.then(|| shutdown_order(cmd, log)).into_iter().flat_map(|order| [OsString::from("-p"), order]))
+        .args(delegation(cmd).into_iter().flat_map(|delegate| [OsString::from("-p"), delegate]))
         .args(command_arguments.iter().map(|argument| literal(argument)))
         .stdin(Stdio::null())
         .output();
@@ -148,19 +153,6 @@ pub fn spawn(cmd: &Command, log: &Path, clean: bool) -> Option<io::Result<()>> {
         let _ = std::fs::remove_dir_all(dir);
     }
     Some(started)
-}
-
-// The guard stays active across core upgrades. On shutdown, reversing the
-// holder -> guard -> core start order saves the core before shells can exit.
-fn shutdown_guard(log: &Path) -> String {
-    let hash = log
-        .parent()
-        .unwrap_or(log)
-        .as_os_str()
-        .as_encoded_bytes()
-        .iter()
-        .fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3));
-    format!("hc-shutdown-{hash:016x}.service")
 }
 
 fn ensure_shutdown_guard(run: &Path, log: &Path) -> io::Result<()> {
@@ -302,9 +294,22 @@ fn service_command_args(command: &Command, log_path: &Path, systemd_version: u32
     command_arguments
 }
 
+/// A holder gets its cgroup delegated, and the marker that tells it so; a core needs neither.
+fn delegation(cmd: &Command) -> Vec<OsString> {
+    if is_holder(cmd) {
+        vec!["Delegate=yes".into(), format!("Environment={}=1", super::cgroup::DELEGATED).into()]
+    } else {
+        Vec::new()
+    }
+}
+
 fn shutdown_order(cmd: &Command, log: &Path) -> OsString {
-    let order = if cmd.get_args().next().is_some_and(|arg| arg == "hold") { "Before" } else { "After" };
+    let order = if is_holder(cmd) { "Before" } else { "After" };
     format!("{order}={}", shutdown_guard(log)).into()
+}
+
+fn is_holder(cmd: &Command) -> bool {
+    cmd.get_args().next().is_some_and(|arg| arg == "hold")
 }
 
 // systemd expands $ in a service's command line; $$ is a plain $.
@@ -785,6 +790,13 @@ mod tests {
         assert!(process_output.status.success(), "{process_output:?}");
         assert!(process_output.stderr.is_empty(), "stderr must go to the log: {process_output:?}");
         assert_eq!(log_contents, format!("previous log\n{terminal_pid}\n{literal_argument}\n"));
+    }
+
+    #[test]
+    fn only_holders_get_their_cgroup_delegated() {
+        let delegation = |command: &str| super::delegation(Command::new("/bin/hc").arg(command));
+        assert_eq!(delegation("hold"), ["Delegate=yes", "Environment=HC_CGROUP_DELEGATED=1"]);
+        assert!(delegation("serve").is_empty());
     }
 
     #[test]

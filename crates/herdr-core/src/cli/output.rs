@@ -126,7 +126,10 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
         parent: None,
     });
     let rows = terminals.iter().zip(cells).map(|(t, row)| {
-        let (word, dot) = status(t);
+        let (mut word, dot) = status(t);
+        if t["asleep"] == true {
+            word += ", asleep";
+        }
         let place = place(t).unwrap_or_else(|| format!("{} \u{b7} {}", row[1], row[3]));
         let short =
             [row[0].as_str(), &place].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" \u{b7} ");
@@ -145,7 +148,8 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
 
 /// The facts an agent acts on; `hc get` has the full record.
 pub(super) fn short(t: &Value) -> Value {
-    let keep = ["address", "name", "template", "parent", "state", "turn", "exit_code", "signal", "reason", "cwd"];
+    let keep =
+        ["address", "name", "template", "parent", "state", "asleep", "turn", "exit_code", "signal", "reason", "cwd"];
     let mut out: serde_json::Map<String, Value> =
         keep.iter().filter_map(|k| t.get(*k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone()))).collect();
     if let Some(word) = crate::status::event_state(t) {
@@ -189,10 +193,13 @@ pub(super) fn describe_wait(r: &Value) -> String {
 
 pub(super) fn summary(t: &Value) -> String {
     match t["state"].as_str() {
-        Some("live") => match crate::status::event_state(t) {
-            Some(word) => format!("live, {word} (turn {})", t["turn"]),
-            None => "live".into(),
-        },
+        Some("live") => {
+            let asleep = if t["asleep"] == true { ", asleep" } else { "" };
+            match crate::status::event_state(t) {
+                Some(word) => format!("live, {word} (turn {}){asleep}", t["turn"]),
+                None => format!("live{asleep}"),
+            }
+        }
         _ => {
             let reason = t["reason"].as_str().unwrap_or("finished");
             match (t["exit_code"].as_i64(), t["signal"].as_i64()) {
@@ -201,6 +208,17 @@ pub(super) fn summary(t: &Value) -> String {
                 _ => format!("finished ({reason})"),
             }
         }
+    }
+}
+
+/// `t5 asleep: 312 MB in RAM before, 4 MB now`.
+pub(super) fn describe_sleep(r: &Value) -> String {
+    let t = r["terminal"].as_str().unwrap_or("?");
+    let mb = |key: &str| r[key].as_u64().map(|b| (b + (1 << 19)) >> 20);
+    match (r["asleep"] == true, mb("ram_before"), mb("ram_after")) {
+        (true, Some(before), Some(after)) => format!("{t} asleep: {before} MB in RAM before, {after} MB now"),
+        (true, ..) => format!("{t} asleep"),
+        _ => format!("{t} awake"),
     }
 }
 

@@ -319,6 +319,8 @@ const ON_A_TERMINAL: &[&str] = &[
     "terminal.rm",
     "terminal.label",
     "terminal.keep",
+    "terminal.sleep",
+    "terminal.wake",
     "terminal.read",
     "terminal.send",
     "terminal.keys",
@@ -495,8 +497,10 @@ pub(super) fn deadline_for(core: &Core, method: &str, params: &Value) -> Duratio
     };
     // Only the remote core knows whether argv names one of its templates.
     let ready = if method == "terminal.run" { crate::templates::ready_timeout() } else { Duration::ZERO };
+    let sleep = if method == "terminal.sleep" { crate::api::sleep::ANSWER } else { Duration::ZERO };
     config.machine_timeout()
         + ready
+        + sleep
         + if waits { Duration::from_secs_f64(wait.clamp(0.0, 86_400.0)) } else { Duration::ZERO }
 }
 

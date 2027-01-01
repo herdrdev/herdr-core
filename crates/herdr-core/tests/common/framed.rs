@@ -21,7 +21,12 @@ pub struct Framed {
 impl Framed {
     pub fn open(s: &Session) -> Framed {
         s.json(&["server", "start"]);
-        let stream = UnixStream::connect(s.socket()).unwrap();
+        Framed::open_at(&s.socket())
+    }
+
+    /// To a core already running at `socket`.
+    pub fn open_at(socket: &std::path::Path) -> Framed {
+        let stream = UnixStream::connect(socket).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut writer = stream;
         writeln!(writer, r#"{{"jsonrpc":"2.0","id":0,"method":"hello","params":{{"framed":true}}}}"#).unwrap();

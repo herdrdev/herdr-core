@@ -200,7 +200,7 @@ fn takeover_cancels_an_old_holder_pipe_stalled_under_conpty_output() {
         conn.write_all(&proto::json_frame(
             proto::HELLO,
             0,
-            &proto::Hello { version: proto::VERSION, tail_offsets: true },
+            &proto::Hello { version: proto::VERSION, tail_offsets: true, sleeps: true },
         ))
         .unwrap();
         let (kind, _, payload) = proto::read(&mut conn).unwrap().unwrap();

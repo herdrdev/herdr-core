@@ -80,6 +80,9 @@ State includes terminal records, saved screens and history, machine connections,
 Core and holder logs also live there. Treat the whole directory as private: terminal output and saved screens may contain secrets.
 State is not encrypted by core. Removing state is destructive, not a way to stop running programs safely.
 
+`hc sleep` asks the kernel to move a terminal's memory to swap, which may hold keys, tokens and conversations.
+Core does not encrypt swap. If someone could read the disk, use encrypted swap or full-disk encryption before you use it.
+
 ## Updates and signing
 
 ```sh

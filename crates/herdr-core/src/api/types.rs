@@ -443,6 +443,18 @@ pub struct KeepParams {
 }
 
 #[derive(Serialize, JsonSchema)]
+pub struct SleepResult {
+    pub terminal: String,
+    pub asleep: bool,
+    /// Bytes its programs had in RAM before going to sleep, and after (what zram holds of them is
+    /// not counted). Without swap most stays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ram_before: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ram_after: Option<u64>,
+}
+
+#[derive(Serialize, JsonSchema)]
 pub struct RemoveResult {
     pub removed: String,
 }

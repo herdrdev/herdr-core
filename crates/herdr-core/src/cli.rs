@@ -60,6 +60,10 @@ enum Cmd {
     Label(LabelParams),
     /// Keep a live terminal after loss (--off disables).
     Keep(crate::api::KeepParams),
+    /// Stop a terminal's programs and move their memory to swap until it's used (Linux).
+    Sleep(TerminalParams),
+    /// Let a sleeping terminal's programs run again.
+    Wake(TerminalParams),
     /// Paste text into a terminal and press Enter (waits for a person's unfinished draft).
     Send(SendParams),
     /// Wait for your children (--children any) or one terminal; a message to you also ends it.
@@ -517,6 +521,16 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             let human = describe(&r);
             Out { json: r, human }
         }
+        Cmd::Sleep(mut p) => {
+            (p.terminal, p.caller) = (pick(p.terminal)?, Some(caller()));
+            let r = call("terminal.sleep", to(&p))?;
+            Out { human: output::describe_sleep(&r), json: r }
+        }
+        Cmd::Wake(mut p) => {
+            p.terminal = pick(p.terminal)?;
+            let r = call("terminal.wake", to(&p))?;
+            Out { human: output::describe_sleep(&r), json: r }
+        }
         Cmd::Label(p) => {
             let r = call("terminal.label", to(&p))?;
             let human = describe(&r);
@@ -876,6 +890,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("rm", "terminal.rm"),
     ("label", "terminal.label"),
     ("keep", "terminal.keep"),
+    ("sleep", "terminal.sleep"),
+    ("wake", "terminal.wake"),
     ("send", "terminal.send"),
     ("wait", "terminal.wait"),
     ("keys", "terminal.keys"),

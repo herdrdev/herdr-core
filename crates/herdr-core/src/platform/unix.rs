@@ -848,8 +848,10 @@ impl Write for PtyIo {
 
 pub type Process = Child;
 
-/// Starts `argv` on a new terminal of `cols`x`rows`.
+/// Starts `argv` on a new terminal of `cols`x`rows`; on Linux, in `name`'s own cgroup when the holder has them.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 pub fn spawn_pty(
+    name: &str,
     argv: &[String],
     env: &std::collections::BTreeMap<String, String>,
     cwd: &str,
@@ -880,15 +882,29 @@ pub fn spawn_pty(
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));
+    #[cfg(target_os = "linux")]
+    let group = super::cgroup::prepare_terminal_group(name);
+    // The child reports join errors over the unused direction of the PTY wakeup socket.
+    #[cfg(target_os = "linux")]
+    let (joining, report_to) = (group.is_some(), stop.as_raw_fd());
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
+            }
+            // Join before exec so even the program's first child inherits the group.
+            #[cfg(target_os = "linux")]
+            if let Some(group) = &group {
+                group.join(report_to);
             }
             Ok(())
         });
     }
     let child = cmd.spawn()?;
+    #[cfg(target_os = "linux")]
+    if joining {
+        super::cgroup::report_join_error(name, stop_sender.as_raw_fd());
+    }
     Ok((Pty { master, stop, _stop_sender: stop_sender, signaled_foreground: AtomicI32::new(0) }, child))
 }
 

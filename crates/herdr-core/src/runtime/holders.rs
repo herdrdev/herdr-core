@@ -118,7 +118,8 @@ impl Core {
         path: &std::path::Path,
         answered: Option<mpsc::Sender<()>>,
     ) -> io::Result<Option<Vec<u32>>> {
-        let mut hello = serde_json::to_vec(&proto::Hello { version: proto::VERSION, tail_offsets: true })?;
+        let mut hello =
+            serde_json::to_vec(&proto::Hello { version: proto::VERSION, tail_offsets: true, sleeps: true })?;
         // Trailing JSON whitespace lets an aliased line-based core reply without changing holder compatibility.
         if platform::HOLDER_CAN_ALIAS_CORE {
             hello.push(b'\n');
@@ -172,8 +173,15 @@ impl Core {
                 }
             }
         });
-        let link =
-            Link { writer, pid: welcome.pid, instance: welcome.instance.clone(), current, bye, bye_rx: Some(bye_rx) };
+        let link = Link {
+            writer,
+            pid: welcome.pid,
+            instance: welcome.instance.clone(),
+            current,
+            sleeps: welcome.sleeps,
+            bye,
+            bye_rx: Some(bye_rx),
+        };
         if !current {
             // Another build/login or already draining: retain its programs, take no new work.
             link.send(&proto::frame(proto::DRAIN, 0, &[]));
@@ -270,6 +278,7 @@ impl Core {
                 link.input(id, &replies);
             }
             let reports = screen.take_status_reports();
+            self.record_asleep(st, id, h.asleep);
             let rec = st.reg.terminals.get_mut(&id).expect("live id");
             rec.title = screen.title();
             rec.win32_input = relay.win32_input;
@@ -471,6 +480,11 @@ impl Core {
                     let pgid = proto::parse::<proto::Foreground>(&payload).map_or(-1, |f| f.pgid);
                     for tx in st.foreground.remove(&id).unwrap_or_default() {
                         let _ = tx.send(pgid);
+                    }
+                }
+                proto::ASLEEP => {
+                    if let Ok(report) = proto::parse(&payload) {
+                        self.asleep(&mut st, id, report);
                     }
                 }
                 proto::BYE => {
