@@ -699,6 +699,9 @@ Options:
       --json
           JSON output even in a terminal
 
+      --records
+          Wait while any OSC 7501 child record of the terminal is still `working`. A root `done` or `idle` does not end the wait until no child record is `working`; blocked, error and exit still end it
+
       --output <OUTPUT>
           For programs, not agents: end when output printed after the wait started contains this text (plain text, escape sequences stripped). Blocked, error or exit end it too
 

@@ -88,6 +88,16 @@ pub fn event_state(data: &serde_json::Value) -> Option<&str> {
         .or_else(|| data["records"].as_object()?.values().find_map(|s| s["state"].as_str().filter(|w| *w == "blocked")))
 }
 
+/// Whether any child OSC 7501 record of the terminal is still `working`.
+pub fn records_working(t: &Terminal) -> bool {
+    t.records.values().any(|s| s.state == "working")
+}
+
+/// Whether a `status` event's `records` map still contains a `working` child record.
+pub fn event_records_working(data: &serde_json::Value) -> bool {
+    data["records"].as_object().is_some_and(|m| m.values().any(|s| s["state"] == "working"))
+}
+
 fn working(t: &Terminal) -> bool {
     t.status.as_ref().is_some_and(|s| s.state == "working")
 }
