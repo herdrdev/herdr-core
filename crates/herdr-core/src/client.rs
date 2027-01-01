@@ -292,9 +292,26 @@ pub(crate) fn wait_for_startup(
 
 const CLOSED: &str = "the core closed the connection";
 
+/// What to check before repeating a cut-off call that may have taken effect:
+/// run again blindly, it would start a second terminal or paste the text twice.
+pub fn check_first(method: &str, params: &Value) -> Option<String> {
+    match method {
+        "terminal.run" => {
+            Some("the terminal may have been started: check hc ls --all before running the command again".into())
+        }
+        "terminal.send" => {
+            let t = params["terminal"].as_str()?;
+            Some(format!(
+                "the text may be in {t}, perhaps without Enter: check hc read {t} --lines 100 before sending it again"
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// A call the core cut off: if a core answers again soon it was a restart
-/// (an update, usually) and the command can simply run again.
-pub fn explain_closed(paths: &Paths, err: RpcError) -> RpcError {
+/// (an update, usually) and the command can run again, after the `check` if it has one.
+pub fn explain_closed(paths: &Paths, err: RpcError, check: Option<String>) -> RpcError {
     if err.message != CLOSED {
         return err;
     }
@@ -306,15 +323,16 @@ pub fn explain_closed(paths: &Paths, err: RpcError) -> RpcError {
             return RpcError::new(
                 "unavailable",
                 "the core restarted while this ran (an update?)",
-                "run the command again; terminals kept running",
+                check.unwrap_or_else(|| "run the command again; terminals kept running".into()),
             );
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    let again = check.unwrap_or_else(|| "run the command again to start it".into());
     RpcError::new(
         "unavailable",
         "the core stopped while this ran",
-        "run the command again to start it; see core.log in the state directory if it keeps stopping",
+        format!("{again}; see core.log in the state directory if the core keeps stopping"),
     )
 }
 
