@@ -109,6 +109,13 @@ pub fn merge_env(
     env.extend(extra);
 }
 
+/// Device and inode identify the filesystem endpoint instance.
+pub(crate) fn endpoint_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 // --- Files -----------------------------------------------------------------
 
 /// Default homes for state and config (XDG_STATE_HOME / XDG_CONFIG_HOME win).

@@ -13,6 +13,12 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+fn remove_endpoint_if_same(path: &Path, identity: (u64, u64)) {
+    if platform::endpoint_identity(path).ok() == Some(identity) {
+        platform::remove_endpoint(path);
+    }
+}
+
 tokio::task_local! {
     static CANCEL_ON_DISCONNECT: Arc<Cancellation>;
 }
@@ -62,6 +68,7 @@ pub fn serve() -> io::Result<()> {
     paths.create_dirs()?;
     let mut lock =
         std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(paths.state.join("core.lock"))?;
+    let lock_path = paths.state.join("core.lock");
     // Someone else holds the lock: they serve (or are handing over to whoever
     // starts the next core). Waiting here would start an unwanted core after a stop.
     if !platform::try_lock(&lock) {
@@ -84,6 +91,8 @@ pub fn serve() -> io::Result<()> {
     // Adopt the holder's terminals before anyone can talk to us.
     let core = Core::start(paths, info)?;
     let bound = AsyncListener::bind(&socket)?;
+    let lock_identity = platform::endpoint_identity(&lock_path)?;
+    let socket_identity = platform::endpoint_identity(&socket)?;
 
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut listener = AsyncListener::serve(bound)?;
@@ -109,6 +118,14 @@ pub fn serve() -> io::Result<()> {
         tokio::spawn(core.clone().expire_image_answers());
         let term = platform::termination();
         tokio::pin!(term);
+        let interval_ms = std::env::var("HC_LIVENESS_INTERVAL_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(10_000);
+        let mut liveness = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
+        liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut endpoint_lost = false;
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
@@ -123,15 +140,31 @@ pub fn serve() -> io::Result<()> {
                     }
                 }
                 _ = core.stop.notified() => break,
+                _ = liveness.tick() => {
+                    if platform::endpoint_identity(&socket).ok() != Some(socket_identity)
+                        || platform::endpoint_identity(&lock_path).ok() != Some(lock_identity)
+                    {
+                        endpoint_lost = true;
+                        break;
+                    }
+                }
                 // Keep programs/screens, but only an explicit restart preserves environment.
                 _ = &mut term => {
-                    crate::restart::on_sigterm(&core);
+                    if platform::endpoint_identity(&socket).ok() == Some(socket_identity)
+                        && platform::endpoint_identity(&lock_path).ok() == Some(lock_identity)
+                    {
+                        crate::restart::on_sigterm(&core);
+                    } else {
+                        endpoint_lost = true;
+                    }
                     break;
                 }
             }
         }
-        platform::remove_endpoint(&socket);
-        finish(&core).await
+        if !endpoint_lost {
+            remove_endpoint_if_same(&socket, socket_identity);
+        }
+        if endpoint_lost { Ok(()) } else { finish(&core).await }
     })
 }
 
