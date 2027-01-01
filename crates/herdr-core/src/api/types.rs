@@ -162,8 +162,13 @@ fn cli_seconds(s: &str) -> Result<f64, String> {
 /// Seconds from a request, checked before anything happens.
 pub(super) fn seconds(s: Option<f64>) -> Result<Option<Duration>, RpcError> {
     s.map(|s| {
-        Duration::try_from_secs_f64(s)
-            .map_err(|_| RpcError::invalid_params(format!("timeout must be 0 or more seconds, not {s}")))
+        let d = Duration::try_from_secs_f64(s)
+            .map_err(|_| RpcError::invalid_params(format!("timeout must be 0 or more seconds, not {s}")))?;
+        // A wait ends at now + d: past what the clock can hold, adding it would crash the core.
+        match std::time::Instant::now().checked_add(d) {
+            Some(_) => Ok(d),
+            None => Err(RpcError::invalid_params(format!("timeout {s} is too long"))),
+        }
     })
     .transpose()
 }
