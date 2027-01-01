@@ -52,8 +52,8 @@ mod ipc;
 mod tcp;
 
 pub use ipc::{
-    AsyncListener, AsyncRead, AsyncWrite, BoundListener, Listener, Stream, connect, listen, remove_endpoint,
-    reply_closed,
+    AsyncListener, AsyncRead, AsyncWrite, BoundListener, Listener, Stream, connect, connect_error, listen,
+    remove_endpoint, reply_closed,
 };
 
 /// Replacing a binary needs write and search permission on its folder, not
@@ -96,10 +96,6 @@ pub fn may_autostart(_explicit: bool) -> Result<(), crate::rpc::RpcError> {
 
 pub fn status_may_start_core() -> bool {
     true
-}
-
-pub fn connect_error(_error: &io::Error, _existing_only: bool) -> Option<crate::rpc::RpcError> {
-    None
 }
 
 pub fn merge_env(
