@@ -381,12 +381,14 @@ impl Holder {
                 ),
             );
         }
-        let started = platform::spawn_pty(&spec.argv, &spec.env, &spec.cwd, spec.cols, spec.rows)
+        let name = crate::terminals::address(id);
+        let started = platform::spawn_pty(&name, &spec.argv, &spec.env, &spec.cwd, spec.cols, spec.rows)
             .and_then(|(pty, child)| Ok((pty.reader()?, pty.writer()?, pty, child)));
         let frame = match started {
             Err(e) => {
                 let error = format!("cannot start {:?}: {e}", spec.argv.first().map_or("", |s| s.as_str()));
-                let _ = writeln!(io::stderr(), "holder: {}: {error}", crate::terminals::address(id));
+                let _ = writeln!(io::stderr(), "holder: {name}: {error}");
+                platform::cleanup_terminal_groups();
                 proto::json_frame(proto::SPAWN_FAILED, id, &proto::SpawnFailed { error })
             }
             Ok((reader, mut writer, pty, child)) => {
@@ -477,6 +479,8 @@ impl Holder {
         let exit = Exit { code, signal };
         let exited = Instant::now();
         let mut st = self.lock();
+        // Hold the lock so cleanup can't remove a new group before its child joins.
+        platform::cleanup_terminal_groups();
         while let Some(t) = st.terms.get(&id).filter(|t| t.serial == serial && !t.reader_done) {
             // Its output goes first: time a slow core holds the reader back doesn't count.
             let Some(since) = t.drains_since else {

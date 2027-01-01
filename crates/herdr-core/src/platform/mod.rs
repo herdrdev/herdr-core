@@ -60,6 +60,8 @@ pub(crate) fn resume_executable() -> std::io::Result<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
+mod cgroup;
+#[cfg(target_os = "linux")]
 pub mod systemd;
 #[cfg(unix)]
 mod unix_login;
@@ -259,6 +261,13 @@ pub fn prepare_holder() {
     if let Err(error) = macos_appkit::check_in() {
         eprintln!("holder: background app registration unavailable: {error}");
     }
+    #[cfg(target_os = "linux")]
+    cgroup::setup();
+}
+
+pub fn cleanup_terminal_groups() {
+    #[cfg(target_os = "linux")]
+    cgroup::remove_empty_terminal_groups();
 }
 
 pub fn login_session() -> Option<LoginSession> {
