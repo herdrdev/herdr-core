@@ -19,6 +19,7 @@ fn a_login_profile_running_hc_captures_only_once() {
     .unwrap();
     std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
     s.env.extend([("SSH_CONNECTION".into(), "test".into()), ("SHELL".into(), shell.to_str().unwrap().into())]);
+    start_from_local(&s);
     s.json(&["ls"]);
     assert_eq!(std::fs::read_to_string(s.root.join("captures")).unwrap(), "capture\n");
 }
@@ -47,6 +48,7 @@ fn failed_login_profile_cleans_up_its_background_child() {
 fn login_profile_output_is_bounded_while_it_runs() {
     for redirect in ["", " >&2"] {
         let s = ssh_session(&format!("head -c 4194304 /dev/zero{redirect}\ntouch \"$HOME/overrun\"\n"));
+        start_from_local(&s);
         assert_eq!(value(&s), "");
         assert!(!s.root.join("overrun").exists(), "writer ran beyond the capture budget");
         let log = std::fs::read_to_string(s.root.join("state/herdr-core/test/core.log")).unwrap();
@@ -58,6 +60,7 @@ fn login_profile_output_is_bounded_while_it_runs() {
 #[test]
 fn login_profile_exit_chatter_preserves_exports() {
     let s = ssh_session("trap 'echo goodbye' EXIT\nexport LOGIN_TEST=loaded\n");
+    start_from_local(&s);
     assert_eq!(value(&s), "loaded");
 }
 
@@ -91,6 +94,11 @@ fn ssh_session(profile: &str) -> Session {
     s
 }
 
+fn start_from_local(s: &Session) {
+    let out = s.cmd().env_remove("SSH_CONNECTION").args(["ls"]).output().unwrap();
+    assert!(out.status.success(), "local core start failed: {out:?}");
+}
+
 fn value(s: &Session) -> String {
     let out = s.hc(&["exec", "/bin/sh", "-c", "printf '%s' \"$LOGIN_TEST\""]);
     assert!(out.status.success(), "{out:?}");
@@ -100,6 +108,7 @@ fn value(s: &Session) -> String {
 #[test]
 fn ssh_start_loads_login_exports_once_and_keeps_them_across_restart() {
     let s = ssh_session("echo profile chatter\nexport LOGIN_TEST='login value'\n");
+    start_from_local(&s);
     assert_eq!(value(&s), "login value");
     std::fs::write(s.root.join(".bash_profile"), "export LOGIN_TEST=changed\n").unwrap();
     assert_eq!(value(&s), "login value", "reconnecting must not reload profiles");
@@ -172,6 +181,7 @@ fn local_commands_and_app_connections_in_an_ssh_shell_do_not_inherit_agent_setti
     for command in ["ls", "connect"] {
         let mut s = ssh_session("export LOGIN_TEST=profile\n");
         s.env.extend([("TOOL_SESSION".into(), "agent".into()), ("CHILD_SESSION".into(), "1".into())]);
+        start_from_local(&s);
         let out = s.hc(&[command]);
         assert!(out.status.success(), "{out:?}");
         let out = s.hc(&["run", "--", "/usr/bin/env"]);
@@ -232,6 +242,7 @@ fn failing_login_profile_falls_back_and_logs_the_shell_and_reason() {
         ("LOGIN_TEST".into(), "inherited".into()),
         ("PATH".into(), format!("{}:/usr/bin:/bin", s.root.display())),
     ]);
+    start_from_local(&s);
     assert_eq!(value(&s), "");
     let out = s.hc(&["exec", "onlycaller"]);
     assert!(out.status.success(), "{out:?}");
@@ -301,6 +312,7 @@ fn systemd_autostart_overlays_login_exports_on_the_user_manager_environment() {
 fn a_login_profile_cannot_block_machine_start_forever() {
     let mut s = ssh_session("sleep 30\n");
     s.env.push(("LOGIN_TEST".into(), "inherited".into()));
+    start_from_local(&s);
     let start = std::time::Instant::now();
     assert_eq!(value(&s), "");
     assert!(start.elapsed() < std::time::Duration::from_secs(10));

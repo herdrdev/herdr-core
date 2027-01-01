@@ -27,7 +27,10 @@ of them and take over. Exact flags: `hc <command> --help`.
 - **Waiting.** `hc wait` returns when something happens: a child's news, a
   message to you, a program exiting, or a line you're waiting for. Never use
   sleep or polling loops.
-- **Machines.** Another computer you reach over SSH (`hc machine add`).
+- **Machines.** Another computer you reach over SSH (`hc machine add`). On
+  macOS, an implicit local core start from SSH is refused so it cannot take the
+  shared core into the SSH background security session. Open Herdr or run
+  `hc server start` from a local desktop Terminal.app before reconnecting.
   The same commands work there with `--on <machine>`. To follow a machine across
   renames, use its `route_id` from `hc machine ls --json` with `--on` or as the
   prefix in `<route_id>/t7`. If an SSH entry and a herd device share a name,

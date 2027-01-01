@@ -184,6 +184,24 @@ fn ssh() -> bool {
     std::env::var_os("SSH_CONNECTION").is_some()
 }
 
+/// A local desktop core must not be implicitly created by an SSH client.
+/// An explicit `hc server start` remains available for people who intentionally
+/// want a core in the remote session.
+fn autostart_allowed(explicit: bool, over_ssh: bool) -> bool {
+    explicit || !over_ssh
+}
+
+pub(super) fn may_autostart(explicit: bool) -> Result<(), crate::rpc::RpcError> {
+    if autostart_allowed(explicit, ssh()) {
+        return Ok(());
+    }
+    Err(crate::rpc::RpcError::new(
+        "unavailable",
+        "refusing to start the macOS core implicitly from an SSH session",
+        "open Herdr or run `hc server start` from a local desktop Terminal.app, then reconnect",
+    ))
+}
+
 /// Cores and Homes use this path. Holders and programs inherit the core's coalition.
 /// SSH is already outside the app, and must retain its existing lifetime.
 pub fn spawn(cmd: &mut Command, log: &Path, clean: bool) -> bool {
@@ -528,6 +546,13 @@ fn xml(value: &OsStr) -> io::Result<String> {
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn ssh_autostart_is_refused_but_explicit_start_is_allowed() {
+        assert!(super::autostart_allowed(false, false));
+        assert!(super::autostart_allowed(true, true));
+        assert!(!super::autostart_allowed(false, true));
+    }
 
     #[test]
     fn startup_command_timeout_reaps_only_its_child() {

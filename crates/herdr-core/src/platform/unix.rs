@@ -90,8 +90,14 @@ pub fn check_socket(_socket: &Path) -> Result<(), crate::rpc::RpcError> {
     Ok(())
 }
 
-pub fn may_autostart(_explicit: bool) -> Result<(), crate::rpc::RpcError> {
-    Ok(())
+pub fn may_autostart(explicit: bool) -> Result<(), crate::rpc::RpcError> {
+    #[cfg(target_os = "macos")]
+    return super::macos_launchd::may_autostart(explicit);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = explicit;
+        Ok(())
+    }
 }
 
 pub fn status_may_start_core() -> bool {

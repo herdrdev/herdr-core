@@ -201,7 +201,7 @@ mod macos_appkit;
 #[cfg(target_os = "macos")]
 mod macos_bundle;
 #[cfg(target_os = "macos")]
-mod macos_launchd;
+pub(super) mod macos_launchd;
 #[cfg(target_os = "macos")]
 mod macos_responsibility;
 #[cfg(target_os = "macos")]
