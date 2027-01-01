@@ -462,8 +462,7 @@ async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcEr
     // A full-screen app keeps its history to itself: scroll it to read it.
     let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
     if full_screen && p.lines > 0 {
-        let lines = p.lines.min(FINISHED_LINES);
-        let result = match core.stitch(id, lines).await {
+        let result = match core.stitch(id, p.lines).await {
             Some((text, complete, why)) => {
                 ReadResult { text, complete, how: "stitched".into(), why: why.map(Into::into) }
             }
