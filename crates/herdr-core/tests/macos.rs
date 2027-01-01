@@ -9,6 +9,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn coalition(pid: i64) -> u64 {
     let mut info = [0u64; 5];
@@ -330,4 +331,48 @@ fn an_old_core_hands_over_to_an_independent_fixed_core() {
     });
     assert_eq!(coalition(program.unwrap()), coalition(pid), "new holder and terminals belong to the fixed core");
     assert_eq!(get(&s, &id)["state"], "live");
+}
+
+#[test]
+fn a_folder_that_is_slow_to_read_delays_only_its_own_terminals_facts() {
+    let s = Session::new();
+    let root = s.root.canonicalize().unwrap();
+    let library = root.join("slow-cwd.dylib");
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/macos-slow-cwd.c");
+    let built = Command::new("cc").args(["-dynamiclib", source, "-o"]).arg(&library).status().unwrap();
+    assert!(built.success());
+    let folder = |name: &str| {
+        let path = root.join(name);
+        std::fs::create_dir(&path).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let (slow, fast) = (folder("slow"), folder("fast"));
+    // Started directly: launchd hands the environment over too late to preload anything.
+    let mut core = s
+        .cmd()
+        .env("HC_LAUNCHD_DIRECT", std::process::id().to_string())
+        .env("DYLD_INSERT_LIBRARIES", &library)
+        .env("HC_TEST_SLOW_CWD", &root)
+        .env("HC_FOREGROUND_MS", "50")
+        .arg("serve")
+        .spawn()
+        .unwrap();
+    wait_until("core listening", || s.connect_ok());
+    let stuck = run(&s, &["--cwd", &slow, "sleep", "100"]);
+    let other = run(&s, &["sh", "-c", &script(&s, &format!("w go; cd {fast}; exec sleep 100"))]);
+    wait_until("the slow folder read once", || get(&s, &stuck)["foreground"]["argv"][0] == "sleep");
+    let before = get(&s, &stuck)["foreground"].clone();
+    assert_eq!(before["cwd"], *slow);
+
+    touch(&s, "stall");
+    wait_until("a read that hangs", || root.join("stalled").exists());
+    let start = Instant::now();
+    touch(&s, "go");
+    wait_until("the other terminal's new folder", || get(&s, &other)["foreground"]["cwd"] == *fast);
+    assert_eq!(get(&s, &stuck)["foreground"], before, "the last facts stay until the folder answers");
+    s.json(&["server", "stop"]);
+    core.wait().unwrap();
+    let took = start.elapsed();
+    std::fs::remove_file(root.join("stall")).unwrap();
+    assert!(took < Duration::from_secs(5), "the core waited for the slow folder: {took:?}");
 }
