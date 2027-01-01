@@ -89,22 +89,26 @@ fn patched_source(src: &Path, out: &Path) -> PathBuf {
         copy(&path, &dst.join(name));
     }
 
-    let patch = "kitty-upload.patch";
-    println!("cargo:rerun-if-changed={patch}");
-    fs::write(out.join(patch), include_str!("kitty-upload.patch").replace("\r\n", "\n")).unwrap();
-    // Git silently skips paths outside the current subdirectory of a checkout.
-    let result = Command::new("git")
-        .current_dir(&dst)
-        .env("GIT_CEILING_DIRECTORIES", out)
-        .args(["apply", "--numstat", "--apply", "--ignore-space-change"])
-        .arg(out.join(patch))
-        .output()
-        .expect("git is required to patch libghostty-vt");
-    assert!(
-        result.status.success() && !result.stdout.is_empty(),
-        "failed to apply {patch}: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    for (patch, text) in [
+        ("kitty-upload.patch", include_str!("kitty-upload.patch")),
+        ("wrap-onto-blank.patch", include_str!("wrap-onto-blank.patch")),
+    ] {
+        println!("cargo:rerun-if-changed={patch}");
+        fs::write(out.join(patch), text.replace("\r\n", "\n")).unwrap();
+        // Git silently skips paths outside the current subdirectory of a checkout.
+        let result = Command::new("git")
+            .current_dir(&dst)
+            .env("GIT_CEILING_DIRECTORIES", out)
+            .args(["apply", "--numstat", "--apply", "--ignore-space-change"])
+            .arg(out.join(patch))
+            .output()
+            .expect("git is required to patch libghostty-vt");
+        assert!(
+            result.status.success() && !result.stdout.is_empty(),
+            "failed to apply {patch}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
     dst
 }
 

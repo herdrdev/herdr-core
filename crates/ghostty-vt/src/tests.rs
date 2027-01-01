@@ -374,3 +374,54 @@ fn legacy_paint_keeps_wrapped_rows_on_a_wider_viewer() {
     viewer.write(&source.paint(0));
     assert_eq!(viewer.plain_text(), "ABCDE\nFGH");
 }
+
+/// What a shell does to keep output without a line break: a mark and enough
+/// spaces to wrap, then it erases the row they wrapped onto.
+#[test]
+fn a_reflow_paint_keeps_an_erased_row_that_a_line_wrapped_onto() {
+    let cursor = |t: &mut Terminal| {
+        t.take_responses();
+        t.write(b"\x1b[6n");
+        String::from_utf8(t.take_responses()).unwrap()
+    };
+    // The wrapped row: full, ending in spaces, styled, erased in part, or ending before a wide character.
+    for line in [
+        "ABCDEFGHIJ K",
+        "^C%         ",
+        "\x1b[41mABCDEFGHIJKL\x1b[0m",
+        "ABCDEFGHIJK\x1b[A\x1b[6G\x1b[K\x1b[B",
+        "ABCDEFGHI界",
+    ] {
+        for (lead, rows) in [("", 8), ("one\r\ntwo\r\nthree\r\n", 5)] {
+            for history in [0, 100] {
+                for prompt in ["$ ", "\r\ndir\r\n$ "] {
+                    let case = format!("{lead:?} {line:?} {prompt:?}, {rows} rows, {history} history");
+                    let mut source = Terminal::new(10, rows, 1 << 20);
+                    source.write(format!("{lead}{line}\r\x1b[K{prompt}").as_bytes());
+                    let mut viewer = Terminal::new(10, rows, 1 << 20);
+                    viewer.write(&source.paint_with_reflow(history, true));
+                    assert_eq!(viewer.screen_rows(), source.screen_rows(), "{case}");
+                    assert_eq!(cursor(&mut viewer), cursor(&mut source), "{case}");
+                    // Both wrap the same rows, so they still agree after a resize (which may pull history in).
+                    for cols in [7, 23, 10].into_iter().filter(|_| lead.is_empty()) {
+                        source.resize(cols, rows);
+                        viewer.resize(cols, rows);
+                        assert_eq!(viewer.screen_rows(), source.screen_rows(), "{case}, {cols} columns");
+                        assert_eq!(cursor(&mut viewer), cursor(&mut source), "{case}, {cols} columns");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reflow_paint_does_not_scroll_for_a_wrap_whose_next_row_is_gone() {
+    let mut source = Terminal::new(10, 3, 1 << 20);
+    source.write("one\r\nABCDEFGHI界\r\x1b[K\x1b[H".as_bytes());
+    source.resize(10, 2);
+    let mut viewer = Terminal::new(10, 2, 1 << 20);
+    viewer.write(&source.paint_with_reflow(0, true));
+    assert_eq!(source.screen_rows(), ["one       ", "ABCDEFGHI "]);
+    assert_eq!(viewer.screen_rows(), source.screen_rows());
+}
