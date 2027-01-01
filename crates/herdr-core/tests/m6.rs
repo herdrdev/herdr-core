@@ -364,6 +364,26 @@ fn messages_between_agents_say_who_sent_them() {
 }
 
 #[test]
+fn messages_after_clear_are_plain_in_both_directions() {
+    let s = session();
+    let agent = run(&s, &[], "stty -echo; r state=working; read -r l; echo got:$l; sleep 100");
+    let shell = run(&s, &[], "stty -echo; r state=idle; r state=clear; read -r l; echo got:$l; sleep 100");
+    wait_until("agent working and shell cleared", || {
+        let t = get(&s, &shell);
+        t["reported"] == true && t["status"].is_null() && get(&s, &agent)["status"]["state"] == "working"
+    });
+
+    let sent = hc_in(&s, &agent, &["send", &shell, "hello"]);
+    hc_in(&s, &shell, &["send", &agent, "hello"]);
+    for t in [&shell, &agent] {
+        wait_until("message arrived", || text(&s, t).contains("got:"));
+        let output = text(&s, t);
+        assert!(output.contains("got:hello"), "{output}");
+    }
+    assert!(sent["started"].is_null(), "{sent}");
+}
+
+#[test]
 fn notes_off_means_plain_messages_too() {
     // `notes = false`: nothing hc adds on its own, tags included.
     let s = session();

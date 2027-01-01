@@ -417,6 +417,16 @@ fn keys_follow_the_programs_keyboard_modes() {
 }
 
 #[test]
+fn interrupt_after_clear_stops_the_foreground_job() {
+    let s = session();
+    let t = run(&s, "r state=idle; r state=clear; echo ready; exec sleep 100");
+    shows(&s, &t, "ready");
+    let r = s.json(&["interrupt", &t, "--timeout", "2"]);
+    assert_eq!((r["key"].as_str(), r["outcome"].as_str()), (Some("ctrl+c"), Some("exited")));
+    assert_eq!(get(&s, &t)["state"], "finished");
+}
+
+#[test]
 fn interrupt_reports_what_it_observed() {
     let s = session();
     let interrupt = |t: &str| s.json(&["interrupt", t, "--timeout", "1"]);
