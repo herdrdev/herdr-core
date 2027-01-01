@@ -90,6 +90,26 @@ fn a_relative_folder_there_starts_in_its_home_never_where_its_core_runs() {
 }
 
 #[test]
+fn a_run_with_a_tilde_folder_uses_the_remote_home() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    s.json(&["machine", "add", "rohan"]);
+    std::fs::create_dir_all(rohan.root.join("app")).unwrap();
+    std::fs::create_dir_all(rohan.root.join("~notes")).unwrap();
+    std::fs::create_dir_all(rohan.root.join("~/literal")).unwrap();
+
+    for (cwd, expected) in
+        [("~/app", "app"), ("~//app", "app"), ("~", ""), ("~notes", "~notes"), ("./~/literal", "~/literal")]
+    {
+        let out = s.hc(&["run", "--on", "rohan", "--cwd", cwd, "pwd", "-P"]);
+        assert!(out.status.success(), "{cwd}: {}", String::from_utf8_lossy(&out.stderr));
+        let actual = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(std::path::Path::new(actual.trim()), rohan.root.join(expected).canonicalize().unwrap());
+    }
+}
+
+#[test]
 fn exec_feeds_what_is_piped_with_stdin_flag_and_nothing_without() {
     let rohan = Session::new();
     let mut s = Session::new();
