@@ -73,6 +73,12 @@ struct Record {
     gone_since: Option<u64>,
 }
 
+pub(crate) enum Preparation {
+    Ready(String, Vec<String>, String),
+    OwnerAlive,
+    Unavailable,
+}
+
 impl Resume {
     pub(crate) fn new(state: &std::path::Path) -> Option<Self> {
         let user = platform::resume_user()?;
@@ -182,21 +188,18 @@ impl Resume {
             .map(|(_, record)| record)
     }
 
-    pub(crate) fn prepare(
-        &self,
-        state: &std::path::Path,
-        id: u32,
-        shell: &[String],
-        cwd: &str,
-    ) -> Option<(String, Vec<String>, String)> {
+    pub(crate) fn prepare(&self, state: &std::path::Path, id: u32, shell: &[String], cwd: &str) -> Preparation {
         if platform::resume_user().as_ref() != Some(&self.user) {
-            return None;
+            return Preparation::Unavailable;
         }
-        let record = self.choice()?;
+        let Some(record) = self.choice() else { return Preparation::Unavailable };
         if matches!(platform::resume_process(record.owner.pid), ProcessState::Alive(p) if p.identity == record.owner) {
-            return None;
+            return Preparation::OwnerAlive;
         }
-        launch::prepare(state, id, shell, cwd, record).ok()
+        match launch::prepare(state, id, shell, cwd, record) {
+            Ok((file, argv, cwd)) => Preparation::Ready(file, argv, cwd),
+            Err(_) => Preparation::Unavailable,
+        }
     }
 
     fn owners(&self) -> impl Iterator<Item = Identity> + '_ {
