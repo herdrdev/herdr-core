@@ -204,3 +204,130 @@ fn busy_guard_clears_busy_on_drop() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn send_fixture() -> (Arc<Core>, u32, std::sync::mpsc::Receiver<Vec<u8>>, std::path::PathBuf) {
+    let dir = crate::test_tmp().join(format!("hc-send-guard-{}", crate::platform::random_hex()));
+    let paths = crate::paths::Paths {
+        socket: dir.join("core.sock"),
+        holder_socket: dir.join("holder.sock"),
+        state: dir.join("state"),
+        config: dir.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "0".repeat(32), name: "test".into() }).unwrap();
+    let (link, frames) = crate::runtime::Link::fake("fake");
+    let id = {
+        let mut st = core.lock();
+        let id =
+            st.reg.create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0).unwrap();
+        st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
+        st.screens.insert(id, ghostty_vt::Terminal::new(80, 24, 1 << 20));
+        st.holders.push(link);
+        id
+    };
+    core.output(&mut core.lock(), id, b"\x1b[?2004h\x1b]7501;state=working\x1b\\");
+    while frames.try_recv().is_ok() {}
+    (core, id, frames, dir)
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_skips_submit_when_terminal_becomes_blocked_during_paste_gap() {
+    let (core, id, frames, dir) = send_fixture();
+    let send = {
+        let core = core.clone();
+        tokio::spawn(async move { core.send(id, "no thanks", false, None).await })
+    };
+    tokio::task::yield_now().await;
+    assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"\x1b[200~no thanks\x1b[201~"));
+    assert!(frames.try_recv().is_err());
+
+    // Viewer bytes typed during the paste gap must be held while busy and flushed when submit fails.
+    assert!(core.lock().gates.get_mut(&id).unwrap().viewer(b"v", true).is_empty());
+    core.output(&mut core.lock(), id, b"\x1b]7501;state=blocked:kind=permission\x1b\\");
+
+    tokio::time::advance(PASTE_GAP + Duration::from_millis(1)).await;
+    let err = send.await.unwrap().err().expect("submit must be refused after becoming blocked");
+    assert_eq!(err.kind, "blocked");
+    assert!(err.message.contains("permission") && err.message.contains("before submit"), "{}", err.message);
+    assert!(err.hint.contains("pasted") && err.hint.contains("not submitted"), "{}", err.hint);
+
+    // Only the flushed viewer byte was written after the paste; no submit Enter was sent.
+    assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"v"));
+    assert!(frames.try_recv().is_err());
+    assert_eq!(core.lock().gates.get_mut(&id).unwrap().viewer(b"after", true), b"after");
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_skips_submit_when_status_leaves_only_if_during_paste_gap() {
+    let (core, id, frames, dir) = send_fixture();
+    let send = {
+        let core = core.clone();
+        tokio::spawn(async move { core.send(id, "hello", false, Some("working")).await })
+    };
+    tokio::task::yield_now().await;
+    assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"\x1b[200~hello\x1b[201~"));
+    assert!(frames.try_recv().is_err());
+
+    core.output(&mut core.lock(), id, b"\x1b]7501;state=idle\x1b\\");
+    tokio::time::advance(PASTE_GAP + Duration::from_millis(1)).await;
+    let err = send.await.unwrap().err().expect("submit must be refused after leaving --if status");
+    assert_eq!(err.kind, "status_mismatch");
+    assert!(err.message.contains("idle") && err.message.contains("working"), "{}", err.message);
+    assert!(err.hint.contains("pasted") && err.hint.contains("not submitted"), "{}", err.hint);
+    assert!(frames.try_recv().is_err(), "submit Enter must not be written");
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_with_force_still_submits_when_blocked_during_paste_gap() {
+    let (core, id, frames, dir) = send_fixture();
+    let send = {
+        let core = core.clone();
+        tokio::spawn(async move { core.send(id, "yes", true, None).await })
+    };
+    tokio::task::yield_now().await;
+    assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"\x1b[200~yes\x1b[201~"));
+    assert!(frames.try_recv().is_err());
+
+    core.output(&mut core.lock(), id, b"\x1b]7501;state=blocked:kind=permission\x1b\\");
+    tokio::time::advance(PASTE_GAP + Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"\r"));
+
+    core.output(&mut core.lock(), id, b"\x1b]7501;state=working\x1b\\");
+    let sent = send.await.unwrap().expect("force send must still submit");
+    assert_eq!(sent.started, Some(true));
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_skips_submit_when_terminal_finishes_during_paste_gap() {
+    let (core, id, frames, dir) = send_fixture();
+    let send = {
+        let core = core.clone();
+        tokio::spawn(async move { core.send(id, "hello", false, None).await })
+    };
+    tokio::task::yield_now().await;
+    assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"\x1b[200~hello\x1b[201~"));
+    assert!(frames.try_recv().is_err());
+
+    {
+        let mut st = core.lock();
+        core.record_finish(&mut st, id, proto::Exit { code: Some(0), signal: None }, "exit");
+    }
+    tokio::time::advance(PASTE_GAP + Duration::from_millis(1)).await;
+    let err = send.await.unwrap().err().expect("submit must be refused after terminal finishes");
+    assert_eq!(err.kind, "finished");
+    assert!(err.hint.contains("pasted") && err.hint.contains("not submitted"), "{}", err.hint);
+    assert!(frames.try_recv().is_err(), "submit Enter must not be written");
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
