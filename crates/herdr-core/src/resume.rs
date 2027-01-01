@@ -11,9 +11,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
+use std::time::{Duration, Instant};
 
 pub(crate) const TOKEN: &str = "OSC7577_TOKEN";
 const EXIT_GRACE_MS: u64 = 2000;
+const OWNER_WAIT: Duration = Duration::from_secs(5);
 const RAPID_LOSS_MS: u64 = 10_000;
 
 pub(crate) fn prepare_state(state: &std::path::Path, registry: &mut crate::terminals::Registry) {
@@ -46,6 +48,8 @@ pub(crate) struct Resume {
     words: BTreeMap<u32, Word>,
     #[serde(skip)]
     stream: Stream,
+    #[serde(skip)]
+    waiting_since: Option<Instant>,
     pub launch: Option<String>,
     pub rearmed: bool,
 }
@@ -73,6 +77,12 @@ struct Record {
     gone_since: Option<u64>,
 }
 
+pub(crate) enum Recovery {
+    Wait,
+    Shell,
+    Launch(String, Vec<String>, String),
+}
+
 impl Resume {
     pub(crate) fn new(state: &std::path::Path) -> Option<Self> {
         let user = platform::resume_user()?;
@@ -83,6 +93,7 @@ impl Resume {
             root: None,
             words: BTreeMap::new(),
             stream: Stream::default(),
+            waiting_since: None,
             launch: None,
             rearmed: false,
         })
@@ -182,21 +193,23 @@ impl Resume {
             .map(|(_, record)| record)
     }
 
-    pub(crate) fn prepare(
-        &self,
-        state: &std::path::Path,
-        id: u32,
-        shell: &[String],
-        cwd: &str,
-    ) -> Option<(String, Vec<String>, String)> {
+    pub(crate) fn prepare(&mut self, state: &std::path::Path, id: u32, shell: &[String], cwd: &str) -> Recovery {
         if platform::resume_user().as_ref() != Some(&self.user) {
-            return None;
+            return Recovery::Shell;
         }
-        let record = self.choice()?;
+        let Some(record) = self.choice() else { return Recovery::Shell };
         if matches!(platform::resume_process(record.owner.pid), ProcessState::Alive(p) if p.identity == record.owner) {
-            return None;
+            // The old holder may be gone while the program is still shutting down.
+            return if self.waiting_since.get_or_insert_with(Instant::now).elapsed() < OWNER_WAIT {
+                Recovery::Wait
+            } else {
+                Recovery::Shell
+            };
         }
-        launch::prepare(state, id, shell, cwd, record).ok()
+        match launch::prepare(state, id, shell, cwd, record) {
+            Ok((file, argv, cwd)) => Recovery::Launch(file, argv, cwd),
+            Err(_) => Recovery::Shell,
+        }
     }
 
     fn owners(&self) -> impl Iterator<Item = Identity> + '_ {
@@ -297,6 +310,7 @@ mod tests {
             root: None,
             words: BTreeMap::new(),
             stream: Stream::default(),
+            waiting_since: None,
             launch: None,
             rearmed: false,
         }
@@ -309,6 +323,20 @@ mod tests {
     fn set(state: &mut Resume, offset: u64, time: u64, owner: Identity, ancestors: &[Identity]) -> bool {
         let action = Some(Action::Set { argv: vec!["private-command".into()], cwd: None });
         state.apply(offset, Report { pid: owner.pid, time, action }, 60, |_, _| Some((owner, ancestors.to_vec(), None)))
+    }
+
+    #[test]
+    fn a_live_owner_keeps_its_record_until_the_wait_expires() {
+        let Some(user) = platform::resume_user() else { return };
+        let ProcessState::Alive(process) = platform::resume_process(std::process::id()) else { panic!() };
+        let mut s = state();
+        s.user = user;
+        set(&mut s, 1, 60, process.identity, &[]);
+        let prepare = |s: &mut Resume| s.prepare(std::path::Path::new("."), 1, &[], ".");
+        assert!(matches!(prepare(&mut s), Recovery::Wait));
+        assert_eq!(s.choice().unwrap().owner, process.identity);
+        s.waiting_since = Some(Instant::now() - OWNER_WAIT);
+        assert!(matches!(prepare(&mut s), Recovery::Shell));
     }
 
     #[test]

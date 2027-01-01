@@ -229,6 +229,24 @@ fn a_pane_discards_its_resume_record_when_state_becomes_shared() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn an_exiting_owner_resumes_once_it_leaves_without_holding_up_other_terminals() {
+    if !can_resume() {
+        return;
+    }
+    let f = Fixture::new(bash());
+    let s = &f.session;
+    let t = f.start("survive", true);
+    wait_until("owner can survive holder loss", || s.root.join("trigger").exists() && f.has_word(&t));
+    let other = run(s, &["--keep", "--", "sh"]);
+    f.holder_loss(&other);
+    let pending = get(s, &t)["pid"].is_null() && f.has_word(&t);
+    fs::write(s.root.join("cleared"), b"").unwrap();
+    assert!(pending, "the old owner still holds the saved session");
+    f.verify_resume(&t);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_surviving_owner_is_not_started_a_second_time() {
     if !can_resume() {
         return;

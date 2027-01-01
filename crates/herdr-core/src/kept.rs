@@ -1,5 +1,6 @@
 //! Lost kept terminals stay live without a holder until recovery starts.
 use crate::holder_proto as proto;
+use crate::resume::{Recovery, Resume};
 use crate::runtime::{Core, now_ms};
 use crate::terminals::{KEEP_RETRY_MS, Terminal};
 use std::io::{self, Write};
@@ -90,7 +91,6 @@ impl Core {
             let instance = holder.instance.clone();
             let t = st.reg.terminals.get_mut(&id).expect("pending");
             let env = crate::api::child_env(base_env.clone(), t.restart_env.clone());
-            t.identity = crate::api::terminal_identity(&env);
             let cwd = t
                 .last_cwd
                 .as_ref()
@@ -100,16 +100,22 @@ impl Core {
                 .unwrap_or_else(|| {
                     env.get("HOME").or_else(|| env.get("USERPROFILE")).cloned().unwrap_or_else(|| "/".into())
                 });
-            let mut resume = crate::resume::Resume::new(&self.paths.state);
+            let mut resume = Resume::new(&self.paths.state);
             let attempt = t
                 .resume
-                .take()
+                .as_mut()
                 .filter(|_| resume.is_some())
-                .and_then(|old| old.prepare(&self.paths.state, id, &shell, &cwd));
+                .map_or(Recovery::Shell, |old| old.prepare(&self.paths.state, id, &shell, &cwd));
             let (launch, argv, cwd) = match attempt {
-                Some((file, argv, cwd)) => (Some(file), argv, cwd),
-                None => (None, shell.clone(), cwd),
+                Recovery::Wait => {
+                    // Let the next recovery sweep retry this terminal without blocking the others.
+                    t.restart_after_ms = 0;
+                    continue;
+                }
+                Recovery::Launch(file, argv, cwd) => (Some(file), argv, cwd),
+                Recovery::Shell => (None, shell.clone(), cwd),
             };
+            t.identity = crate::api::terminal_identity(&env);
             let resuming = launch.is_some();
             let (env, scope) = crate::api::terminal_env(&self, id, &cwd, env, resume.as_ref());
             if let Some(resume) = &mut resume {
