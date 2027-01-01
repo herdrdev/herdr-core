@@ -307,3 +307,15 @@ fn a_login_profile_cannot_block_machine_start_forever() {
     let log = std::fs::read_to_string(s.root.join("state/herdr-core/test/core.log")).unwrap();
     assert!(log.contains("/bin/bash") && log.contains("exceeded 5 s"), "{log}");
 }
+
+#[test]
+fn login_capture_does_not_leak_shlvl_or_underscore() {
+    let mut s = ssh_session("export LOGIN_TEST=loaded\n");
+    s.env.retain(|(key, _)| key != "SSH_CONNECTION");
+    let out = s.hc(&["exec", "--", "/usr/bin/env"]);
+    assert!(out.status.success(), "{out:?}");
+    let env = String::from_utf8(out.stdout).unwrap();
+    assert!(env.lines().any(|line| line == "LOGIN_TEST=loaded"), "{env}");
+    assert!(!env.lines().any(|line| line.starts_with("SHLVL=")), "SHLVL leaked:\n{env}");
+    assert!(!env.lines().any(|line| line.starts_with("_=")), "_ leaked:\n{env}");
+}
