@@ -35,6 +35,36 @@ fn headless_size_and_history_come_from_config() {
 }
 
 #[test]
+fn run_labels_go_on_runs_with_no_parent_under_their_own_labels() {
+    let s = Session::new();
+    let dir = s.root.join("proj-x");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.display().to_string();
+    let dir = dir.as_str();
+    let labels = |t: &str| get(&s, t)["labels"].clone();
+    let off = run(&s, &["--cwd", dir, "sleep", "100"]);
+    assert_eq!(labels(&off), serde_json::json!({}), "off unless configured");
+
+    config(&s, "[run_labels]\n\"app.space\" = \"hc-{folder}\"\n\"app.seen\" = \"0\"\n");
+    let top = run(&s, &["--cwd", dir, "sleep", "100"]);
+    assert_eq!(labels(&top), serde_json::json!({"app.space": "hc-proj-x", "app.seen": "0"}));
+    let own = run(&s, &["--cwd", dir, "--label", "app.space=mine", "--label", "app.seen=", "sleep", "100"]);
+    assert_eq!(labels(&own), serde_json::json!({"app.space": "mine"}), "--label wins; key= drops one");
+
+    let from_top = |extra: &[&str]| {
+        let args = [&["--json", "run", "--bg", "--cwd", dir][..], extra, &["sleep", "100"][..]].concat();
+        let out = s.cmd().env("HC_TERMINAL_ID", &top).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        get(&s, r["address"].as_str().unwrap())
+    };
+    let child = from_top(&[]);
+    assert_eq!((child["parent"].as_str(), &child["labels"]), (Some(top.as_str()), &serde_json::json!({})));
+    let freed = from_top(&["--no-parent"]);
+    assert_eq!((freed["parent"].is_null(), freed["labels"]["app.space"].as_str()), (true, Some("hc-proj-x")));
+}
+
+#[test]
 fn long_session_names_fit_in_a_socket_path_or_say_so() {
     // macOS allows 104 bytes for a socket path; the session name is in it twice.
     let mut s = Session::new();

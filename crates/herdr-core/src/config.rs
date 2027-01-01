@@ -2,6 +2,7 @@
 
 use crate::rpc::RpcError;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -37,6 +38,9 @@ pub struct Config {
     pub machine_timeout: Option<f64>,
     /// Hosted Herdr Cloud control plane URL (default https://cloud.herdr.dev).
     pub cloud_url: Option<String>,
+    /// Labels `hc run` gives a terminal it starts with no parent; `{folder}`
+    /// in a value is the name of the terminal's folder. Its own `--label` wins.
+    pub run_labels: Option<BTreeMap<String, String>>,
 }
 
 fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {

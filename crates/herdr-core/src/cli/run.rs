@@ -1,6 +1,8 @@
 //! `hc run …`: flags after a template's task, and what a run that waited prints.
 
 use super::*;
+use crate::api::Label;
+use std::collections::BTreeMap;
 
 /// A template's task is plain text, so `--name x` after it is hc's, not part
 /// of the task. A program's arguments stay its own.
@@ -63,6 +65,18 @@ fn trailing_flags(paths: &Paths, argv: &[String]) -> Result<Option<(RunParams, b
         Ok(_) => Ok(None),
         Err(e) => Err(RpcError::new("usage", usage_message(&e), "see `hc run --help`")),
     }
+}
+
+/// A run with no parent gets the config's `run_labels` first, so a `--label`
+/// with the same key wins (the last of a repeated key does) and `key=` drops one.
+/// `{folder}` is the cwd's last part; with no cwd (`--on`), that machine's `home`.
+pub(super) fn with_run_labels(defaults: &BTreeMap<String, String>, given: Vec<Label>, cwd: Option<&str>) -> Vec<Label> {
+    let folder = cwd.map(|cwd| {
+        let path = std::path::Path::new(cwd);
+        path.file_name().map_or_else(|| cwd.to_string(), |name| name.to_string_lossy().into_owned())
+    });
+    let folder = folder.as_deref().unwrap_or("home");
+    defaults.iter().map(|(k, v)| Label(k.clone(), v.replace("{folder}", folder))).chain(given).collect()
 }
 
 /// A run that waited: its output as text (like read), a last line when there
