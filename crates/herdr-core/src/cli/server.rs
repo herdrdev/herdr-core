@@ -7,7 +7,12 @@ pub(super) enum ServerCmd {
     /// Start a stopped core using this shell's environment.
     Start,
     Stop,
-    Status,
+    /// Show the core's status.
+    Status {
+        /// Fail instead of starting a core when none is listening.
+        #[arg(long)]
+        no_start: bool,
+    },
     /// Restart the core with its existing environment. Running programs stay alive.
     ///
     /// If the core is stopped, it starts with the platform's default environment.

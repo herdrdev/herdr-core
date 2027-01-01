@@ -615,13 +615,18 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             let human = serde_json::to_string_pretty(&r).unwrap_or_default();
             Out { json: r, human }
         }
-        Cmd::Server { action: action @ (ServerCmd::Start | ServerCmd::Status | ServerCmd::Restart { .. }) } => {
+        Cmd::Server { action: action @ (ServerCmd::Start | ServerCmd::Status { .. } | ServerCmd::Restart { .. }) } => {
             if let ServerCmd::Restart { fresh } = action {
                 restart(&paths, fresh)?;
             }
             let stream = match action {
                 ServerCmd::Start | ServerCmd::Restart { fresh: true } => client::connect_or_start_explicit(&paths)?,
-                ServerCmd::Status if !crate::platform::status_may_start_core() => client::require_existing(&paths)?,
+                ServerCmd::Status { .. } if !crate::platform::status_may_start_core() => {
+                    client::require_existing(&paths)?
+                }
+                ServerCmd::Status { no_start: true } => {
+                    client::connect_if_listening(&paths)?.ok_or_else(|| client::not_listening(&paths))?
+                }
                 _ => client::connect_or_start(&paths)?,
             };
             let r = client::call(&stream, "server.status", json!({})).map_err(|e| client::explain_closed(&paths, e))?;
