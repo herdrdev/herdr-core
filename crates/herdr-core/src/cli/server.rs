@@ -5,6 +5,14 @@ use super::*;
 #[derive(Subcommand)]
 pub(super) enum ServerCmd {
     /// Start a stopped core using this shell's environment.
+    ///
+    /// On Linux, running this command over SSH outside Herdr starts the core with
+    /// the login shell environment. If capture fails, it uses the caller's environment.
+    ///
+    /// When another command starts the core automatically, Unix takes PATH from
+    /// the login shell first and appends directories unique to the caller's PATH.
+    /// Windows uses the system and user PATH from the registry, falling back to
+    /// the caller's PATH if it cannot read the Windows environment.
     Start,
     Stop,
     Status,

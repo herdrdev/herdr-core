@@ -604,13 +604,20 @@ Options:
 ## hc server start
 
 ```text
-Start a stopped core using this shell's environment
+Start a stopped core using this shell's environment.
+
+On Linux, running this command over SSH outside Herdr starts the core with the login shell environment. If capture fails, it uses the caller's environment.
+
+When another command starts the core automatically, Unix takes PATH from the login shell first and appends directories unique to the caller's PATH. Windows uses the system and user PATH from the registry, falling back to the caller's PATH if it cannot read the Windows environment.
 
 Usage: hc server start [OPTIONS]
 
 Options:
-      --json  JSON output even in a terminal
-  -h, --help  Print help
+      --json
+          JSON output even in a terminal
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ## hc server status
