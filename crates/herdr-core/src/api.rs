@@ -546,8 +546,7 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
     let timeout = wait_timeout(core, p.timeout)?; // checked before anything is typed
     let id = resolve(core, &p.terminal)?;
     let text = core.tagged(p.caller.as_deref(), id, &p.text, false);
-    let only_if = p.only_if.map(|w| word(&w));
-    let sent = core.send(id, &text, p.force, only_if.as_deref()).await?;
+    let sent = core.send(id, &text, crate::input::Guard { force: p.force, only_if: p.only_if }).await?;
     if let Some(child) = p.caller.as_deref().and_then(crate::terminals::parse_id) {
         let mut st = core.lock();
         if let Some(c) = st

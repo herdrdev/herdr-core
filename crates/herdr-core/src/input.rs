@@ -1,6 +1,7 @@
 //! Input from agents: one queue per terminal, so send, keys and interrupt
 //! never interleave with each other, and never with a person typing.
 
+use crate::api::SendIf;
 use crate::holder_proto as proto;
 use crate::rpc::RpcError;
 use crate::runtime::{Core, State};
@@ -47,6 +48,10 @@ pub struct Gate {
     pasting: bool,
     sequence: Vec<u8>,
     draft_ended: bool,
+    /// A person's Enter went in; `note_submit` gives it its turn.
+    submitted: bool,
+    /// The turn Enter last went in. The program may not have reported it yet.
+    submitted_turn: Option<u64>,
     // A reply can undo provisional typing only within one viewer stream.
     // The reply and its source expire when the core restarts.
     reply: Option<ReplyStart>,
@@ -64,11 +69,20 @@ pub struct SavedGate {
     pasting: bool,
     sequence: Vec<u8>,
     draft_ended: bool,
+    #[serde(default)]
+    submitted_turn: Option<u64>,
 }
 
 impl Gate {
+    /// A person's Enter counts from when it goes in, so not while it is held.
+    pub(crate) fn note_submit(&mut self, turn: u64) {
+        if !self.busy && std::mem::take(&mut self.submitted) {
+            self.submitted_turn = Some(turn);
+        }
+    }
+
     pub fn snapshot(&self) -> Option<SavedGate> {
-        if self.last_human.is_none() && self.held.is_empty() {
+        if self.last_human.is_none() && self.held.is_empty() && self.submitted_turn.is_none() {
             return None;
         }
         Some(SavedGate {
@@ -82,6 +96,7 @@ impl Gate {
             pasting: self.pasting,
             sequence: self.sequence.clone(),
             draft_ended: self.draft_ended,
+            submitted_turn: self.submitted_turn,
         })
     }
 
@@ -95,6 +110,7 @@ impl Gate {
             pasting: saved.pasting,
             sequence: saved.sequence,
             draft_ended: saved.draft_ended,
+            submitted_turn: saved.submitted_turn,
             ..Self::default()
         }
     }
@@ -114,6 +130,7 @@ impl Gate {
         let modifiers = modifiers.saturating_sub(1) & !0xc0;
         match (code, modifiers + 1) {
             (13 | 3 | 21, 1) | (99 | 117, 5) => {
+                self.submitted |= code == 13;
                 self.draft = 0;
                 self.draft_ended = true;
             }
@@ -332,6 +349,54 @@ pub enum Step {
     Write(Vec<u8>),
     Pause(Duration),
     EndDraft(Vec<u8>),
+    /// Enter: uses up the turn. With a guard, goes in only if that still holds.
+    Submit(Vec<u8>, Option<Guard>),
+}
+
+/// What must hold for a send, at the paste and again at Enter.
+#[derive(Clone, Copy, Default)]
+pub struct Guard {
+    pub force: bool,
+    pub only_if: Option<SendIf>,
+}
+
+impl Guard {
+    fn check(self, st: &State, id: u32, t: &Terminal, pasted: bool) -> Result<(), RpcError> {
+        let at = crate::terminals::address(id);
+        let word = state_word(t);
+        let now = word.as_deref().unwrap_or("silent");
+        let hint = if pasted { "pasted, but not submitted" } else { "nothing was typed" };
+        let no = |why: String| Err(RpcError::new("status_mismatch", why, hint));
+        if now == "blocked" && !self.force {
+            let kind = crate::status::active(t).and_then(|s| s.kind.as_deref()).unwrap_or("waiting");
+            let hint = if pasted {
+                format!(
+                    "pasted, but not submitted: Enter would answer its dialog; read its screen first (hc read {at})"
+                )
+            } else {
+                format!("typing would answer its dialog; read its screen first (hc read {at}), or --force")
+            };
+            return Err(RpcError::new("blocked", format!("{at} is blocked ({kind})"), hint));
+        }
+        let turn = match self.only_if {
+            Some(SendIf::Rest(turn)) if matches!(now, "idle" | "done") => turn,
+            Some(SendIf::Error(turn)) if now == "error" => turn,
+            Some(SendIf::Rest(_)) => return no(format!("{at} is {now}, not idle or done")),
+            Some(SendIf::Error(_)) => return no(format!("{at} is {now}, not error")),
+            // The status alone is for the paste: after it, the program may have moved on by itself.
+            Some(want @ (SendIf::Idle | SendIf::Working)) if !pasted && now != String::from(want) => {
+                return no(format!("{at} is {now}, not {}", String::from(want)));
+            }
+            _ => return Ok(()),
+        };
+        if t.turn != turn {
+            return no(format!("{at} is on turn {}, not {turn}", t.turn));
+        }
+        if st.gates.get(&id).is_some_and(|g| g.submitted_turn == Some(turn)) {
+            return no(format!("{at} already got an answer in turn {turn}"));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn env_ms(var: &str, default: u64) -> Duration {
@@ -394,7 +459,10 @@ struct BusyGuard<'a> {
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
         let mut st = self.core.lock();
-        let held = st.gates.entry(self.id).or_default().set_busy(false);
+        let turn = st.reg.terminals.get(&self.id).map_or(0, |t| t.turn);
+        let gate = st.gates.entry(self.id).or_default();
+        let held = gate.set_busy(false);
+        gate.note_submit(turn);
         if let Some(link) = st.link(self.id) {
             link.input(self.id, &held);
         }
@@ -491,6 +559,19 @@ impl Core {
                         link.input(id, &bytes);
                     }
                 }
+                Step::Submit(bytes, guard) => {
+                    let mut st = self.lock();
+                    let Some(t) = st.reg.terminals.get(&id).filter(|t| t.is_live()) else { continue };
+                    if let Some(guard) = guard {
+                        t.check_program()?;
+                        guard.check(&st, id, t, true)?;
+                    }
+                    let turn = t.turn;
+                    if let Some(link) = st.link(id) {
+                        link.input(id, &bytes);
+                    }
+                    st.gates.entry(id).or_default().submitted_turn = Some(turn);
+                }
                 Step::Pause(d) => tokio::time::sleep(d).await,
             }
         }
@@ -500,22 +581,15 @@ impl Core {
 
     /// Paste + Enter, after a person has paused typing. Refuses a blocked
     /// program (typing would answer its dialog) unless `force`.
-    pub async fn send(&self, id: u32, text: &str, force: bool, only_if: Option<&str>) -> Result<Sent, RpcError> {
-        self.send_message(id, text, force, only_if, false).await
+    pub async fn send(&self, id: u32, text: &str, guard: Guard) -> Result<Sent, RpcError> {
+        self.send_message(id, text, guard, false).await
     }
 
     pub(crate) async fn send_first_task(&self, id: u32, text: &str) -> Result<Sent, RpcError> {
-        self.send_message(id, text, false, None, true).await
+        self.send_message(id, text, Guard::default(), true).await
     }
 
-    async fn send_message(
-        &self,
-        id: u32,
-        text: &str,
-        force: bool,
-        only_if: Option<&str>,
-        first_task: bool,
-    ) -> Result<Sent, RpcError> {
+    async fn send_message(&self, id: u32, text: &str, guard: Guard, first_task: bool) -> Result<Sent, RpcError> {
         if let Some(t) = self.lock().reg.terminals.get(&id) {
             t.check_program()?;
         }
@@ -523,33 +597,7 @@ impl Core {
         let (status, turn, reported) = self
             .type_in(id, quiet(), true, |st, t| {
                 let word = state_word(t);
-                if word.as_deref() == Some("blocked") && !force {
-                    return Err(RpcError::new(
-                        "blocked",
-                        format!(
-                            "{} is blocked ({})",
-                            crate::terminals::address(id),
-                            crate::status::active(t).and_then(|s| s.kind.as_deref()).unwrap_or("waiting")
-                        ),
-                        format!(
-                            "typing would answer its dialog; read its screen first (hc read {}), or --force",
-                            crate::terminals::address(id)
-                        ),
-                    ));
-                }
-                if let Some(want) = only_if
-                    && word.as_deref() != Some(want)
-                {
-                    return Err(RpcError::new(
-                        "status_mismatch",
-                        format!(
-                            "{} is {}, not {want}",
-                            crate::terminals::address(id),
-                            word.as_deref().unwrap_or("silent")
-                        ),
-                        "nothing was typed",
-                    ));
-                }
+                guard.check(st, id, t, false)?;
                 let screen = st.screens.get(&id).expect("live terminal has a screen");
                 // A template may say how its agent submits (default: Enter after 200 ms).
                 let submit = match &t.submit {
@@ -559,7 +607,7 @@ impl Core {
                 let gap = t.paste_gap_ms.map_or(PASTE_GAP, Duration::from_millis);
                 let bytes = paste(screen.dec_mode(2004), text);
                 let paste = if first_task { Step::FirstTask(bytes) } else { Step::Write(bytes) };
-                let steps = vec![paste, Step::Pause(gap), Step::Write(submit)];
+                let steps = vec![paste, Step::Pause(gap), Step::Submit(submit, Some(guard))];
                 Ok(((word, t.turn, t.reported), steps))
             })
             .await?;
@@ -616,7 +664,12 @@ impl Core {
                 let bytes = crate::keys::encode(screen, name)?;
                 let mut key = Gate::default();
                 key.track(&bytes, None);
-                steps.push(if key.draft_ended { Step::EndDraft(bytes) } else { Step::Write(bytes) });
+                if key.submitted {
+                    // Ends the draft as well; the Enter itself goes in with the second step.
+                    steps.extend([Step::EndDraft(Vec::new()), Step::Submit(bytes, None)]);
+                } else {
+                    steps.push(if key.draft_ended { Step::EndDraft(bytes) } else { Step::Write(bytes) });
+                }
                 steps.push(Step::Pause(KEY_GAP));
             }
             Ok(((state_word(t), t.turn), steps))

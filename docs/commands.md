@@ -556,7 +556,7 @@ Arguments:
 Options:
       --force              Type even if the program is blocked (it may answer its dialog)
       --json               JSON output even in a terminal
-      --if <STATUS>        Only type if the status is exactly this [possible values: idle, working]
+      --if <STATUS>        Only type if the status is this: `idle`, `working`, or for one turn only, `rest:N` (idle or done after turn N) or `error:N`. For a turn, nothing may have been submitted in it yet
       --wait               Then wait for the turn this send started
       --timeout <TIMEOUT>  With wait: seconds before it checks in (default: config, else 180)
   -h, --help               Print help

@@ -154,6 +154,73 @@ fn send_refuses_a_blocked_program_and_checks_status_atomically() {
 }
 
 #[test]
+fn a_send_for_a_turn_goes_in_once_and_only_while_that_turn_rests() {
+    let s = session();
+    // Rests in `done` after turn 1, then takes lines without reporting again.
+    let agent = run(&s, "stty -echo; r state=working; r state=done; while read -r l; do echo \"got:$l\"; done");
+    wait_until("done", || status(&s, &agent) == "done");
+    let refused = |word: &str| {
+        let (code, err) = s.err(&["send", "--if", word, &agent, "nope"]);
+        assert_eq!((code, err["error"]["kind"].as_str()), (10, Some("status_mismatch")), "{word}");
+        err["error"]["message"].as_str().unwrap().to_string()
+    };
+    assert!(refused("rest:0").contains("turn 1"));
+    refused("error:1");
+    s.json(&["send", "--if", "rest:1", &agent, "first"]);
+    shows(&s, &agent, "got:first");
+    // Still `done` on turn 1, but its Enter went in.
+    assert!(refused("rest:1").contains("already"));
+    assert!(!text(&s, &agent).contains("nope"));
+}
+
+#[test]
+fn a_send_for_a_failed_turn_needs_the_error() {
+    let s = session();
+    let agent = run(&s, "stty -echo; r state=working; r state=error; while read -r l; do echo \"got:$l\"; done");
+    wait_until("error", || status(&s, &agent) == "error");
+    let (code, _) = s.err(&["send", "--if", "rest:1", &agent, "nope"]);
+    assert_eq!(code, 10);
+    s.json(&["send", "--if", "error:1", &agent, "again"]);
+    shows(&s, &agent, "got:again");
+}
+
+#[test]
+fn enter_from_a_person_or_keys_uses_up_the_turn() {
+    let s = session();
+    for by_person in [true, false] {
+        let agent = run(&s, "stty -echo; r state=working; r state=done; while read -r l; do echo \"got:$l\"; done");
+        wait_until("done", || status(&s, &agent) == "done");
+        if by_person {
+            let mut person = Viewer::attach(&s, &agent, 80, 24, json!({}));
+            person.typed(b"mine\r");
+            shows(&s, &agent, "got:mine");
+        } else {
+            s.json(&["keys", &agent, "enter"]);
+            shows(&s, &agent, "got:");
+        }
+        let (code, err) = s.err(&["send", "--if", "rest:1", &agent, "nope"]);
+        assert_eq!((code, err["error"]["kind"].as_str()), (10, Some("status_mismatch")), "person: {by_person}");
+    }
+}
+
+#[test]
+fn a_dialog_that_opens_after_the_paste_does_not_get_the_enter() {
+    let s = session();
+    // Opens a dialog on the first pasted byte, and shows the Enter it must not get as `^M`.
+    let script = "stty raw -echo; r state=working; r state=done; dd bs=1 count=1 2>/dev/null; \
+                  r state=blocked:kind=permission; exec cat -v";
+    for guard in [&["--if", "rest:1"][..], &[]] {
+        let agent = run(&s, script);
+        wait_until("done", || status(&s, &agent) == "done");
+        let (code, err) = s.err(&[&["send"], guard, &[&agent, "hello"]].concat());
+        assert_eq!((code, err["error"]["kind"].as_str()), (9, Some("blocked")));
+        assert!(err["error"]["hint"].as_str().unwrap().contains("not submitted"), "{err}");
+        shows(&s, &agent, "hello");
+        assert!(!text(&s, &agent).contains("^M"));
+    }
+}
+
+#[test]
 fn agents_wait_for_a_person_to_pause() {
     let s = session();
     let t = s.json(&["run", "--bg", "sh", "-c", BYTES])["address"].as_str().unwrap().to_string();
