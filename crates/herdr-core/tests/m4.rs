@@ -447,3 +447,26 @@ fn interrupt_reports_what_it_observed() {
     let (code, err) = s.err(&["send", &quits, "x"]);
     assert_eq!((code, err["error"]["kind"].as_str()), (11, Some("finished")));
 }
+
+#[test]
+fn refuse_draft_types_nothing_while_a_person_has_a_draft_of_any_age() {
+    let mut s = session();
+    s.env.push(("HC_DRAFT_MS".into(), "1000".into()));
+    let t = s.json(&["run", "--bg", "sh", "-c", BYTES])["address"].as_str().unwrap().to_string();
+    let mut person = Viewer::attach(&s, &t, 80, 24, json!({}));
+    person.typed(b"draft");
+    // Fresh: refused at once rather than held for the draft.
+    let start = Instant::now();
+    let (code, err) = s.err(&["send", "--refuse-draft", &t, "^fresh"]);
+    assert_eq!((code, err["error"]["kind"].as_str()), (12, Some("draft")), "{err}");
+    assert!(start.elapsed() < Duration::from_millis(500), "waited before refusing: {:?}", start.elapsed());
+    // Stale: past draft_wait a plain send would type after the draft; this still refuses.
+    std::thread::sleep(Duration::from_millis(1500));
+    let (code, err) = s.err(&["send", "--refuse-draft", &t, "^stale"]);
+    assert_eq!((code, err["error"]["kind"].as_str()), (12, Some("draft")), "{err}");
+    assert!(!text(&s, &t).contains("5e"), "a refused send typed");
+    // Once the person sends it, the same send goes through.
+    person.typed(b"\r");
+    s.json(&["send", "--refuse-draft", &t, "z"]);
+    shows(&s, &t, "7a");
+}
