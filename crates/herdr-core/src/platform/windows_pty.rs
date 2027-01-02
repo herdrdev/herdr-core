@@ -267,6 +267,7 @@ pub fn spawn_pty(
             return Err(io::Error::other(format!("CreatePseudoConsole failed: {hr:#x}")));
         }
         let console = Arc::new(PseudoConsole(std::sync::Mutex::new(Some(hpc as usize))));
+        super::windows_speed::console_hosts();
 
         // Everything it starts goes with it: killed when the job's last handle
         // closes (us, or the holder dying). Breakaway lets hc's own core and
@@ -326,6 +327,7 @@ pub fn spawn_pty(
         check(started)?;
         let handle = OwnedHandle::from_raw_handle(pi.hProcess as RawHandle);
         let thread = OwnedHandle::from_raw_handle(pi.hThread as RawHandle);
+        let _ = super::windows_speed::job(job.as_raw_handle() as HANDLE);
         AssignProcessToJobObject(job.as_raw_handle() as HANDLE, handle.as_raw_handle() as HANDLE);
         ResumeThread(thread.as_raw_handle() as HANDLE);
         // The console holds its own ends now.
