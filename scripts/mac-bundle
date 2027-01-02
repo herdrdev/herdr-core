@@ -6,7 +6,9 @@ app=${2:?usage: mac-bundle herdr-core output.app}
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 version=$("$bin" --version)
 version=${version#hc }
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/herdr-core"
 chmod 755 "$app/Contents/MacOS/herdr-core"
+# Permission prompts (1Password, macOS privacy) show the bundle's icon.
+cp "$root/distribution/macos-HerdrCore.icns" "$app/Contents/Resources/HerdrCore.icns"
 sed "s/@VERSION@/$version/g" "$root/distribution/macos-Info.plist" > "$app/Contents/Info.plist"

@@ -21,6 +21,19 @@ fn calendar_and_reminder_descriptions_cover_macos_13_and_14() {
     }
 }
 
+#[test]
+fn mac_bundle_carries_the_icon_its_info_plist_names() {
+    let s = Scratch::new();
+    let bin = s.root.join("herdr-core");
+    let app = s.root.join("Herdr Core.app");
+    std::fs::copy(env!("CARGO_BIN_EXE_herdr-core"), &bin).unwrap();
+    let out = script(&s, "mac-bundle", [&bin, &app]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let plist = std::fs::read_to_string(app.join("Contents/Info.plist")).unwrap();
+    assert!(plist.contains("<key>CFBundleIconFile</key><string>HerdrCore</string>"), "{plist}");
+    assert!(app.join("Contents/Resources/HerdrCore.icns").is_file());
+}
+
 struct Scratch {
     root: PathBuf,
 }
