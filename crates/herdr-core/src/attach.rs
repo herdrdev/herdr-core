@@ -4,6 +4,7 @@
 use crate::client;
 use crate::config::DetachKey;
 use crate::paths::Paths;
+use crate::platform::Stream;
 use crate::rpc::RpcError;
 use crate::viewers::Display;
 use crate::wire;
@@ -173,8 +174,98 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
     }
     let _raw = tty.then(RawMode::enter);
     catch_termination();
+    let mut held = Vec::new();
+    let mut stream = client::connect_or_start(paths)?;
+    let mut gone: Option<Instant> = None;
+    let mut program = None;
+    let mut refused = None; // why a core that is back doesn't show the terminal
+    let message = loop {
+        match view(stream, terminal, observe, history, detach_key, &mut gone, &mut program, &mut held) {
+            Ok(Some(message)) => break Ok(message),
+            Ok(None) => {
+                out(b"\x18"); // its output may have stopped mid-sequence, which would swallow what comes next
+                refused = None;
+            }
+            Err(e) if e.kind == "unavailable" && gone.is_some() => {
+                if !e.message.starts_with(LOST) {
+                    refused = Some(e);
+                } else if !gone.is_some_and(over) {
+                    refused = None; // at the end it is us who cut the connection
+                }
+            }
+            Err(e) => break Err(e),
+        }
+        match gone.and_then(|since| back(paths, since, detach_key, &mut held, &mut refused)) {
+            Some(again) => stream = again,
+            None => {
+                break match refused {
+                    Some(e) if gone.is_some_and(over) => Err(e),
+                    _ => Ok(format!("[lost the core; it keeps {terminal} running: hc attach {terminal}]")),
+                };
+            }
+        }
+    };
+    if tty && (gone.is_some() || message.is_ok()) {
+        out(RESET);
+    }
+    message
+}
+
+/// How long a core may be away: as for a command it cut off (`client::explain_closed`).
+const COMES_BACK: Duration = Duration::from_secs(10);
+
+fn over(since: Instant) -> bool {
+    since.elapsed() >= COMES_BACK
+}
+
+const LOST: &str = "lost the core: ";
+
+fn lost(e: std::io::Error) -> RpcError {
+    RpcError::new("unavailable", format!("{LOST}{e}"), "")
+}
+
+/// Whether to go on waiting for the core. What is typed meanwhile goes to
+/// `held`, not to the shell behind us.
+fn waiting(since: Instant, detach_key: DetachKey, held: &mut Vec<u8>) -> bool {
+    let Some(typed) = read_stdin(50) else { return false };
+    held.extend(typed);
+    !over(since) && !terminated() && find_detach(held, detach_key).is_none()
+}
+
+/// The core again after it went away, for a moment if it restarted. Never starts one.
+fn back(
+    paths: &Paths,
+    since: Instant,
+    detach_key: DetachKey,
+    held: &mut Vec<u8>,
+    refused: &mut Option<RpcError>,
+) -> Option<Stream> {
+    while waiting(since, detach_key, held) {
+        if let Some(stream) = client::connect_existing(paths) {
+            return Some(stream);
+        }
+        *refused = None;
+    }
+    None
+}
+
+/// Shows the terminal until it ends or the person leaves; None when the core
+/// goes away. `gone` is since when it was, and `program` the address and pid
+/// shown before that; None at first.
+#[allow(clippy::too_many_arguments)]
+fn view(
+    stream: Stream,
+    terminal: &str,
+    observe: bool,
+    history: usize,
+    detach_key: DetachKey,
+    gone: &mut Option<Instant>,
+    program: &mut Option<(Value, Value)>,
+    held: &mut Vec<u8>,
+) -> Result<Option<String>, RpcError> {
+    use std::io::IsTerminal;
+    let tty = std::io::stdin().is_terminal();
     let mut facts = Display::default();
-    let mut early = Vec::new();
     if tty {
         out(ASK_DISPLAY);
         let deadline = Instant::now() + Duration::from_millis(500);
@@ -184,27 +275,21 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
             carry.extend(chunk);
             let tail = carry.split_off(incomplete_tail(&carry)); // a reply may arrive in pieces
             let (rest, done) = take_replies(&carry, &mut facts);
-            early.extend(rest);
+            held.extend(rest);
             carry = tail;
             if done {
                 break;
             }
         }
-        early.extend(carry);
+        held.extend(carry);
     }
 
-    let stream = client::connect_or_start(paths)?;
-    let lost = |e: std::io::Error| RpcError::new("unavailable", format!("lost the core: {e}"), "");
     let mut reader = BufReader::new(stream.try_clone().map_err(lost)?);
-    (&stream)
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n")
-        .map_err(lost)?;
-    reader.read_line(&mut String::new()).map_err(lost)?;
     let writer = Arc::new(Mutex::new(stream));
     let send = {
         let writer = writer.clone();
         move |channel: u32, kind: u8, payload: &[u8]| {
-            let _ = writer.lock().unwrap_or_else(|p| p.into_inner()).write_all(&wire::encode(channel, kind, payload));
+            writer.lock().unwrap_or_else(|p| p.into_inner()).write_all(&wire::encode(channel, kind, payload)).is_ok()
         }
     };
 
@@ -212,26 +297,60 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
     // A regular file can't feed output back to this terminal. A pipe still can (tee).
     let caller = crate::client::terminal_id()
         .filter(|_| !crate::platform::console::stdout().metadata().is_ok_and(|m| m.is_file()));
+    // Coming back: the same terminal even if its name was given away since. This
+    // window has the history already, and another viewer may have taken control.
+    let back = program.is_some();
+    let target = program.as_ref().and_then(|(address, _)| address.as_str()).unwrap_or(terminal);
     let params = json!({
-        "terminal": terminal, "observe": observe, "history": history, "caller": caller,
-        "cols": cols, "rows": rows, "display": facts, "size_control": !observe
+        "terminal": target, "observe": observe, "history": if back { 0 } else { history }, "caller": caller,
+        "cols": cols, "rows": rows, "display": facts, "size_control": !observe, "resumed": back
     });
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "terminal.attach", "params": params});
-    send(0, wire::DATA, req.to_string().as_bytes());
-    let mut early_frames = Vec::new();
-    let (channel, size_control) = loop {
-        let (ch, kind, payload) =
-            read_frame(&mut reader).ok_or_else(|| lost(std::io::ErrorKind::UnexpectedEof.into()))?;
-        if ch == 0 && kind == wire::DATA {
-            let reply: Value = serde_json::from_slice(&payload).unwrap_or_default();
-            if let Some(err) = reply.get("error") {
-                return Err(RpcError::from_json(err));
+    let attaching = {
+        let (writer, send) = (writer.clone(), send.clone());
+        std::thread::spawn(move || {
+            writer
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n")
+                .map_err(lost)?;
+            reader.read_line(&mut String::new()).map_err(lost)?;
+            send(0, wire::DATA, req.to_string().as_bytes());
+            let mut early_frames = Vec::new();
+            loop {
+                let (ch, kind, payload) =
+                    read_frame(&mut reader).ok_or_else(|| lost(std::io::ErrorKind::UnexpectedEof.into()))?;
+                if ch == 0 && kind == wire::DATA {
+                    let reply: Value = serde_json::from_slice(&payload).unwrap_or_default();
+                    return match reply.get("error") {
+                        Some(err) => Err(RpcError::from_json(err)),
+                        None => Ok((reader, reply["result"].clone(), early_frames)),
+                    };
+                }
+                early_frames.push((ch, kind, payload));
             }
-            let result = &reply["result"];
-            break (result["channel"].as_u64().unwrap_or(0) as u32, result["size_control"] == true);
-        }
-        early_frames.push((ch, kind, payload));
+        })
     };
+    // A core that is back may still be slow to answer.
+    while let Some(since) = *gone
+        && !attaching.is_finished()
+    {
+        if !waiting(since, detach_key, held) {
+            let _ = writer.lock().unwrap_or_else(|p| p.into_inner()).shutdown(std::net::Shutdown::Both);
+            break;
+        }
+    }
+    let (mut reader, result, early_frames) =
+        attaching.join().unwrap_or_else(|_| Err(lost(std::io::ErrorKind::Other.into())))?;
+    let channel = result["channel"].as_u64().unwrap_or(0) as u32;
+    let size_control = result["size_control"] == true;
+    let now = (result["terminal"]["address"].clone(), result["terminal"]["pid"].clone());
+    if program.as_ref().is_some_and(|before| *before != now) {
+        // A kept terminal's new shell. What was typed was meant for the program before it.
+        return Ok(Some(format!("[{terminal} has a new program: hc attach {terminal}]")));
+    }
+    *program = Some(now);
+    let attached = Instant::now();
     let address = terminal.to_string();
     if tty {
         out(b"\x1b[?1004h"); // focus reports: switching back to this window makes it the active viewer
@@ -265,7 +384,7 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
     let mut detached = !tty; // a piped observer ends when its input does
     let mut asking: Option<Instant> = None;
     let mut sent = facts.clone();
-    let (mut pending, mut carry) = (early, Vec::new());
+    let (mut pending, mut carry) = (std::mem::take(held), Vec::new());
     while !done.load(Ordering::SeqCst) {
         // A sequence cut off at the end of a read waits for its rest; nothing
         // more within 50 ms (tmux's escape-time) means it was a lone Esc after all.
@@ -286,6 +405,10 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
         }
         if terminated() {
             detached = true;
+            break;
+        }
+        if done.load(Ordering::SeqCst) {
+            pending = input; // read after the core went away: for the next one
             break;
         }
         // Replies are ours even when late: a Windows console answers DA1 at
@@ -315,8 +438,9 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
                 }
             }
         }
-        if !observe && !input.is_empty() {
-            send(channel, wire::DATA, &input);
+        if !observe && !input.is_empty() && !send(channel, wire::DATA, &input) && detach.is_none() {
+            pending = input;
+            break;
         }
         if detach.is_some() {
             detached = true;
@@ -335,14 +459,19 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
         let _ = w.shutdown(std::net::Shutdown::Both);
     }
     let _ = output.join();
-    if tty {
-        out(RESET);
-    }
+    pending.extend(carry);
+    *held = pending;
     let ending = ending.lock().unwrap_or_else(|p| p.into_inner()).take();
     Ok(match ending {
-        Some(end) => format!("[{address} finished: {}]", end["reason"].as_str().unwrap_or("ended")),
-        None if detached => format!("[detached from {address}]"),
-        None => format!("[lost the core; it keeps {address} running: hc attach {address}]"),
+        Some(end) => Some(format!("[{address} finished: {}]", end["reason"].as_str().unwrap_or("ended"))),
+        None if detached => Some(format!("[detached from {address}]")),
+        None => {
+            // One that only ever comes back for a moment doesn't get 10 s each time.
+            if gone.is_none() || attached.elapsed() > Duration::from_secs(1) {
+                *gone = Some(Instant::now());
+            }
+            None
+        }
     })
 }
 
