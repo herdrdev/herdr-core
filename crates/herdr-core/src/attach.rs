@@ -164,6 +164,30 @@ fn parse_rgb(body: &[u8]) -> Option<String> {
     Some(format!("#{:02x}{:02x}{:02x}", byte(r)?, byte(g)?, byte(b)?))
 }
 
+/// Asks the outer terminal for its colors and cell size; DA1 ends the reply.
+/// Returns the facts and any input that was not a reply, for the caller's own
+/// key loop.
+pub(crate) fn ask_display(timeout: Duration) -> (Display, Vec<u8>) {
+    out(ASK_DISPLAY);
+    let mut facts = Display::default();
+    let mut early = Vec::new();
+    let mut carry = Vec::new();
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let Some(chunk) = read_stdin(50) else { break };
+        carry.extend(chunk);
+        let tail = carry.split_off(incomplete_tail(&carry)); // a reply may arrive in pieces
+        let (rest, done) = take_replies(&carry, &mut facts);
+        early.extend(rest);
+        carry = tail;
+        if done {
+            break;
+        }
+    }
+    early.extend(carry);
+    (facts, early)
+}
+
 pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Result<String, RpcError> {
     use std::io::IsTerminal;
     let detach_key = crate::config::load(&paths.config)?.detach_key()?;
@@ -173,25 +197,8 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
     }
     let _raw = tty.then(RawMode::enter);
     catch_termination();
-    let mut facts = Display::default();
-    let mut early = Vec::new();
-    if tty {
-        out(ASK_DISPLAY);
-        let deadline = Instant::now() + Duration::from_millis(500);
-        let mut carry = Vec::new();
-        while Instant::now() < deadline {
-            let Some(chunk) = read_stdin(50) else { break };
-            carry.extend(chunk);
-            let tail = carry.split_off(incomplete_tail(&carry)); // a reply may arrive in pieces
-            let (rest, done) = take_replies(&carry, &mut facts);
-            early.extend(rest);
-            carry = tail;
-            if done {
-                break;
-            }
-        }
-        early.extend(carry);
-    }
+    let (mut facts, early) =
+        if tty { ask_display(Duration::from_millis(500)) } else { (Display::default(), Vec::new()) };
 
     let stream = client::connect_or_start(paths)?;
     let lost = |e: std::io::Error| RpcError::new("unavailable", format!("lost the core: {e}"), "");
