@@ -15,7 +15,6 @@ pub(super) async fn extend(network: &Network, specs: Vec<RelayConfigSpec>, token
             return Decision::Reload;
         };
         let url = cfg.url.clone();
-        // New actors use the updated map. iroh 1.5 still caches auth on existing actors.
         network.endpoint.insert_relay(url.clone(), Arc::new(cfg)).await;
         clients.push((url, client));
     }

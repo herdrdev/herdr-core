@@ -6,7 +6,7 @@ out=crates/herdr-core/THIRD-PARTY-NOTICES
 work=$(mktemp -d "${TMPDIR:-/var/tmp}/hc-notices.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 cargo metadata --format-version 1 --locked >"$work/metadata"
-jq -r '.packages[] | select(.source != null) | "\(.name) \(.version)\t\(.license)\t\(.manifest_path)"' "$work/metadata" | LC_ALL=C sort >"$work/crates"
+jq -r '.packages[] | select(.source != null or .name == "iroh") | "\(.name) \(.version)\t\(.license)\t\(.manifest_path)"' "$work/metadata" | LC_ALL=C sort >"$work/crates"
 {
     echo "hc (herdr-core) is Apache-2.0. It includes the software below."
     echo "Not all components are used on every platform. See distribution/notices/README.md in the source."

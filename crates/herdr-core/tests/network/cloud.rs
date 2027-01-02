@@ -62,7 +62,7 @@ fn verify_relay_ticket(raw: &str, expected_peer: EndpointId, verifier: &Endpoint
 #[derive(Debug)]
 struct HostedRelayAccess {
     verifier: EndpointId,
-    admitted_peers: Arc<Mutex<BTreeSet<EndpointId>>>,
+    admitted_peers: Arc<Mutex<BTreeMap<EndpointId, String>>>,
 }
 
 impl AccessControl for HostedRelayAccess {
@@ -73,7 +73,7 @@ impl AccessControl for HostedRelayAccess {
         };
         match verify_relay_ticket(token, req.endpoint_id(), &self.verifier, clock()) {
             Ok(()) => {
-                self.admitted_peers.lock().unwrap().insert(req.endpoint_id());
+                self.admitted_peers.lock().unwrap().insert(req.endpoint_id(), sha256_hex(token.as_bytes()));
                 Access::Allow
             }
             Err(reason) => Access::Deny { reason: Some(reason) },
@@ -85,7 +85,7 @@ impl AccessControl for HostedRelayAccess {
 
 pub(super) struct HostedRelay {
     pub(super) url: String,
-    admitted_peers: Arc<Mutex<BTreeSet<EndpointId>>>,
+    admitted_peers: Arc<Mutex<BTreeMap<EndpointId, String>>>,
     relay: RelayService,
     handle: tokio::runtime::Handle,
     task: tokio::task::JoinHandle<()>,
@@ -100,7 +100,7 @@ impl Drop for HostedRelay {
 
 impl HostedRelay {
     pub(super) fn start(handle: &tokio::runtime::Handle, verifier: EndpointId) -> Self {
-        let admitted_peers = Arc::new(Mutex::new(BTreeSet::new()));
+        let admitted_peers = Arc::new(Mutex::new(BTreeMap::new()));
         let access = Arc::new(HostedRelayAccess { verifier, admitted_peers: admitted_peers.clone() });
         let (addr, relay, task) = handle.block_on(async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -131,6 +131,42 @@ impl HostedRelay {
     pub(super) fn admitted_peer_count(&self) -> usize {
         self.admitted_peers.lock().unwrap().len()
     }
+}
+
+#[test]
+fn relay_redial_uses_the_renewed_ticket() {
+    use iroh::{Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, endpoint::presets};
+
+    let rt = super::TestRuntime::new();
+    let signer = SecretKey::generate();
+    let relay = HostedRelay::start(&rt.handle(), signer.public());
+    let url: RelayUrl = relay.url.parse().unwrap();
+    let key = SecretKey::generate();
+    let id = key.public();
+    let ticket = |ttl| sign_relay_ticket(&signer, id, [1; 32], ttl).0;
+    let config = RelayConfig::from(url.clone()).with_auth_token(ticket(3600));
+    let endpoint = rt.handle().block_on(async {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .crypto_provider(super::pq_provider())
+            .secret_key(key)
+            .clear_ip_transports()
+            .relay_mode(RelayMode::Custom(RelayMap::from_iter([config])))
+            .bind()
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), endpoint.online()).await.unwrap();
+        endpoint
+    });
+
+    let renewed = ticket(7200);
+    let expected = sha256_hex(renewed.as_bytes());
+    let config = RelayConfig::from(url.clone()).with_auth_token(renewed);
+    rt.handle().block_on(endpoint.insert_relay(url, Arc::new(config)));
+    relay.admitted_peers.lock().unwrap().clear();
+    super::wait_until("relay disconnect", || relay.relay.clients().disconnect(id, None));
+    super::wait_until("relay redial", || relay.admitted_peer_count() == 1);
+    assert_eq!(relay.admitted_peers.lock().unwrap().get(&id), Some(&expected));
+    rt.handle().block_on(endpoint.close());
 }
 
 struct PendingDeviceLogin {

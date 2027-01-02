@@ -245,7 +245,7 @@ fn hc_carries_the_license_of_everything_it_includes() {
     assert!(!notices.contains("the crate ships no license text"), "license texts must be supplied");
     // Every crate in Cargo.lock, at its locked version: `scripts/notices` after a dependency change.
     let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock")).unwrap();
-    for package in lock.split("[[package]]").filter(|p| p.contains("source = ")) {
+    for package in lock.split("[[package]]").filter(|p| p.contains("source = ") || p.contains("name = \"iroh\"")) {
         let field =
             |key: &str| package.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(" = \"")?.strip_suffix('"'));
         let (name, version) = (field("name").unwrap(), field("version").unwrap());

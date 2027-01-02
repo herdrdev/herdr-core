@@ -1,6 +1,10 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor/iroh-1.7.0"]
+
+[patch.crates-io]
+iroh = { path = "vendor/iroh-1.7.0" }
 
 [workspace.package]
 edition = "2024"

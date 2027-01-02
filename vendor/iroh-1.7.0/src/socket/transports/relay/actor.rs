@@ -146,6 +146,7 @@ struct ActiveRelayActor {
     url: RelayUrl,
     /// Builder which can repeatedly build a relay client.
     relay_client_builder: relay::client::ClientBuilder,
+    relay_map: RelayMap,
     /// Whether or not this is the home relay server.
     ///
     /// The home relay server needs to maintain it's connection to the relay server, even if
@@ -202,6 +203,7 @@ struct ActiveRelayActorOptions {
     relay_datagrams_send: mpsc::Receiver<RelaySendItem>,
     relay_datagrams_recv: mpsc::Sender<RelayRecvDatagram>,
     connection_opts: RelayConnectionOptions,
+    relay_map: RelayMap,
     stop_token: CancellationToken,
     metrics: Arc<SocketMetrics>,
     my_relay: HomeRelayWatch,
@@ -217,7 +219,6 @@ struct RelayConnectionOptions {
     min_protocol_version: crate::RelayProtocolVersion,
     prefer_ipv6: Arc<AtomicBool>,
     tls_config: rustls::ClientConfig,
-    auth_token: Option<String>,
 }
 
 /// Possible reasons for a failed relay connection.
@@ -275,6 +276,7 @@ impl ActiveRelayActor {
             relay_datagrams_send,
             relay_datagrams_recv,
             connection_opts,
+            relay_map,
             stop_token,
             metrics,
             my_relay,
@@ -285,6 +287,7 @@ impl ActiveRelayActor {
             inbox,
             relay_datagrams_recv,
             relay_datagrams_send,
+            relay_map,
             url,
             relay_client_builder,
             is_home_relay: false,
@@ -307,7 +310,6 @@ impl ActiveRelayActor {
             min_protocol_version,
             prefer_ipv6,
             tls_config,
-            auth_token,
         } = opts;
 
         let mut builder = relay::client::ClientBuilder::new(
@@ -323,9 +325,6 @@ impl ActiveRelayActor {
             builder = builder.proxy_url(proxy_url);
         }
 
-        if let Some(token) = auth_token {
-            builder = builder.auth_token(token);
-        }
         builder
     }
 
@@ -564,7 +563,12 @@ impl ActiveRelayActor {
     /// forever.
     // This is using `impl Future` to return a future without a reference to self.
     fn dial_relay(&self) -> impl Future<Output = Result<Client, DialError>> + use<> {
-        let client_builder = self.relay_client_builder.clone();
+        let mut client_builder = self.relay_client_builder.clone();
+        if let Some(config) = self.relay_map.get(&self.url)
+            && let Some(token) = &config.auth_token
+        {
+            client_builder = client_builder.auth_token(token.clone());
+        }
         async move {
             match time::timeout(CONNECT_TIMEOUT, client_builder.connect()).await {
                 Ok(Ok(client)) => Ok(client),
@@ -1405,11 +1409,6 @@ impl RelayActor {
     fn start_active_relay(&mut self, url: RelayUrl) -> ActiveRelayHandle {
         debug!(?url, "Adding relay connection");
 
-        let auth_token = self
-            .config
-            .relay_map
-            .get(&url)
-            .and_then(|cfg| cfg.auth_token.clone());
         let connection_opts = RelayConnectionOptions {
             secret_key: self.config.secret_key.clone(),
             #[cfg(not(wasm_browser))]
@@ -1418,7 +1417,6 @@ impl RelayActor {
             min_protocol_version: self.config.min_protocol_version,
             prefer_ipv6: self.config.ipv6_reported.clone(),
             tls_config: self.config.tls_config.clone(),
-            auth_token,
         };
 
         // TODO: Replace 64 with PER_CLIENT_SEND_QUEUE_DEPTH once that's unused
@@ -1436,6 +1434,7 @@ impl RelayActor {
             stop_token: self.cancel_token.child_token(),
             metrics: self.config.metrics.clone(),
             my_relay: self.config.my_relay.clone(),
+            relay_map: self.config.relay_map.clone(),
         };
         let actor = ActiveRelayActor::new(opts);
         self.active_relay_tasks.spawn(
@@ -1706,8 +1705,8 @@ mod tests {
                 tls_config: CaTlsConfig::insecure_skip_verify()
                     .client_config(default_provider())
                     .expect("infallible"),
-                auth_token: None,
             },
+            relay_map: RelayMap::empty(),
             stop_token,
             metrics,
             my_relay: Default::default(),
@@ -2282,8 +2281,8 @@ mod tests {
                 tls_config: CaTlsConfig::insecure_skip_verify()
                     .client_config(default_provider())
                     .expect("infallible"),
-                auth_token: None,
             },
+            relay_map: RelayMap::empty(),
             stop_token: CancellationToken::new(),
             metrics: Default::default(),
             my_relay: Default::default(),
