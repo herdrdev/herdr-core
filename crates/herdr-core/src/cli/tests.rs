@@ -174,8 +174,9 @@ fn a_command_line_becomes_the_api_request() {
     assert_eq!(to(&p), want);
     assert!(serde_json::from_value::<SendParams>(want).is_ok(), "and the API reads it back");
 
-    let Cmd::Wait(p) = parsed(&["wait", "t3", "--output", "ready"]) else { panic!() };
-    assert_eq!(to(&p)["output"], "ready");
+    let Cmd::Wait { params, exit_code } = parsed(&["wait", "t3", "--output", "ready", "--exit-code"]) else { panic!() };
+    assert_eq!(to(&params)["output"], "ready");
+    assert!(exit_code && to(&params).get("exit_code").is_none(), "a CLI choice, not part of the request");
 
     let Cmd::Run(p) = parsed(&["run", "--label", "a=1", "--label", "b=x=y", "--label", "a=2", "sh", "-c", "true"])
     else {

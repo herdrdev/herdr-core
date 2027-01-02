@@ -705,6 +705,9 @@ Options:
       --timeout <TIMEOUT>
           Seconds before it checks in (default: config `wait_timeout`, else 180)
 
+      --exit-code
+          Exit like `hc run`: the program's exit code, 128+signal, 124 while it still runs
+
   -h, --help
           Print help (see a summary with '-h')
 ```
