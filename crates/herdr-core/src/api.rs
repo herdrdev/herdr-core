@@ -116,7 +116,7 @@ methods! { Ctx<'_>;
         "Update the self-hosted relay endpoint for this network.",
         errors ["denied", "invalid_params", "unavailable", "internal"];
     "terminal.run" => terminal_run, RunParams => RunResult,
-        "Start a program in a new terminal; or, when argv[0] names a template, start its command and send its body plus the rest of argv as the first message once the agent is ready. Returns once it runs (and the first message is sent or not).",
+        "Start a program in a new terminal; or, when argv[0] names a template and argv[1] is not a flag (a `-` word without spaces), start its command and send its body plus the rest of argv as the first message once the agent is ready. Returns once it runs (and the first message is sent or not).",
         errors ["invalid_params", "name_taken", "spawn_failed", "unavailable", "invalid_template", "not_found", "machine_unknown", "config", "denied"];
     "templates.list" => templates_list, Empty => TemplatesResult,
         "Templates by name and description, so you can pick a role without knowing its command.",

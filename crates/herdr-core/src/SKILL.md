@@ -54,6 +54,10 @@ Without a template, start any interactive agent the same way
 Never use one-shot print modes: the agent must stay steerable. Don't let
 children start agents unless you say so. Codex needs `--no-daemon`.
 
+A flag right after a template's name (other than hc's own run flags) makes it
+a plain program launch: `hc run -- pi --model m` runs `pi`. Quote a task that
+starts with `-`; a one-word one (`"-x"`) is still a flag, so add words.
+
 If a launch says the task was not sent, read the terminal first (a trust
 dialog may be open), fix that, then send the task. Don't blindly resend.
 
