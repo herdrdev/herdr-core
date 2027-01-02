@@ -160,6 +160,7 @@ which holds up everything else on its connection and gives up after `machine_tim
 - If hc is missing or incompatible, use `hc machine update box` to copy this hc there and restart that core. Its terminals keep running.
 - If the connection closes at once, check that the remote login prints no extra text to stdout. The connection carries a byte protocol, not a terminal session.
 - With a custom connection, check that it passes bytes unchanged and does not prompt. Do not request a remote PTY.
+- If `hc machine ls` says `a different core answers there` after that host was rebuilt and only its home was kept, set `keep_identity = true` there (see [copied state](security.md#copied-state)). Then `hc machine rm` and `hc machine add` it once more; from then on it keeps its id.
 - If a socket path is too long, use a shorter session name or socket path. See [state and endpoints](security.md#state-and-endpoints).
 
 Once a machine is added, core retries a lost connection. If SSH authentication fails,

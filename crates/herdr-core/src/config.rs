@@ -29,6 +29,10 @@ pub struct Config {
     pub history_mb: Option<f64>,
     /// After a kept program is lost, show its last saved screen above its replacement (default off).
     pub restore_screen: Option<bool>,
+    /// Keep this core's identity and terminals when its state turns up on
+    /// another host, as a persistent home on a replaced cloud instance does
+    /// (default off: a copied disk is a new machine that forgets them).
+    pub keep_identity: Option<bool>,
     /// Where the core listens (default under $XDG_RUNTIME_DIR). `HC_SOCKET` wins.
     pub socket: Option<String>,
     /// Seconds another machine gets to answer a call (a wait gets its own
