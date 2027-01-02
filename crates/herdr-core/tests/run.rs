@@ -34,6 +34,18 @@ fn initial_size_is_optional_and_applies_before_the_program_starts() {
 }
 
 #[test]
+fn a_run_without_a_cwd_starts_in_home_whatever_folder_started_the_core() {
+    use serde_json::json;
+    let s = Session::new();
+    s.json(&["server", "start"]);
+    let mut conn = s.connect();
+    let reply = conn.call(1, "terminal.run", json!({"argv": ["sh", "-c", "pwd -P"], "wait": true}));
+    let started = reply["result"]["output"].as_str().unwrap().trim();
+    let home = std::fs::canonicalize(&s.root).unwrap();
+    assert_eq!(std::fs::canonicalize(started).unwrap(), home, "{reply}");
+}
+
+#[test]
 fn initial_display_answers_the_programs_first_color_query() {
     use serde_json::json;
     let s = Session::new();

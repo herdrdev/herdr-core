@@ -117,17 +117,20 @@ pub fn sweep_leftovers(state: &Path) {
 }
 
 /// The folder `cwd` names: from this machine's home for a caller from afar,
-/// else from the core's folder; that start when none is given.
+/// else from the core's folder. That home when none is given, so the start
+/// does not depend on the folder that autostarted the core.
 /// Use HOME, not the core's cwd: the underlying home directory may have been replaced.
 pub fn folder(cwd: Option<&str>, from_afar: bool) -> String {
-    let start = match (from_afar, std::env::var("HOME")) {
-        (true, Ok(home)) => home,
-        _ => std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|_| "/".into()),
+    let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
+    let core_folder = || std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|_| "/".into());
+    let Some(cwd) = cwd else {
+        return home.unwrap_or_else(core_folder);
     };
-    match cwd {
-        Some(cwd) => Path::new(&start).join(cwd).display().to_string(),
-        None => start,
-    }
+    let start = match (from_afar, home) {
+        (true, Some(home)) => home,
+        _ => core_folder(),
+    };
+    Path::new(&start).join(cwd).display().to_string()
 }
 
 /// Runs it to the end (exit, timeout, or the core stopping) and returns what it wrote.
