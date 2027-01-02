@@ -150,17 +150,17 @@ fn keys_go_ahead_of_builds_and_programs_do_not() {
     if !independent(&s, core) {
         return;
     }
-    let id = run(&s, &["sh", "-c", "echo pid $$; exec sleep 300"]);
-    wait_until("program output", || text(&s, &id).contains("pid "));
-    let program: i64 = text(&s, &id).split_whitespace().nth(1).unwrap().parse().unwrap();
+    let start = |command: &str| -> i64 {
+        let id = run(&s, &["sh", "-c", &format!("echo pid $$; exec {command}")]);
+        wait_until("program output", || text(&s, &id).contains("pid "));
+        text(&s, &id).split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    let program = start("sleep 300");
     let holder = s.json(&["server", "status"])["holder"]["pid"].as_i64().unwrap();
-
-    let mut connect = s.cmd().arg("connect").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     wait_for_priorities(core, &[37, 37, 37]);
     wait_for_priorities(holder, &[31, 37, 37, 37, 37]);
-    wait_for_priorities(connect.id() as i64, &[37, 37]);
-    connect.kill().unwrap();
-    connect.wait().unwrap();
+    // In a terminal: macOS can hold this test, and what it starts, at a low priority.
+    wait_for_priorities(start(&format!("'{BIN}' connect")), &[37, 37]);
 
     assert_eq!(threads(program), [(String::new(), 31)], "a program in a terminal");
     let exec = s.hc(&["exec", "sh", "-c", "ps -o pri= -p $$"]);
