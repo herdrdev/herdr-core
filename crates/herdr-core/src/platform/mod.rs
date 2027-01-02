@@ -300,6 +300,28 @@ pub(crate) fn raise_nofile_limit() {
     }
 }
 
+/// Starts a thread that carries keys or their echo.
+pub(crate) fn spawn_relay(run: impl FnOnce() + Send + 'static) {
+    let relay = move || {
+        prefer_this_thread();
+        run()
+    };
+    std::thread::Builder::new().name("relay".into()).spawn(relay).expect("failed to spawn thread");
+}
+
+/// Runs this thread ahead of builds; programs it starts don't inherit that.
+pub(crate) fn prefer_this_thread() {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        let error = unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0) };
+        if error != 0 {
+            let error = std::io::Error::from_raw_os_error(error);
+            let _ = writeln!(std::io::stderr(), "cannot raise thread priority: {error}");
+        }
+    }
+}
+
 pub fn core_executable(exe: &std::path::Path) -> std::path::PathBuf {
     #[cfg(target_os = "macos")]
     {

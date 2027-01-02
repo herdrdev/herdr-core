@@ -25,6 +25,40 @@ fn responsible(pid: i64) -> i64 {
     unsafe { lookup(pid as libc::pid_t) as i64 }
 }
 
+/// The name and base priority of each thread.
+fn threads(pid: i64) -> Vec<(String, i32)> {
+    const PROC_PIDLISTTHREADS: i32 = 6;
+    let mut handles = [0u64; 256];
+    let size = size_of_val(&handles) as i32;
+    let read = unsafe { libc::proc_pidinfo(pid as i32, PROC_PIDLISTTHREADS, 0, handles.as_mut_ptr().cast(), size) };
+    assert!(read > 0, "thread list for {pid}");
+    handles[..read as usize / size_of::<u64>()]
+        .iter()
+        .filter_map(|&handle| {
+            let mut info: libc::proc_threadinfo = unsafe { std::mem::zeroed() };
+            let size = size_of_val(&info) as i32;
+            let to = (&raw mut info).cast();
+            let read = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTHREADINFO, handle, to, size) };
+            let name = unsafe { std::ffi::CStr::from_ptr(info.pth_name.as_ptr()) };
+            (read == size).then(|| (name.to_string_lossy().into(), info.pth_priority))
+        })
+        .collect()
+}
+
+/// Waits until the main thread, which comes first, and then the relays have these.
+fn wait_for_priorities(pid: i64, expected: &[i32]) {
+    let start = std::time::Instant::now();
+    loop {
+        let threads = threads(pid);
+        let keys = threads.iter().enumerate().filter(|(at, (name, _))| *at == 0 || name == "relay");
+        if keys.map(|(_, (_, priority))| *priority).eq(expected.iter().copied()) {
+            return;
+        }
+        assert!(start.elapsed().as_secs() < 10, "{pid} should have {expected:?}: {threads:?}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn gui() -> bool {
     let domain = format!("gui/{}", unsafe { libc::getuid() });
     let available = Command::new("/bin/launchctl").args(["print", &domain]).output().unwrap().status.success();
@@ -104,6 +138,34 @@ fn launchd_core_and_program_survive_the_launcher_and_leave_no_job() {
     s.json(&["server", "stop"]);
     wait_until("program stopped", || !pid_alive(program));
     assert!(!s.socket().exists());
+}
+
+#[test]
+fn keys_go_ahead_of_builds_and_programs_do_not() {
+    if !gui() {
+        return;
+    }
+    let s = Session::new();
+    let core = s.json(&["server", "status"])["pid"].as_i64().unwrap();
+    if !independent(&s, core) {
+        return;
+    }
+    let start = |command: &str| -> i64 {
+        let id = run(&s, &["sh", "-c", &format!("echo pid $$; exec {command}")]);
+        wait_until("program output", || text(&s, &id).contains("pid "));
+        text(&s, &id).split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    let program = start("sleep 300");
+    let holder = s.json(&["server", "status"])["holder"]["pid"].as_i64().unwrap();
+    wait_for_priorities(core, &[37, 37, 37]);
+    wait_for_priorities(holder, &[31, 37, 37, 37, 37]);
+    // In a terminal: macOS can hold this test, and what it starts, at a low priority.
+    wait_for_priorities(start(&format!("'{BIN}' connect")), &[37, 37]);
+
+    assert_eq!(threads(program), [(String::new(), 31)], "a program in a terminal");
+    let exec = s.hc(&["exec", "sh", "-c", "ps -o pri= -p $$"]);
+    let exec: i32 = String::from_utf8(exec.stdout).unwrap().trim().parse().unwrap();
+    assert!(exec <= 31, "a program without a terminal: {exec}");
 }
 
 #[test]

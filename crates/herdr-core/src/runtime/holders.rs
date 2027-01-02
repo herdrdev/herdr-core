@@ -165,7 +165,7 @@ impl Core {
         }
         let (writer, frames) = mpsc::channel::<Vec<u8>>();
         let mut socket = reader.get_ref().try_clone()?;
-        std::thread::spawn(move || {
+        platform::spawn_relay(move || {
             for frame in frames {
                 if io::Write::write_all(&mut socket, &frame).is_err() {
                     break;
@@ -192,7 +192,7 @@ impl Core {
         }
         let core = self.clone();
         let (instance, path) = (welcome.instance, path.to_path_buf());
-        std::thread::spawn(move || core.read_holder(reader, instance, path));
+        platform::spawn_relay(move || core.read_holder(reader, instance, path));
         if !nudge.is_empty() {
             let core = self.clone();
             std::thread::spawn(move || core.nudge(nudge));
