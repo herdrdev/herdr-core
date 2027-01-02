@@ -89,6 +89,13 @@
               "null"
             ]
           },
+          "declrmm": {
+            "description": "Whether the viewer supports DECLRMM (DEC mode 69, left/right scroll margins).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "fg": {
             "description": "Default foreground as `#rrggbb`.",
             "type": [
