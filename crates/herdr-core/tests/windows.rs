@@ -524,6 +524,22 @@ fn new_terminals_refresh_windows_settings_without_losing_runtime_variables() {
 }
 
 #[test]
+fn programs_never_get_the_descriptors_windows_openssh_gave_the_core() {
+    let s = Session::new();
+    let out = cmd(&s.name, &s.root)
+        .env("c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE", "sshd")
+        .env("HC_PROCESS_ONLY", "preserved")
+        .args(["server", "start"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (code, output) = s.out(&["exec", "cmd", "/d", "/c", "set"]);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("HC_PROCESS_ONLY=preserved"), "{output}");
+    assert!(!output.contains("_POSIX_FD_STATE"), "{output}");
+}
+
+#[test]
 fn an_implicit_windows_start_uses_the_user_environment() {
     let s = Session::new();
     let out = cmd(&s.name, &s.root)
