@@ -817,6 +817,22 @@ fn a_terminal_started_from_inside_a_terminal_has_it_as_parent() {
 }
 
 #[test]
+fn the_caller_belongs_to_the_same_pipe_regardless_of_ascii_case() {
+    let session = Session::new();
+    let script = format!(
+        "$env:HC_TERMINAL_SOCKET = $env:HC_TERMINAL_SOCKET.ToUpperInvariant(); \
+         & '{BIN}' run --bg --name same ping -n 30 127.0.0.1; \
+         $env:HC_TERMINAL_SOCKET += '.other'; \
+         & '{BIN}' run --bg --name other ping -n 30 127.0.0.1; \
+         Start-Sleep 30"
+    );
+    let parent = session.bg(&["powershell", "-NoProfile", "-Command", &script]);
+    wait_until("both children started", || session.out(&["get", "other"]).0 == 0);
+    assert_eq!(session.json(&["get", "same"])["parent"], parent.as_str());
+    assert!(session.json(&["get", "other"])["parent"].is_null());
+}
+
+#[test]
 fn attach_types_into_the_program_and_detaches_on_its_key() {
     // hc attach runs in a ConPTY console of its own, like over ssh.
     let s = Session::new();
