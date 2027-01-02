@@ -49,7 +49,7 @@ pub(super) fn restart(paths: &Paths, fresh: bool) -> Result<(), RpcError> {
         json!({})
     };
     client::call(&stream, "server.restart", params)?;
-    wait_closed(&stream);
+    wait_closed(&stream)?;
     Ok(())
 }
 
@@ -60,12 +60,19 @@ pub(super) fn stop(paths: &Paths) -> Result<Out, RpcError> {
         return Ok(Out { json: json!({"stopped": false}), human: "no core running".into() });
     };
     let r = client::call(&stream, "server.stop", json!({}))?;
-    wait_closed(&stream);
+    wait_closed(&stream)?;
     Ok(Out { json: r, human: "core stopped".into() })
 }
 
 /// The core closes every connection when its process exits.
-pub(super) fn wait_closed(stream: &crate::platform::Stream) {
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
-    let _ = (&*stream).read_to_end(&mut Vec::new());
+pub(super) fn wait_closed(stream: &crate::platform::Stream) -> Result<(), RpcError> {
+    let unavailable = |error: std::io::Error| {
+        RpcError::new(
+            "unavailable",
+            format!("cannot confirm that the old core exited: {error}"),
+            "check hc server status",
+        )
+    };
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).map_err(unavailable)?;
+    (&*stream).read_to_end(&mut Vec::new()).map(|_| ()).map_err(unavailable)
 }

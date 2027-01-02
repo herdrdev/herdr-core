@@ -79,8 +79,20 @@ impl RegistryWriter {
     pub fn save(&self, bytes: Vec<u8>) {
         let (mutex, changed) = &*self.queue;
         let mut pending = mutex.lock().unwrap();
+        if pending.closed {
+            return;
+        }
         pending.submitted += 1;
         pending.latest = Some((pending.submitted, bytes));
+        changed.notify_one();
+    }
+
+    /// The handoff deadline expired. A blocked writer cannot be joined.
+    pub(super) fn abandon(&self) {
+        let (mutex, changed) = &*self.queue;
+        let mut pending = mutex.lock().unwrap();
+        pending.closed = true;
+        pending.latest = None;
         changed.notify_one();
     }
 
@@ -103,9 +115,12 @@ impl RegistryWriter {
 impl Drop for RegistryWriter {
     fn drop(&mut self) {
         let (mutex, changed) = &*self.queue;
-        mutex.lock().unwrap().closed = true;
+        let already_closed = {
+            let mut pending = mutex.lock().unwrap();
+            std::mem::replace(&mut pending.closed, true)
+        };
         changed.notify_one();
-        if let Some(worker) = self.worker.take() {
+        if !already_closed && let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }

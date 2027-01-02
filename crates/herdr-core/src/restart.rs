@@ -26,18 +26,57 @@ fn now_ms() -> io::Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_millis() as u64)
 }
 
-pub(crate) fn prepare(core: &Core, environment: Option<BTreeMap<String, String>>) -> io::Result<()> {
+/// Covers writing the environment, handing terminals over and flushing state.
+const HANDOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+pub(crate) fn deadline(core: &Core) -> tokio::time::Instant {
+    *core.restart_deadline.get_or_init(|| tokio::time::Instant::now() + HANDOVER_TIMEOUT)
+}
+
+pub(crate) async fn bounded<T: Send + 'static>(
+    until: tokio::time::Instant,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
+    if tokio::time::Instant::now() >= until {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "restart handoff timed out"));
+    }
+    let (send, receive) = tokio::sync::oneshot::channel();
+    // Tokio waits for its blocking pool at shutdown, even after a task's deadline.
+    std::thread::Builder::new().name("restart-handoff".into()).spawn(move || {
+        let _ = send.send(work());
+    })?;
+    tokio::time::timeout_at(until, receive)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "restart handoff timed out"))?
+        .map_err(io::Error::other)
+}
+
+pub(crate) fn report(message: String) {
+    // stderr may be on the same volume as the state we gave up waiting for.
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = writeln!(io::stderr(), "core: {message}");
+    });
+}
+
+pub(crate) async fn prepare(core: &Core, environment: Option<BTreeMap<String, String>>) -> io::Result<()> {
     let fresh = environment.is_some();
     let vars = environment.map(replacement_environment).transpose()?.unwrap_or_else(current_environment);
-    let state = core.lock();
-    if state.stopping || core.restart.swap(true, Ordering::SeqCst) {
-        return Err(io::Error::other("the core is stopping or restarting"));
+    {
+        let state = core.lock();
+        if state.stopping || core.restart.swap(true, Ordering::SeqCst) {
+            return Err(io::Error::other("the core is stopping or restarting"));
+        }
     }
-    drop(state);
-    discard(&core.paths);
-    if let Err(error) = save(&core.paths, vars, fresh) {
-        let _ = writeln!(io::stderr(), "core: cannot preserve restart environment; using normal start rules: {error}");
-        discard(&core.paths);
+    let until = deadline(core).min(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+    let paths = core.paths.clone();
+    let saved = bounded(until, move || {
+        discard(&paths);
+        save(&paths, vars, fresh).inspect_err(|_| discard(&paths))
+    })
+    .await
+    .and_then(|saved| saved);
+    if let Err(error) = saved {
+        report(format!("cannot preserve restart environment: {error}"));
     }
     Ok(())
 }
@@ -162,9 +201,11 @@ fn valid_key(key: &OsStr) -> bool {
     !key.is_empty() && !key.as_encoded_bytes().iter().any(|byte| matches!(byte, 0 | b'='))
 }
 
-pub(crate) fn on_sigterm(core: &Core) {
+pub(crate) async fn on_sigterm(core: &Core) {
     if !core.restart.swap(true, Ordering::SeqCst) {
-        discard(&core.paths);
+        let paths = core.paths.clone();
+        let until = deadline(core).min(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+        let _ = bounded(until, move || discard(&paths)).await;
     }
 }
 
