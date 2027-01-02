@@ -53,7 +53,7 @@ fn a_draft_lasts_until_sent_or_cleared_in_legacy_and_kitty_modes() {
     assert!(!g.wait(Duration::ZERO, true, Duration::from_secs(60)).is_zero());
     g.viewer(b"\x1b[99;5u", true);
     assert!(!g.wait(Duration::from_secs(3), true, Duration::from_secs(60)).is_zero());
-    g.last_human = Some(Instant::now() - PASTE_GAP);
+    g.last_human = Some(Instant::now() - paste_gap());
     assert!(g.wait(Duration::from_secs(3), true, Duration::from_secs(60)).is_zero());
     assert!(!g.wait(Duration::from_secs(3), false, Duration::from_secs(60)).is_zero(), "keys keep their quiet wait");
     g.viewer(b"\x1b[A", true);

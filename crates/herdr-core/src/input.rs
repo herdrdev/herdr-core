@@ -9,8 +9,6 @@ use crate::wire::Conn;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-/// Pause between the paste and Enter, so the program sees them apart.
-pub const PASTE_GAP: Duration = Duration::from_millis(200);
 /// Pause between keys, so ESC then x isn't read as alt+x.
 const KEY_GAP: Duration = Duration::from_millis(30);
 /// A program whose output stopped this long ago has finished drawing (`ready: quiet`).
@@ -103,7 +101,7 @@ impl Gate {
     fn wait(&self, quiet: Duration, submits: bool, draft: Duration) -> Duration {
         let Some(at) = self.last_human else { return Duration::ZERO };
         if submits && self.draft_ended {
-            return PASTE_GAP.saturating_sub(at.elapsed());
+            return paste_gap().saturating_sub(at.elapsed());
         }
         let hold = if submits && self.draft > 0 { quiet.max(draft) } else { quiet };
         hold.saturating_sub(at.elapsed())
@@ -343,6 +341,11 @@ pub fn quiet() -> Duration {
     env_ms("HC_QUIET_MS", 3000)
 }
 
+/// Pause between the paste and Enter, so the program sees them apart.
+pub fn paste_gap() -> Duration {
+    env_ms("HC_PASTE_GAP_MS", 200)
+}
+
 pub(crate) fn default_draft_timeout() -> Duration {
     env_ms("HC_DRAFT_MS", 60_000)
 }
@@ -556,7 +559,7 @@ impl Core {
                     Some(key) => crate::keys::encode(screen, key)?,
                     None => b"\r".to_vec(),
                 };
-                let gap = t.paste_gap_ms.map_or(PASTE_GAP, Duration::from_millis);
+                let gap = t.paste_gap_ms.map_or_else(paste_gap, Duration::from_millis);
                 let bytes = paste(screen.dec_mode(2004), text);
                 let paste = if first_task { Step::FirstTask(bytes) } else { Step::Write(bytes) };
                 let steps = vec![paste, Step::Pause(gap), Step::Write(submit)];

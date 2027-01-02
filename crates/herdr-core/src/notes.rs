@@ -354,7 +354,7 @@ impl Core {
                 let bracketed = st.screens.get(&parent).is_some_and(|s| s.dec_mode(2004));
                 let steps = vec![
                     Step::Write(paste(bracketed, &text.join("\n"))),
-                    Step::Pause(crate::input::PASTE_GAP),
+                    Step::Pause(crate::input::paste_gap()),
                     Step::Write(b"\r".to_vec()),
                 ];
                 Ok(((told, delivered_seqs, stale_seqs), steps))

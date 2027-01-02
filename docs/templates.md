@@ -51,13 +51,16 @@ The header is a small line-based format, not full YAML:
 | `ready` | Default: wait for an OSC 7501 status report. The value `quiet` waits for output to settle instead. |
 | `submit` | Override the key sequence used to submit text. |
 | `stop` | Override the key sequence used to interrupt a turn. |
-| `paste_gap_ms` | Override the pause before submitting pasted text, in milliseconds. |
+| `paste_gap_ms` | Override the pause before submitting pasted text, in milliseconds. The default is 200, or `HC_PASTE_GAP_MS` from the core's environment. |
 
 Values are literal text after the first colon, trimmed at each end.
 Do not add YAML quotes around them or use multiline YAML values.
 Unknown fields are ignored.
 The body is the agent's opening instructions. Core appends your task after a blank line.
-The command runs through `sh`, which must be on PATH on Windows too.
+The command runs in this machine's shell, like `hc run "line"`: `sh -c` on Linux and macOS,
+`%COMSPEC% /d /s /c` on Windows. Windows does not need `sh`, for example
+`command: pwsh -NoProfile -File C:\agents\reviewer.ps1`.
+A Windows command written in sh syntax has to call `sh` itself, with cmd's quoting.
 
 ## Readiness and input
 
