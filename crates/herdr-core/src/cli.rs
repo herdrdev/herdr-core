@@ -279,7 +279,8 @@ fn interactive(json: bool) -> bool {
 
 fn call(paths: &Paths, method: &str, params: Value) -> Result<Value, RpcError> {
     let stream = client::connect_or_start(paths)?;
-    client::call(&stream, method, params).map_err(|e| client::explain_closed(paths, e))
+    let check = client::check_first(method, &params);
+    client::call(&stream, method, params).map_err(|e| client::explain_closed(paths, e, check))
 }
 
 /// The given target, else a picker in a terminal, else an error naming the
@@ -624,7 +625,8 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 ServerCmd::Status if !crate::platform::status_may_start_core() => client::require_existing(&paths)?,
                 _ => client::connect_or_start(&paths)?,
             };
-            let r = client::call(&stream, "server.status", json!({})).map_err(|e| client::explain_closed(&paths, e))?;
+            let r = client::call(&stream, "server.status", json!({}))
+                .map_err(|e| client::explain_closed(&paths, e, None))?;
             let id = r["core"]["id"].as_str().unwrap_or("?");
             let human = format!(
                 "core {} ({}) running, pid {}, up {}s",

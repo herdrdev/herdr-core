@@ -197,3 +197,25 @@ fn a_program_that_says_it_stopped_working_returns_and_a_slow_one_keeps_running()
         "{full}"
     );
 }
+
+#[test]
+fn a_run_or_send_cut_off_by_a_restart_says_what_may_have_happened() {
+    let s = Session::new();
+    let t = run(&s, &["cat"]);
+    let cut_off = |args: &[&str]| {
+        let mut cmd = s.cmd();
+        cmd.args(args);
+        std::thread::spawn(move || serde_json::from_slice::<serde_json::Value>(&cmd.output().unwrap().stderr).unwrap())
+    };
+    let ran = s.root.join("ran");
+    let running = cut_off(&["run", "sh", "-c", &format!("touch {}; sleep 100", ran.display())]);
+    let sending = cut_off(&["send", &t, "hello", "--wait"]);
+    wait_until("both took effect", || ran.exists() && text(&s, &t).contains("hello"));
+    s.json(&["server", "restart"]);
+    for (cut, check) in [(running, "hc ls --all".into()), (sending, format!("hc read {t}"))] {
+        let err = cut.join().unwrap();
+        assert!(err["error"]["message"].as_str().unwrap().contains("restarted"), "{err}");
+        let hint = err["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains(&check) && !hint.contains("run the command again"), "{err}");
+    }
+}
